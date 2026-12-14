@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! In-kernel tests, run under QEMU by `cargo xtask test`.
 //!
 //! Each test is a plain function; a failing assertion panics, and the panic

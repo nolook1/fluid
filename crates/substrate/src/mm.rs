@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Memory-management helpers. Phase 0 only inspects what the loader built;
 //! the frame allocator and address spaces arrive in Phase 1.
 

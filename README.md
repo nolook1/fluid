@@ -42,4 +42,6 @@ cargo xtask ci            # everything CI runs
 
 ## Licence
 
-Not chosen yet; decide before publishing.
+[Mozilla Public License 2.0](LICENSE). Changes to fluid's own files must stay
+open under the MPL; the files can be combined with code under other licences,
+including proprietary drivers and applications, in a larger work.

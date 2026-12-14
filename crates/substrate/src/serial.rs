@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Boot-time debug console on the first 16550 UART (COM1).
 //!
 //! This is the one device the substrate drives itself, and only for

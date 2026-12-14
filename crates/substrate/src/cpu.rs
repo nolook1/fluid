@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Descriptor tables: the substrate's own GDT, TSS and IDT, and the
 //! exception entry stubs. Installed first thing after the serial console,
 //! replacing the firmware's tables (which are no longer mapped; see

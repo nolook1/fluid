@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Text output through the firmware console, until boot services exit.
 
 use crate::uefi::SimpleTextOutput;

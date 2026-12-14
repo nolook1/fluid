@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The fluid UEFI loader.
 //!
 //! 1. Reads `\fluid\substrate.elf` from the volume the loader was started from.

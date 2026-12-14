@@ -3,6 +3,7 @@ name = "loader"
 description = "The fluid UEFI loader: loads the substrate ELF from the boot volume and jumps to it."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]

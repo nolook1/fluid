@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     // Only the substrate binary uses the kernel linker script.

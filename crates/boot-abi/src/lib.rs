@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The boot contract between the fluid loader and the substrate.
 //!
 //! Everything in this crate is plain data or pure functions so that it can be

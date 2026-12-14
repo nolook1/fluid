@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Leaving QEMU from inside the guest, for automated tests.
 //!
 //! QEMU's `isa-debug-exit` device at port 0xf4 terminates the emulator with

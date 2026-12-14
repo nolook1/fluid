@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The physical memory map handed to the substrate.
 
 use crate::PAGE_SIZE;

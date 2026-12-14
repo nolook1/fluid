@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! A minimal spin lock. The substrate has no scheduler yet, so spinning is
 //! the only option; this will be revisited with interrupts in Phase 1.
 

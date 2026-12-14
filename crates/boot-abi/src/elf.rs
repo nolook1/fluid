@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Just enough ELF64 reading to load the substrate image.
 //!
 //! Every field is read with explicit bounds checks from a byte slice, so a

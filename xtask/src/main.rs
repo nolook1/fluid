@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! `cargo xtask <command>`: build, run, test and debug fluid.
 //!
 //! Host tool, standard library only. Commands:

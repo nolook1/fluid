@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The small slice of the UEFI 2.x interface the loader needs, declared by
 //! hand from the specification. Unused table slots are kept as `usize` so
 //! the layout matches without declaring every function type.

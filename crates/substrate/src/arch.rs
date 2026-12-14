@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! x86-64 primitives. Every `unsafe` hardware access in the substrate goes
 //! through this module, so it is the one place to audit.
 

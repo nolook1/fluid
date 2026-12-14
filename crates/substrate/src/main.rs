@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The fluid-boundary kernel substrate.
 //!
 //! Phase 0: entered from the fluid UEFI loader with a `BootInfo`, brings up

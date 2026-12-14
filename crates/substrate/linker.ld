@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Layout of the substrate image: three page-aligned segments so the loader
  * can map text read+execute, rodata read-only and data read+write, never
  * writable and executable at once. Must agree with boot_abi::KERNEL_BASE. */
