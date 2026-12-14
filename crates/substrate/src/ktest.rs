@@ -24,6 +24,7 @@ const TESTS: &[Test] = &[
     ("nothing_is_user_accessible", nothing_is_user_accessible),
     ("breakpoint_returns", breakpoint_returns),
     ("own_gdt_and_tss_loaded", own_gdt_and_tss_loaded),
+    ("frames_are_unique_usable_and_reusable", frames_are_unique_usable_and_reusable),
 ];
 
 pub fn run(info: &BootInfo) -> ! {
@@ -161,4 +162,36 @@ fn own_gdt_and_tss_loaded(_: &BootInfo) {
     unsafe { core::arch::asm!("mov {0:x}, cs", "str {1:x}", out(reg) cs, out(reg) tr) };
     assert_eq!(cs, crate::cpu::KERNEL_CS);
     assert_eq!(tr, 0x28);
+}
+
+fn frames_are_unique_usable_and_reusable(info: &BootInfo) {
+    use substrate_core::frames::FrameError;
+    let before = mm::frames::free_count();
+    assert!(before > 128 * 256, "expected over 128 MiB of free frames");
+    let mut got = [0u64; 64];
+    for (i, slot) in got.iter_mut().enumerate() {
+        let f = mm::frames::alloc().expect("out of frames");
+        assert!(f != 0 && f.is_multiple_of(PAGE_SIZE));
+        let usable = regions(info).iter().any(|r| r.kind() == RegionKind::Usable && r.base <= f && f < r.end());
+        assert!(usable, "frame {f:#x} is not in a Usable region");
+        // Write a pattern through the direct map.
+        let p = mm::phys_to_virt(info, f).unwrap() as *mut u64;
+        // SAFETY: we own this frame until it is freed below.
+        unsafe { p.write_volatile(i as u64) };
+        *slot = f;
+    }
+    for i in 0..got.len() {
+        for j in i + 1..got.len() {
+            assert_ne!(got[i], got[j], "frame handed out twice");
+        }
+        let p = mm::phys_to_virt(info, got[i]).unwrap() as *const u64;
+        // SAFETY: still owned.
+        assert_eq!(unsafe { p.read_volatile() }, i as u64, "frames overlap");
+    }
+    assert_eq!(mm::frames::free_count(), before - 64);
+    for f in got {
+        mm::frames::free(f).unwrap();
+    }
+    assert_eq!(mm::frames::free(got[0]), Err(FrameError::DoubleFree));
+    assert_eq!(mm::frames::free_count(), before);
 }

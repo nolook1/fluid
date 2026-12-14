@@ -25,3 +25,4 @@ qemu-exit = []
 
 [dependencies]
 boot-abi = { path = "../boot-abi" }
+substrate-core = { path = "../substrate-core" }

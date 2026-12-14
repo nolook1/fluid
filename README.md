@@ -19,7 +19,8 @@ with ten in-kernel tests, and reports panics.
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
 | `crates/loader` | our UEFI loader with hand-written UEFI bindings (about 700 lines) |
-| `crates/substrate` | the substrate: entry, serial console, panic handler, in-kernel tests |
+| `crates/substrate` | the substrate: entry, serial console, GDT/TSS/IDT and exception reporting, frame allocator, in-kernel tests |
+| `crates/substrate-core` | the substrate's pure data structures (frame bitmap so far), host-tested and ready for model checking |
 | `xtask` | build / run / test / debug tool, standard library only |
 | `spec/boot-protocol.md` | loader → substrate contract (implemented) |
 | `spec/substrate-interface.md` | substrate interface v0 (draft, Phase 1 target) |

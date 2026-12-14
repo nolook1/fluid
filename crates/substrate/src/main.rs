@@ -48,6 +48,8 @@ pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 fn kmain(info: &BootInfo) -> ! {
     kprintln!("fluid substrate {} (phase 1)", env!("CARGO_PKG_VERSION"));
     print_memory_summary(info);
+    mm::frames::init(info);
+    kprintln!("frames: {} free", mm::frames::free_count());
 
     #[cfg(feature = "ktest")]
     ktest::run(info);

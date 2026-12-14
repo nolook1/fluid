@@ -18,7 +18,12 @@ name = "substrate"
 version = "0.1.0"
 dependencies = [
  "boot-abi",
+ "substrate-core",
 ]
+
+[[package]]
+name = "substrate-core"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"

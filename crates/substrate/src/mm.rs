@@ -66,3 +66,52 @@ pub mod image {
         (addr!(__data_start), addr!(__data_end))
     }
 }
+
+/// The physical frame allocator, built from the boot memory map.
+pub mod frames {
+    use crate::sync::SpinLock;
+    use boot_abi::{BootInfo, PAGE_SIZE, RegionKind};
+    use substrate_core::frames::{FrameBitmap, FrameError};
+
+    static FRAMES: SpinLock<Option<FrameBitmap<'static>>> = SpinLock::new(None);
+
+    /// Covers every `Usable` region. Boot-reclaimable memory joins later,
+    /// once the substrate no longer depends on it.
+    pub fn init(info: &BootInfo) {
+        // SAFETY: `info` was validated in `_start`.
+        let map = unsafe { info.memory_map() };
+        let usable = || map.iter().filter(|r| r.kind() == RegionKind::Usable);
+        let top = usable().map(|r| r.end()).max().expect("no usable memory");
+        let frames = top / PAGE_SIZE;
+        let words = FrameBitmap::words_needed(frames);
+        let bytes = boot_abi::align_up(words as u64 * 8, PAGE_SIZE);
+        let home = usable().find(|r| r.base != 0 && r.len() >= bytes).expect("no room for the frame bitmap");
+        assert!(home.end() <= info.direct_map_size);
+        // SAFETY: `home` is Usable RAM that nothing else uses yet, reached
+        // through the direct map, and is reserved below before any frame is
+        // handed out, so this slice is never aliased.
+        let storage = unsafe { core::slice::from_raw_parts_mut((info.direct_map_base + home.base) as *mut u64, words) };
+        let mut bitmap = FrameBitmap::new(storage, frames);
+        for r in usable() {
+            bitmap.release_range(r.base / PAGE_SIZE, r.pages);
+        }
+        // Frame 0 is never handed out, so a physical address of 0 can mean "none".
+        bitmap.reserve_range(0, 1);
+        bitmap.reserve_range(home.base / PAGE_SIZE, bytes / PAGE_SIZE);
+        *FRAMES.lock() = Some(bitmap);
+    }
+
+    /// Allocates one 4 KiB frame and returns its physical address.
+    pub fn alloc() -> Option<u64> {
+        FRAMES.lock().as_mut()?.alloc().map(|f| f * PAGE_SIZE)
+    }
+
+    /// Returns a frame allocated by [`alloc`].
+    pub fn free(phys: u64) -> Result<(), FrameError> {
+        FRAMES.lock().as_mut().ok_or(FrameError::OutOfRange)?.free(phys / PAGE_SIZE)
+    }
+
+    pub fn free_count() -> u64 {
+        FRAMES.lock().as_ref().map_or(0, |b| b.free_count())
+    }
+}

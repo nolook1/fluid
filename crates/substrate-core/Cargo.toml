@@ -1,0 +1,9 @@
+[package]
+name = "substrate-core"
+description = "Pure, host-testable data structures of the substrate (frame allocator; later capability tables). No hardware access."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -295,7 +295,10 @@ fn strip_ansi(s: &str) -> String {
 
 fn test() -> Result {
     eprintln!("xtask: host unit tests");
-    status(cargo().current_dir(root()).args(["test", "--package", "boot-abi"]), "host tests")?;
+    status(
+        cargo().current_dir(root()).args(["test", "--package", "boot-abi", "--package", "substrate-core"]),
+        "host tests",
+    )?;
 
     eprintln!("xtask: in-kernel tests under QEMU");
     let esp = build(&Build::new(true, &["ktest"]))?;
@@ -375,6 +378,7 @@ fn ci() -> Result {
     status(cargo().current_dir(root()).args(["fmt", "--all", "--check"]), "cargo fmt --check")?;
     for (pkg, target, features) in [
         ("boot-abi", None, ""),
+        ("substrate-core", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
