@@ -116,9 +116,11 @@ tests.
 - **I5 Substrate integrity.** No user mapping refers to a frame owned by the
   substrate or by a kernel object (page tables, thread state, cap tables).
 - **I6 W^X.** No mapping is both writable and executable.
-- **I7 Isolation floor.** *(Open, see O1.)* Code that may be hostile is never
-  executable in an address space that another cell's code also executes in;
-  secret-holding cells never share an address space.
+- **I7 Isolation floor.** Code that may be hostile is never executable in an
+  address space that another cell's code also executes in, and secret-holding
+  cells never share an address space. The substrate enforces this itself
+  (decided 2026-12-14), so no placement policy can break it. Mechanism in 7.2;
+  who may vouch for code is still open (O1).
 
 ## 7. Operations
 
@@ -163,7 +165,11 @@ map(space: CapIdx, frame: CapIdx, vaddr: u64, perms: Perms)
             ¬(Write ∈ perms ∧ Execute ∈ perms)                 // I6
             vaddr in the user half, aligned to the frame size, unmapped
   ensures   mappings(space, vaddr) = (frame, perms)
-  errors    …, AlreadyMapped, WouldViolateWX
+            if Execute ∈ perms and executable code of another cell already runs
+            in `space`: frame cap carries `Trusted`                 // I7
+            if `space` is marked `Secret`: no other cell's code is mapped in it,
+            and it cannot be shared                                 // I7
+  errors    …, AlreadyMapped, WouldViolateWX, WouldViolateIsolation
 
 unmap(space: CapIdx, vaddr: u64)
   ensures   no mapping at vaddr; TLB flushed on every CPU running `space`
@@ -245,7 +251,8 @@ interrupt_ack(irq: CapIdx)                     // unmask the line after the driv
 ## 8. Errors
 
 `InvalidCap`, `InsufficientRights`, `InvalidArgument`, `NotEnoughMemory`,
-`SlotOccupied`, `AlreadyMapped`, `NotMapped`, `WouldViolateWX`, `NoReply`,
+`SlotOccupied`, `AlreadyMapped`, `NotMapped`, `WouldViolateWX`,
+`WouldViolateIsolation`, `NoReply`,
 `Preempted` (operation made progress; retry to continue).
 
 ## 9. System-call ABI (x86-64)
@@ -273,13 +280,13 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 
 ## 12. Open questions
 
-- **O1 Enforcing the isolation floor (I7).** The design doc says hostile code
-  is always behind a hardware boundary, whatever policy does. That only holds
-  if the substrate enforces it, since policy lives in user mode. Proposal: a
-  `Trusted` bit on `Frame` capabilities, set only by the verifier/compiler
-  cell (holder of a `CodeSigning` capability), and `map(..., Execute)` into an
-  address space that already runs another cell's code requires it. Cost: one
-  bit and one check; the hard part is deciding who may set it.
+- **O1 Who may vouch for code.** Decided: the substrate enforces I7 itself.
+  Mechanism: a `Trusted` bit on `Frame` capabilities, which rights-only-shrink
+  derivation can clear but never set, and a `Secret` mark on address spaces.
+  Still open: which capability may set `Trusted` in the first place. The
+  likely answer is the IR verifier/compiler cell, holding a boot-granted
+  `CodeSigning` capability, which ties the sandbox and fused rungs' safety to
+  that compiler (as the design doc's risks section already says).
 - **O2 Verification tool.** Kani (bounded model checking, easiest to start),
   Verus (full functional proofs in Rust syntax) or both. Proposal: Kani for
   I2–I4 on the capability and frame tables in Phase 1, Verus once the
