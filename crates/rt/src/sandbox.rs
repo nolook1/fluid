@@ -114,6 +114,9 @@ pub struct Ctx {
     pub depth: u64,
     pub stack_limit: u64,
     pub mem_max_pages: u64,
+    pub fused_op: u64,
+    pub aux: u64,
+    pub fused_in: u64,
 }
 
 /// Imports the host provides, by number; `Instance::imports` maps the
@@ -122,6 +125,10 @@ pub mod import {
     pub const SYSCALL: u8 = 1;
     pub const RDTSC: u8 = 2;
     pub const ABORT: u8 = 3;
+    /// `fluid_fused` when the compiler did not fuse the call: "not fused".
+    pub const FUSED: u8 = 4;
+    /// Intrinsics the compiler emits inline; the host never sees them.
+    pub const NONE_HOST: u8 = 5;
     pub const MAX: usize = 8;
 }
 
@@ -198,6 +205,10 @@ pub struct Instance {
     pub served_cycles: u64,
     /// Cycles the last direct call spent in the server's handler.
     pub handler_cycles: u64,
+    /// Members fused into this one ([`NONE`] for none): if this cell's
+    /// code traps, their contexts are reset too (a trap inside a fused
+    /// call leaves the callee's context set up for the caller's stack).
+    pub fused: [u8; 4],
 }
 
 impl Instance {

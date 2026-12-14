@@ -33,6 +33,10 @@ pub struct Member {
     pub image: &'static [u8],
     /// Its badge, as if it ran on its own.
     pub id: u64,
+    /// The member it is fused into (fused rung, Phase 8): that member's
+    /// calls to it are compiled into direct calls, and the two are one
+    /// recovery unit.
+    pub fused_into: Option<u8>,
 }
 
 /// The cells of one sandbox.
@@ -72,6 +76,11 @@ fn imports(m: &Module) -> Result<[u8; import::MAX], &'static str> {
             b"fluid_syscall" => (import::SYSCALL, &[Ty::I64; 7], Some(Ty::I64)),
             b"fluid_rdtsc" => (import::RDTSC, &[], Some(Ty::I64)),
             b"fluid_abort" => (import::ABORT, &[], None),
+            // Compiled inline (`cellir::x64::compile_fused`); the host only
+            // answers `fluid_fused` when the call is not fused.
+            b"fluid_fused" => (import::FUSED, &[Ty::I64; 6], Some(Ty::I64)),
+            b"fluid_aux_get" => (import::NONE_HOST, &[], Some(Ty::I64)),
+            b"fluid_aux_set" => (import::NONE_HOST, &[Ty::I64], None),
             _ => return Err("imports a function the sandbox does not provide"),
         };
         // `fluid_syscall` also takes two pointers (i32) after the words.
@@ -232,8 +241,28 @@ pub fn start(
             nshadowed += 1;
         };
 
+        // Calls to members fused into this one go straight to their code.
+        let mut links = [cellir::x64::Link { ep: 0, ctx: 0, badge: 0 }; abi::MAX_USES as usize];
+        let mut nlinks = 0;
+        let mut fused = [NONE; 4];
+        for (i, want) in man.uses.split(',').filter(|u| !u.is_empty()).enumerate().take(links.len()) {
+            let want = want.trim_end_matches('?');
+            let Some(j) = manifests.iter().position(|o| o.provides == Some(want)) else { continue };
+            if members[j].fused_into == Some(k as u8) {
+                links[nlinks] =
+                    cellir::x64::Link { ep: abi::USES + i as u64, ctx: sb::info(j as u64), badge: member.id };
+                if let Some(f) = fused.get_mut(nlinks) {
+                    *f = j as u8;
+                }
+                nlinks += 1;
+            }
+        }
+        let fused_op = match member.fused_into {
+            Some(_) => export(b"fluid_op", &[Ty::I64; 6], Some(Ty::I64))?.ok_or("a fused cell has no fluid_op")?,
+            None => 0,
+        };
         // Code: compiled here, vouched for, read+execute in the host.
-        let compiled = cellir::x64::compile(&module);
+        let compiled = cellir::x64::compile_fused(&module, &links[..nlinks]);
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();
             sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
@@ -302,6 +331,11 @@ pub fn start(
                 table: info + table_at as u64,
                 // No growth: only the pages above are mapped.
                 mem_max_pages: u64::from(module.mem_min) + 1,
+                fused_op: if member.fused_into.is_some() {
+                    sb::code(k64) + u64::from(compiled.funcs[fused_op as usize])
+                } else {
+                    0
+                },
                 ..Ctx::default()
             },
             index: k64,
@@ -326,6 +360,7 @@ pub fn start(
             direct_cycles: 0,
             served_cycles: 0,
             handler_cycles: 0,
+            fused,
         };
         let bytes = rec.as_mut_ptr() as *mut u8;
         // SAFETY: `rec` is at least `size` bytes and 8-byte aligned; the

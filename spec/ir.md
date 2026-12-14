@@ -142,6 +142,23 @@ always gives the same bytes, and the code is position-independent.
   through the context with the System V ABI.
 - **Division** checks the divisor and MIN / −1 before the CPU would
   fault; `x rem_s −1` is computed as 0.
+- **Clearing locals.** Locals start at zero, but a prologue clears only
+  the ones some path may read before writing (`read_before_write`, a
+  forward must-analysis over the blocks); the rest are always written
+  first. The rustc backend's dispatch functions have up to ~960 locals,
+  and clearing them all on every call was most of a fused call's cost.
+- **Fused calls** (`compile_fused`, Phase 8). The import `fluid_fused(ep,
+  label, w0..w3)` becomes a stub that, for an `ep` in the module's links,
+  switches `r15`/`r14` to the callee's context on the same stack, hands
+  the callee the caller's stack limit, depth and unwind point (so a trap
+  in the callee unwinds the caller's whole request), calls the callee's
+  `fluid_op` export directly and switches back. The status (0 not fused,
+  1 ok, 2 error) travels in the context word `aux`, read and written by
+  the inline intrinsics `fluid_aux_get` / `fluid_aux_set`. With no link,
+  or a callee not serving yet, the host answers status 0 and the caller
+  sends a message instead. `crates/cellir/tests/fused.rs` checks the
+  value, both memories, the restored context, the fallback and a trap
+  inside the callee.
 
 Differential testing (`crates/cellir/tests/x64.rs`) runs the compiler and
 the interpreter on random valid modules: forward-only blocks and calls to

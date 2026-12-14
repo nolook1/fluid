@@ -171,3 +171,20 @@ rt::interface! {
         1 Irreversible fn run(policy, rounds);
     }
 }
+
+rt::interface! {
+    /// A small key-value store kept in blocks of a `Block` device (Phase
+    /// 8's storage path: shell → store → ramdisk).
+    pub trait Store, client StoreClient, serve serve_store {
+        /// Stores `value` under `key` (a read and a write of one block).
+        1 Replayable fn put(key, value);
+        /// The value under `key`, or `err::NOT_FOUND`.
+        2 Idempotent fn get(key);
+        /// Puts and gets `ops` keys through the block device cell; returns
+        /// cycles per operation.
+        3 Idempotent fn bench(ops);
+        /// The same with a block device inside this cell (the same code,
+        /// compiled as one cell: the monolithic reference).
+        4 Idempotent fn local(ops);
+    }
+}

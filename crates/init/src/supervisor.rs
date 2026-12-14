@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 13] = [
+const CELLS: [(&str, &[u8]); 15] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -41,16 +41,20 @@ const CELLS: [(&str, &[u8]); 13] = [
     ("placement", include_bytes!(env!("FLUID_CELL_PLACEMENT"))),
     ("pager", include_bytes!(env!("FLUID_CELL_PAGER"))),
     ("pressure", include_bytes!(env!("FLUID_CELL_PRESSURE"))),
+    ("ramdisk", include_bytes!(env!("FLUID_CELL_RAMDISK"))),
+    ("store", include_bytes!(env!("FLUID_CELL_STORE"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
 /// have been.
-const IR_CELLS: [(&str, &[u8]); 5] = [
+const IR_CELLS: [(&str, &[u8]); 7] = [
     ("console", include_bytes!(env!("FLUID_IR_CONSOLE"))),
     ("kv", include_bytes!(env!("FLUID_IR_KV"))),
     ("ping", include_bytes!(env!("FLUID_IR_PING"))),
     ("pinger", include_bytes!(env!("FLUID_IR_PINGER"))),
     ("shell", include_bytes!(env!("FLUID_IR_SHELL"))),
+    ("ramdisk", include_bytes!(env!("FLUID_IR_RAMDISK"))),
+    ("store", include_bytes!(env!("FLUID_IR_STORE"))),
 ];
 
 /// Where cells start (`FLUID_SANDBOX`, comma-separated, chosen at build
@@ -68,6 +72,10 @@ const PLACEMENT: &str = env!("FLUID_PLACEMENT");
 /// never from its own manifest: a cell cannot vouch for itself. Until
 /// local signing exists (roadmap), the build says which cells are ours.
 const THIRD_PARTY: &str = env!("FLUID_THIRD_PARTY");
+
+/// Fused groups (`FLUID_FUSE`, Phase 8): `client>server` pairs. The
+/// supervisor fuses a pair only if both may (see `Supervisor::fuse`).
+const FUSE: &str = env!("FLUID_FUSE");
 
 fn listed(list: &str, name: &str) -> bool {
     list.split(',').any(|n| n == name)
@@ -872,11 +880,12 @@ impl Supervisor {
             }
             let m = &mut self.members;
             if let (Some(image), true) = (ir, m.len < m.items.len()) {
-                m.items[m.len] = crate::sandbox::Member { name, image, id: i as u64 + 1 };
+                m.items[m.len] = crate::sandbox::Member { name, image, id: i as u64 + 1, fused_into: None };
                 active[m.len] = wanted;
                 m.len += 1;
             }
         }
+        self.fuse(&manifests, &active);
         if self.members.len > 0
             && let Err(why) = crate::heap::init(&mut self.s)
         {
@@ -984,6 +993,68 @@ impl Supervisor {
         if dormant > 0 {
             println!("supervisor: {dormant} more IR cells compiled and dormant in the sandbox, ready to move in");
         }
+    }
+
+    /// Forms the fused groups `FLUID_FUSE` asks for, where allowed. A pair
+    /// fuses only if both run in the sandbox from the start and stay there
+    /// (fused calls bypass the host, so a group cannot be split while it
+    /// runs), both are first-party and hold no secrets (they share one
+    /// address space and one stack), both keep checkpoints (the group
+    /// rolls back as one), and the client is the server's only user (the
+    /// server's handler then never runs on two threads).
+    fn fuse(&mut self, manifests: &[Option<Manifest<'static>>; MAX_CELLS], active: &[bool]) {
+        for pair in FUSE.split(',').filter(|p| !p.is_empty()) {
+            let Some((client, server)) = pair.split_once('>') else {
+                println!("supervisor: FLUID_FUSE entry {pair:?} is not client>server");
+                continue;
+            };
+            let find = |n: &str| self.members.get().iter().position(|m| m.name == n);
+            let why = match (find(client), find(server)) {
+                (Some(c), Some(s)) if !active[c] || !active[s] => Err("both must start in the sandbox"),
+                (Some(c), Some(s)) => {
+                    let man = |k: usize| manifests[self.members.get()[k].id as usize - 1].as_ref();
+                    let (mc, ms) = (man(c), man(s));
+                    let provides = ms.and_then(|m| m.provides).unwrap_or("");
+                    let users = manifests
+                        .iter()
+                        .flatten()
+                        .filter(|m| m.uses.split(',').any(|u| u.trim_end_matches('?') == provides))
+                        .count();
+                    if [client, server].iter().any(|n| trust_of(n) != placement::trust::FIRST_PARTY) {
+                        Err("only first-party cells fuse")
+                    } else if mc.is_none_or(|m| m.secrets || !m.checkpoint)
+                        || ms.is_none_or(|m| m.secrets || !m.checkpoint)
+                    {
+                        Err("both must keep checkpoints and hold no secrets")
+                    } else if provides.is_empty()
+                        || !mc.is_some_and(|m| m.uses.split(',').any(|u| u.trim_end_matches('?') == provides))
+                    {
+                        Err("the client does not use the server")
+                    } else if users != 1 {
+                        Err("the server has other clients")
+                    } else if self.members.get()[s].fused_into.is_some() {
+                        Err("the server is already fused")
+                    } else {
+                        Ok((c, s))
+                    }
+                }
+                _ => Err("both must be IR cells placed in the sandbox"),
+            };
+            match why {
+                Ok((c, s)) => {
+                    self.members.items[s].fused_into = Some(c as u8);
+                    println!(
+                        "supervisor: fused {server} into {client}: its calls become direct calls, one recovery unit"
+                    );
+                }
+                Err(why) => println!("supervisor: refused to fuse {server} into {client}: {why}"),
+            }
+        }
+    }
+
+    /// Members fused into member `k`.
+    fn fused_into(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+        self.members.get().iter().enumerate().filter(move |(_, m)| m.fused_into == Some(k as u8)).map(|(j, _)| j)
     }
 
     /// Starts (or restarts) the sandbox host with every member, running
@@ -1132,7 +1203,21 @@ impl Supervisor {
             }
             abi::COMMIT => {
                 let r = match cell.rung {
-                    rung::SANDBOX => self.ckpts[IR_CKPT + i].commit_pages(),
+                    rung::SANDBOX => {
+                        // A fused group commits as one, at its entry.
+                        let mut r = self.ckpts[IR_CKPT + i].commit_pages();
+                        if let Some(k) = cell.k {
+                            let ids: [usize; sb::MAX_INSTANCES as usize] = core::array::from_fn(|n| {
+                                let ms = self.members.get().iter();
+                                let mut group = ms.filter(|m| m.fused_into == Some(k as u8));
+                                group.nth(n).map_or(usize::MAX, |m| m.id as usize - 1)
+                            });
+                            for id in ids.into_iter().filter(|&x| x != usize::MAX) {
+                                r = r.and(self.ckpts[IR_CKPT + id].commit_pages());
+                            }
+                        }
+                        r
+                    }
                     _ => self.ckpts[i].commit(cell.thread),
                 };
                 if let Err(err) = r {
@@ -1217,6 +1302,13 @@ impl Supervisor {
                 self.crashed(member.id as usize - 1);
             }
             self.recover_member(k);
+            // A fused group is one recovery unit: what the crashed request
+            // did to the cells fused into this one is rolled back too.
+            let group: [Option<usize>; sb::MAX_INSTANCES as usize] =
+                core::array::from_fn(|n| self.fused_into(k).nth(n));
+            for j in group.into_iter().flatten() {
+                self.recover_member(j);
+            }
             // The cell's own thread was restarted; another thread waits.
             return (m.words[1] == 0).then_some(0);
         }
@@ -1327,6 +1419,13 @@ impl Supervisor {
             return Err(placement::refused::BUSY);
         }
         placement::allowed(&board().cells[i], to)?;
+        // A fused group stays together where it is (fused calls bypass the
+        // host, so neither half can leave while the other calls it).
+        if let Some(k) = cell.k
+            && (self.members.get()[k].fused_into.is_some() || self.fused_into(k).next().is_some())
+        {
+            return Err(placement::refused::BUSY);
+        }
         // Only cells that could move in can move at all: a driver started
         // in the sandbox keeps its interrupt and ports there.
         if board().cells[i].has_ir == 0 {

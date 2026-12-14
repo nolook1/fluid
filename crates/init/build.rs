@@ -6,7 +6,7 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 13] = [
+const CELLS: [&str; 15] = [
     "console",
     "virtio-blk",
     "virtio-net",
@@ -20,9 +20,11 @@ const CELLS: [&str; 13] = [
     "placement",
     "pager",
     "pressure",
+    "ramdisk",
+    "store",
 ];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
-const IR_CELLS: [&str; 5] = ["console", "kv", "ping", "pinger", "shell"];
+const IR_CELLS: [&str; 7] = ["console", "kv", "ping", "pinger", "shell", "ramdisk", "store"];
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -77,4 +79,7 @@ fn main() {
     assert!(placement == "policy" || placement == "fixed", "FLUID_PLACEMENT must be policy or fixed");
     println!("cargo:rustc-env=FLUID_PLACEMENT={placement}");
     println!("cargo:rustc-env=FLUID_THIRD_PARTY={}", env::var("FLUID_THIRD_PARTY").unwrap_or_default());
+    // Fused groups (Phase 8): `client>server` pairs, comma-separated.
+    println!("cargo:rerun-if-env-changed=FLUID_FUSE");
+    println!("cargo:rustc-env=FLUID_FUSE={}", env::var("FLUID_FUSE").unwrap_or_default());
 }

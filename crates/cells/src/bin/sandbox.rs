@@ -75,6 +75,8 @@ const NOT_PROVIDED: u64 = 3;
 /// A cell whose own thread was in a direct call when another thread
 /// found it broken.
 const BROKEN_WHILE_AWAY: u64 = 4;
+/// A fused callee made a system call other than printing.
+const FUSED_SYSCALL: u64 = 5;
 
 fn instance(k: u64) -> *mut Instance {
     sandbox::info(k) as *mut Instance
@@ -93,7 +95,7 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     let i = unsafe { &mut *p };
     i.ctx.host = bridge as HostFn as usize as u64;
     i.ctx.stack_limit = sandbox::stack_top(k) - sandbox::STACK_PAGES * 4096 + RESERVE;
-    (i.ctx.saved_rsp, i.ctx.depth, i.ctx.result) = (0, 0, 0);
+    (i.ctx.saved_rsp, i.ctx.depth, i.ctx.result, i.ctx.fused_in) = (0, 0, 0, 0);
     i.nested = 0;
     if mode == sandbox::START {
         fresh(i);
@@ -175,6 +177,7 @@ fn report(p: *mut Instance, status: u32, why: u64) {
             BAD_POINTER => "passed a pointer outside its memory",
             ABORTED => "aborted",
             BROKEN_WHILE_AWAY => "crashed while its own thread was in a direct call",
+            FUSED_SYSCALL => "a cell fused into it made a system call, which fused cells may not",
             _ => "called an import the host does not provide",
         };
         rt::println!("sandbox: cell {} {why}", i.name());
@@ -241,7 +244,12 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
     let args = unsafe { core::slice::from_raw_parts(args, n as usize) };
     // SAFETY: this thread holds the instance's lock.
     let which = unsafe { (*p).imports.get(imp as usize).copied().unwrap_or(0) };
+    // SAFETY: as above.
+    let fused_in = unsafe { (*p).ctx.fused_in };
     let r = match which {
+        // A fused callee runs on its caller's thread, which holds neither
+        // its lock nor its IPC buffer: it may print, nothing more.
+        import::SYSCALL if fused_in != 0 && args.first() != Some(&nr::DEBUG_PRINT) => Err(FUSED_SYSCALL),
         import::SYSCALL if args.len() == 9 => {
             let t0 = sys::rdtsc();
             // SAFETY: this thread holds the instance's lock.
@@ -268,6 +276,12 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
         }
         import::RDTSC => Ok(sys::rdtsc()),
         import::ABORT => Err(ABORTED),
+        import::FUSED => {
+            // Not fused: status 0, and the stub sends a message instead.
+            // SAFETY: this thread holds the instance's lock.
+            unsafe { (*p).ctx.aux = 0 };
+            Ok(0)
+        }
         _ => Err(NOT_PROVIDED),
     };
     // SAFETY: as above.
@@ -279,6 +293,10 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
             }
             Err(why) => {
                 (*p).ctx.result = why;
+                if fused_in != 0 {
+                    // The trap unwinds the caller's request: it reports it.
+                    (*(fused_in as *mut Ctx)).result = why;
+                }
                 trap::HOST
             }
         }

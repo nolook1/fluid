@@ -437,6 +437,9 @@ fn sandbox_context_layout_matches() {
         (offset_of!(Host, depth), offset_of!(Ctx, depth)),
         (offset_of!(Host, stack_limit), offset_of!(Ctx, stack_limit)),
         (offset_of!(Host, mem_max_pages), offset_of!(Ctx, mem_max_pages)),
+        (offset_of!(Host, fused_op), offset_of!(Ctx, fused_op)),
+        (offset_of!(Host, aux), offset_of!(Ctx, aux)),
+        (offset_of!(Host, fused_in), offset_of!(Ctx, fused_in)),
     ];
     for (h, c) in pairs {
         assert_eq!(h, c);
@@ -457,4 +460,31 @@ fn sandbox_context_layout_matches() {
         assert!(!names[c as usize].is_empty());
     }
     assert_eq!(code::HOST, rt::sandbox::trap::HOST);
+}
+
+/// Only locals some path reads before writing are cleared, and the code
+/// still sees zero in them.
+#[test]
+fn clears_only_locals_read_before_written() {
+    use Inst::*;
+    // l0: param. l1 written before every read. l2 written on one branch only,
+    // then read. l3 counts up in a loop from its implicit zero.
+    let blocks = vec![
+        Block { insts: vec![Const { dst: 1, value: 5 }], term: Term::Branch { cond: 0, then: 1, other: 2 } },
+        Block { insts: vec![Copy { dst: 2, src: 1 }], term: Term::Jump(2) },
+        Block {
+            insts: vec![
+                Const { dst: 5, value: 1 },
+                Bin { op: BinOp::Add, dst: 3, a: 3, b: 5 },
+                Bin { op: BinOp::LtU, dst: 4, a: 3, b: 1 },
+            ],
+            term: Term::Branch { cond: 4, then: 2, other: 3 },
+        },
+        Block { insts: vec![Bin { op: BinOp::Add, dst: 3, a: 3, b: 2 }], term: Term::Return(Some(3)) },
+    ];
+    let m = one(vec![Ty::I32, Ty::I64, Ty::I64, Ty::I64, Ty::I32, Ty::I64], sig(&[Ty::I32], Some(Ty::I64)), blocks);
+    assert_eq!(cellir::x64::read_before_write(&m.funcs[0], 1), vec![2, 3]);
+    for arg in [0, 1] {
+        agree(&m, 0, &[arg]).unwrap();
+    }
 }

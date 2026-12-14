@@ -48,6 +48,26 @@ pub struct Ctx {
     /// The lowest address the stack may reach; a frame below it traps.
     pub stack_limit: u64,
     pub mem_max_pages: u64,
+    /// Fused rung (Phase 8): the address of this cell's compiled
+    /// `fluid_op` export, which fused callers call directly (0: none).
+    pub fused_op: u64,
+    /// Written and read by the intrinsics `fluid_aux_set` and
+    /// `fluid_aux_get`: the status word of a fused call.
+    pub aux: u64,
+    /// While a fused caller runs this cell's code on its own thread: the
+    /// caller's context (0 otherwise).
+    pub fused_in: u64,
+}
+
+/// A fused callee, for [`compile_fused`]: calls the module makes through
+/// `fluid_fused(ep, label, w0, w1, w2, w3)` with this `ep` go straight to
+/// the callee's `fluid_op(badge, label, w0, w1, w2, w3)`, compiled code to
+/// compiled code, with the callee's context at `ctx`.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    pub ep: u64,
+    pub ctx: u64,
+    pub badge: u64,
 }
 
 const MEM_BASE: i32 = 0;
@@ -60,6 +80,9 @@ const RESULT: i32 = 48;
 const DEPTH: i32 = 56;
 const STACK_LIMIT: i32 = 64;
 const MEM_MAX_PAGES: i32 = 72;
+const FUSED_OP: i32 = 80;
+const AUX: i32 = 88;
+const FUSED_IN: i32 = 96;
 
 /// A table slot as compiled code reads it: the code address (0 = empty)
 /// and the canonical signature number.
@@ -328,6 +351,14 @@ fn canonical(m: &Module) -> Vec<u64> {
 /// Compiles a valid module. The caller must have run [`validate`]; the
 /// compiler relies on it for every index and type.
 pub fn compile(m: &Module) -> Compiled {
+    compile_fused(m, &[])
+}
+
+/// Compiles a valid module whose `fluid_fused` calls on the endpoints in
+/// `links` go directly to fused callees (the fused rung). Two imports are
+/// intrinsics, compiled inline whatever `links` says: `fluid_aux_set(v)`
+/// and `fluid_aux_get() -> v` write and read [`Ctx::aux`].
+pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
     let canon = canonical(m);
     let mut a = Asm { b: Vec::new(), fixups: Vec::new() };
     let exit = trampoline(&mut a);
@@ -336,7 +367,15 @@ pub fn compile(m: &Module) -> Compiled {
     for (i, imp) in m.imports.iter().enumerate() {
         funcs.push(a.b.len() as u32);
         sigs.push(canon[imp.sig as usize]);
-        import_stub(&mut a, i as u32, &m.sigs[imp.sig as usize]);
+        let sig = &m.sigs[imp.sig as usize];
+        match imp.name.as_slice() {
+            b"fluid_aux_set" if sig.params == [Ty::I64] && sig.result.is_none() => aux_set(&mut a),
+            b"fluid_aux_get" if sig.params.is_empty() && sig.result == Some(Ty::I64) => aux_get(&mut a),
+            b"fluid_fused" if sig.params == [Ty::I64; 6] && sig.result == Some(Ty::I64) => {
+                fused_stub(&mut a, i as u32, links)
+            }
+            _ => import_stub(&mut a, i as u32, sig),
+        }
     }
     for f in &m.funcs {
         funcs.push(a.b.len() as u32);
@@ -404,7 +443,13 @@ fn trampoline(a: &mut Asm) -> usize {
     exit
 }
 
-fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool) {
+/// Which locals a prologue clears.
+enum Zero<'a> {
+    All,
+    Only(&'a [Local]),
+}
+
+fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool, zero: Zero) {
     a.byte(0x55); // push rbp
     a.op(None, true, &[0x89], RSP, Rm::Reg(RBP)); // mov rbp, rsp
     if count_depth {
@@ -419,11 +464,20 @@ fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool) {
     }
     a.op(None, true, &[0x3b], RSP, mem(R15, STACK_LIMIT)); // cmp rsp, [r15+STACK_LIMIT]
     a.trap_if(CC_B, code::STACK_EXHAUSTED);
-    if frame > 0 {
-        // rdi = rsp; ecx = frame / 8; eax = 0; rep stosq
-        a.op(None, true, &[0x89], RSP, Rm::Reg(RDI));
-        a.mov_imm(RCX, frame as u64 / 8);
-        a.bytes(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+    match zero {
+        Zero::All if frame > 0 => {
+            // rdi = rsp; ecx = frame / 8; eax = 0; rep stosq
+            a.op(None, true, &[0x89], RSP, Rm::Reg(RDI));
+            a.mov_imm(RCX, frame as u64 / 8);
+            a.bytes(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+        }
+        Zero::Only(ls) if !ls.is_empty() => {
+            a.bytes(&[0x31, 0xc0]); // xor eax, eax
+            for &l in ls {
+                a.set(l, RAX);
+            }
+        }
+        _ => {}
     }
     for i in 0..nparams {
         a.mov_load(true, RAX, mem(RBP, 16 + 8 * i as i32));
@@ -443,11 +497,84 @@ fn epilogue(a: &mut Asm, count_depth: bool) {
 /// A compiled-convention function that forwards to the host.
 fn import_stub(a: &mut Asm, import: u32, sig: &Sig) {
     let n = sig.params.len();
-    prologue(a, n, n, false);
+    prologue(a, n, n, false, Zero::All);
     host_call(a, import, &(0..n as u32).collect::<Vec<_>>());
     if sig.result == Some(Ty::I32) {
         a.bytes(&[0x89, 0xc0]); // mov eax, eax
     }
+    epilogue(a, false);
+}
+
+fn aux_set(a: &mut Asm) {
+    prologue(a, 1, 1, false, Zero::All);
+    a.get(RAX, 0);
+    a.mov_store(true, mem(R15, AUX), RAX);
+    epilogue(a, false);
+}
+
+fn aux_get(a: &mut Asm) {
+    a.mov_load(true, RAX, mem(R15, AUX));
+    a.byte(0xc3);
+}
+
+/// `fluid_fused(ep, label, w0, w1, w2, w3) -> value`, status in `aux`
+/// (0: not fused, 1: ok, 2: error). For an `ep` in `links` whose callee is
+/// ready, it switches to the callee's context on this same stack (the
+/// callee's stack limit, depth and unwind point become the caller's, so a
+/// trap in the callee unwinds the caller's whole request: the fused group
+/// fails as one), calls its `fluid_op`, and switches back. Otherwise it
+/// asks the host, which answers "not fused".
+fn fused_stub(a: &mut Asm, import: u32, links: &[Link]) {
+    prologue(a, 6, 6, false, Zero::All);
+    for l in links {
+        let mut skips = Vec::new();
+        a.get(RAX, 0);
+        a.mov_imm(RCX, l.ep);
+        a.alu(true, 0x39, RAX, RCX); // cmp rax, rcx
+        a.bytes(&[0x0f, 0x85]); // jne next
+        skips.push(a.b.len());
+        a.imm32(0);
+        a.mov_imm(RDX, l.ctx);
+        a.alu_imm(true, 7, mem(RDX, FUSED_OP), 0); // cmp qword [rdx+FUSED_OP], 0
+        a.bytes(&[0x0f, 0x84]); // je next
+        skips.push(a.b.len());
+        a.imm32(0);
+        a.bytes(&[0x41, 0x56, 0x41, 0x57]); // push r14; push r15
+        a.mov_load(true, RAX, mem(R15, SAVED_RSP));
+        a.mov_load(true, RCX, mem(R15, STACK_LIMIT));
+        a.mov_load(true, RSI, mem(R15, DEPTH));
+        a.op(None, true, &[0x89], R15, Rm::Reg(RDI)); // mov rdi, r15 (the caller)
+        a.op(None, true, &[0x89], RDX, Rm::Reg(R15)); // mov r15, rdx
+        for f in [SAVED_RSP, STACK_LIMIT, DEPTH, FUSED_IN] {
+            a.op(None, false, &[0xff], 6, mem(R15, f)); // push [r15+f]
+        }
+        a.mov_store(true, mem(R15, SAVED_RSP), RAX);
+        a.mov_store(true, mem(R15, STACK_LIMIT), RCX);
+        a.mov_store(true, mem(R15, DEPTH), RSI);
+        a.mov_store(true, mem(R15, FUSED_IN), RDI);
+        a.mov_load(true, R14, mem(R15, MEM_BASE));
+        for local in (1..6).rev() {
+            a.get(RAX, local);
+            a.byte(0x50); // push rax
+        }
+        a.mov_imm(RAX, l.badge);
+        a.byte(0x50);
+        a.op(None, false, &[0xff], 2, mem(R15, FUSED_OP)); // call [r15+FUSED_OP]
+        a.alu_imm(true, 0, Rm::Reg(RSP), 48);
+        a.mov_load(true, RCX, mem(R15, AUX));
+        for f in [FUSED_IN, DEPTH, STACK_LIMIT, SAVED_RSP] {
+            a.op(None, false, &[0x8f], 0, mem(R15, f)); // pop [r15+f]
+        }
+        a.bytes(&[0x41, 0x5f, 0x41, 0x5e]); // pop r15; pop r14
+        a.mov_store(true, mem(R15, AUX), RCX);
+        epilogue(a, false);
+        let next = a.b.len();
+        for at in skips {
+            let rel = (next - (at + 4)) as u32;
+            a.b[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+    }
+    host_call(a, import, &[0, 1, 2, 3, 4, 5]);
     epilogue(a, false);
 }
 
@@ -474,9 +601,151 @@ fn host_call(a: &mut Asm, import: u32, args: &[Local]) {
     a.mov_load(true, RAX, mem(R15, RESULT));
 }
 
+/// The locals that some path may read before writing, and so must start
+/// at zero. The other locals need no clearing: a forward must-analysis
+/// shows every read of them comes after a write on every path. Clearing
+/// only these is what makes a call into a big function (a dispatcher with
+/// hundreds of locals) cheap.
+pub fn read_before_write(f: &Func, nparams: usize) -> Vec<Local> {
+    let n = f.locals.len();
+    let words = n.div_ceil(64).max(1);
+    let full = vec![!0u64; words];
+    // Assigned on entry to each block; unreachable blocks stay "all".
+    let mut entry = vec![full.clone(); f.blocks.len()];
+    if f.blocks.is_empty() {
+        return Vec::new();
+    }
+    entry[0] = vec![0u64; words];
+    for p in 0..nparams {
+        entry[0][p / 64] |= 1 << (p % 64);
+    }
+    let def = |set: &mut [u64], l: Local| set[l as usize / 64] |= 1 << (l % 64);
+    let succs = |t: &Term| -> Vec<BlockId> {
+        match t {
+            Term::Jump(b) => vec![*b],
+            Term::Branch { then, other, .. } => vec![*then, *other],
+            Term::Switch { targets, default, .. } => {
+                let mut v = targets.clone();
+                v.push(*default);
+                v
+            }
+            Term::Return(_) | Term::Trap => Vec::new(),
+        }
+    };
+    let mut reachable = vec![false; f.blocks.len()];
+    reachable[0] = true;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, b) in f.blocks.iter().enumerate() {
+            if !reachable[i] {
+                continue;
+            }
+            let mut set = entry[i].clone();
+            for inst in &b.insts {
+                if let Some(d) = inst_def(inst) {
+                    def(&mut set, d);
+                }
+            }
+            for s in succs(&b.term) {
+                let s = s as usize;
+                let mut next: Vec<u64> = entry[s].iter().zip(&set).map(|(x, y)| x & y).collect();
+                if s == 0 {
+                    // The entry block also starts with only the parameters.
+                    next.iter_mut().zip(&entry[0]).for_each(|(x, y)| *x &= y);
+                }
+                if !reachable[s] || next != entry[s] {
+                    reachable[s] = true;
+                    entry[s] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut need = vec![0u64; words];
+    for (i, b) in f.blocks.iter().enumerate() {
+        if !reachable[i] {
+            continue;
+        }
+        let mut set = entry[i].clone();
+        let mut uses = |set: &[u64], l: Local| {
+            if set[l as usize / 64] & (1 << (l % 64)) == 0 {
+                need[l as usize / 64] |= 1 << (l % 64);
+            }
+        };
+        for inst in &b.insts {
+            inst_uses(inst, |l| uses(&set, l));
+            if let Some(d) = inst_def(inst) {
+                def(&mut set, d);
+            }
+        }
+        match &b.term {
+            Term::Branch { cond: l, .. } | Term::Switch { index: l, .. } => uses(&set, *l),
+            Term::Return(Some(l)) => uses(&set, *l),
+            _ => {}
+        }
+    }
+    (0..n as Local).filter(|l| need[*l as usize / 64] & (1 << (l % 64)) != 0).collect()
+}
+
+fn inst_def(i: &Inst) -> Option<Local> {
+    match i {
+        Inst::Const { dst, .. }
+        | Inst::Copy { dst, .. }
+        | Inst::Un { dst, .. }
+        | Inst::Bin { dst, .. }
+        | Inst::Select { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::GlobalGet { dst, .. }
+        | Inst::MemSize { dst }
+        | Inst::MemGrow { dst, .. } => Some(*dst),
+        Inst::Call { ret, .. } | Inst::CallIndirect { ret, .. } => *ret,
+        Inst::Store { .. } | Inst::GlobalSet { .. } | Inst::MemCopy { .. } | Inst::MemFill { .. } => None,
+    }
+}
+
+fn inst_uses(i: &Inst, mut u: impl FnMut(Local)) {
+    match i {
+        Inst::Const { .. } | Inst::GlobalGet { .. } | Inst::MemSize { .. } => {}
+        Inst::Copy { src, .. } | Inst::Un { src, .. } | Inst::GlobalSet { src, .. } => u(*src),
+        Inst::Bin { a, b, .. } => {
+            u(*a);
+            u(*b);
+        }
+        Inst::Select { cond, a, b, .. } => {
+            u(*cond);
+            u(*a);
+            u(*b);
+        }
+        Inst::Load { addr, .. } => u(*addr),
+        Inst::Store { src, addr, .. } => {
+            u(*src);
+            u(*addr);
+        }
+        Inst::MemGrow { delta, .. } => u(*delta),
+        Inst::MemCopy { dst, src, len } => {
+            u(*dst);
+            u(*src);
+            u(*len);
+        }
+        Inst::MemFill { dst, value, len } => {
+            u(*dst);
+            u(*value);
+            u(*len);
+        }
+        Inst::Call { args, .. } => args.iter().for_each(|l| u(*l)),
+        Inst::CallIndirect { index, args, .. } => {
+            u(*index);
+            args.iter().for_each(|l| u(*l));
+        }
+    }
+}
+
 fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func) {
     let nparams = m.sigs[f.sig as usize].params.len();
-    prologue(a, f.locals.len(), nparams, true);
+    let unset = read_before_write(f, nparams);
+    let zero = if unset.len() * 2 > f.locals.len() { Zero::All } else { Zero::Only(&unset) };
+    prologue(a, f.locals.len(), nparams, true, zero);
     let start = a.fixups.len();
     let mut blocks = vec![0usize; f.blocks.len()];
     for (i, b) in f.blocks.iter().enumerate() {

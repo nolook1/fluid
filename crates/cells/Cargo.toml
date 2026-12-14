@@ -79,6 +79,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "ramdisk"
+path = "src/bin/ramdisk.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "store"
+path = "src/bin/store.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
 test = false

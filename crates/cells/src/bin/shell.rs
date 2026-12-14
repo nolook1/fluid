@@ -7,12 +7,12 @@
 use cells::Shared;
 use interfaces::{
     Bench, BenchClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient,
-    Kv, KvClient, Net, NetClient, Pressure, PressureClient, pager,
+    Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient, pager,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?,pressure?\nheap=3\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?,pressure?,store?\nheap=3\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -280,6 +280,55 @@ impl Shell {
         }
     }
 
+    /// The storage path (shell → store → ramdisk): `bench` times it
+    /// through the ramdisk cell and inside the store cell alone (best of
+    /// five rounds); `test`
+    /// puts and checks `n` keys, one request each.
+    fn store(&mut self, what: &[u8], n: u64) {
+        let mut st = StoreClient::new(USES + 7);
+        match what {
+            // Five rounds, each path right after the other, keeping the
+            // fastest of each: load on the machine slows both alike.
+            b"bench" => match (0..5)
+                .try_fold((u64::MAX, u64::MAX), |(r, l), _| Ok::<_, u64>((r.min(st.bench(n)?), l.min(st.local(n)?))))
+            {
+                Ok((remote, local)) => {
+                    self.out(b"store: ");
+                    self.number(2 * n);
+                    self.out(b" operations through the ramdisk cell: ");
+                    self.number(remote);
+                    self.out(b" cycles each (inside one cell: ");
+                    self.number(local);
+                    self.out(b")\n");
+                }
+                Err(_) => self.out(b"store: no store cell, or it failed\n"),
+            },
+            b"test" => {
+                let mut bad = 0;
+                for k in 0..n {
+                    if st.put(k, k * 7 + 1).is_err() {
+                        bad += 1;
+                    }
+                }
+                for k in 0..n {
+                    if st.get(k) != Ok(k * 7 + 1) {
+                        bad += 1;
+                    }
+                }
+                self.out(b"store: ");
+                self.number(n);
+                if bad == 0 {
+                    self.out(b" keys put and read back; all correct\n");
+                } else {
+                    self.out(b" keys: ");
+                    self.number(bad);
+                    self.out(b" FAILURES\n");
+                }
+            }
+            _ => self.out(b"store: bench N or test N\n"),
+        }
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -304,7 +353,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -414,6 +463,11 @@ impl Shell {
             b"bench" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.bench(n.clamp(1, 100_000));
+            }
+            b"store" => {
+                let (what, n) = split(rest);
+                let n = n.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.store(what, n.clamp(1, 2000));
             }
             b"reclaim" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));

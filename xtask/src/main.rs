@@ -27,6 +27,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +54,7 @@ fn main() -> ExitCode {
         Some("sandbox") => sandbox_test(),
         Some("placement") => placement_test(),
         Some("reclaim") => reclaim_test(),
+        Some("fused") => fused_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
@@ -83,6 +85,8 @@ struct Build {
     features: Vec<String>,
     /// Cells the supervisor places on the sandbox rung (comma-separated).
     sandbox: &'static str,
+    /// Fused groups, `client>server` pairs (`FLUID_FUSE`).
+    fuse: &'static str,
     /// The placement policy cell may move cells at run time (otherwise
     /// they stay where they start).
     policy: bool,
@@ -101,6 +105,7 @@ impl Build {
             release,
             features: features.iter().map(|s| s.to_string()).collect(),
             sandbox: "",
+            fuse: "",
             policy: true,
             third_party: "",
             target_dir: workspace.join("target"),
@@ -121,6 +126,9 @@ impl Build {
         }
         if !self.sandbox.is_empty() {
             n.push_str("-sandbox");
+        }
+        if !self.fuse.is_empty() {
+            n.push_str("-fused");
         }
         if !self.policy {
             n.push_str("-fixed");
@@ -163,6 +171,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .env("FLUID_CELLS_DIR", &user_out)
             .env("FLUID_IR_DIR", &ir_out)
             .env("FLUID_SANDBOX", b.sandbox)
+            .env("FLUID_FUSE", b.fuse)
             .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
             .env("FLUID_THIRD_PARTY", b.third_party);
         if pkg == "cells" {
@@ -215,7 +224,7 @@ fn build(b: &Build) -> Result<PathBuf> {
 }
 
 /// Cells that are also built to IR for the sandbox rung.
-const IR_CELLS: [&str; 5] = ["console", "kv", "ping", "pinger", "shell"];
+const IR_CELLS: [&str; 7] = ["console", "kv", "ping", "pinger", "shell", "ramdisk", "store"];
 
 /// Builds the rustc backend, then the IR cells through it; returns the
 /// directory holding the IR modules. The backend needs its own pinned
@@ -324,6 +333,9 @@ fn ovmf() -> Result<(PathBuf, PathBuf)> {
 
 /// The QEMU command line shared by every mode. The machine is pinned
 /// (q35, qemu64 CPU, 256 MiB, one CPU) so runs are comparable.
+/// Run QEMU with `-icount` (see [`qemu`]).
+static ICOUNT: AtomicBool = AtomicBool::new(false);
+
 fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let (code, vars) = ovmf()?;
     // The firmware writes to its variable store, so each ESP gets a copy.
@@ -332,6 +344,9 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let mut cmd = Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()));
     cmd.args(["-machine", "q35", "-cpu", "qemu64,+nx", "-m", "256M", "-smp", "1"])
         .args(["-display", "none", "-no-reboot", "-net", "none"])
+        // One time-stamp tick per guest instruction: measurements become
+        // exact instruction counts, the same on every run and machine.
+        .args(if ICOUNT.load(Ordering::Relaxed) { &["-icount", "shift=0"][..] } else { &[][..] })
         // VT-d, so driver cells' DMA is confined. Interrupt remapping is not
         // used yet.
         .args(["-device", "intel-iommu,intremap=off"])
@@ -481,6 +496,11 @@ fn shell_session(
         let broken = !allow_crashes
             && (out.contains("panic in cell") || out.contains(") crashed (") || out.contains("sandbox: cell"));
         if broken || start.elapsed() > BOOT_TIMEOUT {
+            // Let the rest of the panic message arrive before stopping.
+            thread::sleep(Duration::from_millis(500));
+            while let Ok(chunk) = rx.try_recv() {
+                out.push_str(&strip_ansi(&String::from_utf8_lossy(&chunk).replace('\r', "")));
+            }
             let _ = child.kill();
             let _ = child.wait();
             for l in out[printed..].lines() {
@@ -645,7 +665,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 11 cells running",
+            "supervisor: 13 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -843,6 +863,98 @@ fn sandbox_test() -> Result {
 /// there demote it again, and its table moves with it. `ping` is built as
 /// third-party code, so the supervisor refuses to put it in the sandbox
 /// even though the build asks for it.
+/// Cycles per operation through the ramdisk cell, and inside one cell,
+/// from the shell's `store bench`.
+fn store_bench(out: &str) -> Result<(u64, u64)> {
+    let line = out
+        .lines()
+        .find_map(|l| l.split("operations through the ramdisk cell: ").nth(1))
+        .ok_or("store bench did not report a measurement")?;
+    let n = |s: &str| s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().map_err(|e| e.to_string());
+    let (remote, rest) = line.split_once(" cycles each").ok_or("bad store line")?;
+    let local = rest.split("inside one cell: ").nth(1).ok_or("bad store line")?;
+    Ok((n(remote)?, n(local)?))
+}
+
+/// Phase 8 "done when": the storage path (store → ramdisk) fused runs
+/// close to the same code compiled as one cell, and a fused group whose
+/// ramdisk crashes mid-write recovers as one, with every key intact.
+fn fused_test() -> Result {
+    eprintln!("xtask: fused test: the storage path on each rung, then crashes inside a fused group");
+    let image = root().join("target").join("fused-test.img");
+    let configs = [
+        ("address-space rung (IPC)", "", ""),
+        ("sandbox rung (direct calls through the host)", "console,shell,store,ramdisk", ""),
+        ("fused rung", "console,shell,store,ramdisk", "store>ramdisk"),
+    ];
+    // Cycles first (what each rung costs in time, kernel transitions
+    // included), then the fused rung again counting instructions with
+    // `-icount`: exact, where cycles under emulation vary by 2x with the
+    // host's load.
+    let mut runs = Vec::new();
+    for (i, &(what, sandbox, fuse)) in configs.iter().chain(&configs[2..]).enumerate() {
+        let icount = i == configs.len();
+        ICOUNT.store(icount, Ordering::Relaxed);
+        let mut b = Build::new(true, &["qemu-exit"]);
+        b.policy = false;
+        b.sandbox = sandbox;
+        b.fuse = fuse;
+        let esp = build(&b)?;
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        let (code, out) = shell_session(&esp, &image, &["store test 50", "store bench 200", "halt"], None, false)?;
+        let _ = fs::write(root().join("target").join(format!("fused-test-{i}.log")), &out);
+        if code != QEMU_SUCCESS || !out.contains("store: 50 keys put and read back; all correct") {
+            return Err(format!("fused test ({what}): store test failed or status {code}"));
+        }
+        if !fuse.is_empty() && !out.contains("supervisor: fused ramdisk into store") {
+            return Err("fused test: the supervisor did not fuse ramdisk into store".into());
+        }
+        let (remote, local) = store_bench(&out)?;
+        let unit = if icount { "instructions" } else { "cycles" };
+        eprintln!("xtask: {what}: {remote} {unit} per operation; the same code in one cell {local}");
+        runs.push((remote, local));
+    }
+    ICOUNT.store(false, Ordering::Relaxed);
+    // The bar until the optimising compiler (Phase 9): fused within 2x of
+    // one cell in instructions, and faster than the sandbox rung in time.
+    // Every layer of Rust plumbing on the call path costs hundreds of
+    // instructions in the unoptimised IR, so "close to one cell" needs
+    // that compiler.
+    let (fused, local) = runs[3];
+    let (sandboxed, fused_cycles) = (runs[1].0, runs[2].0);
+    if fused > 2 * local || fused_cycles * 2 > sandboxed {
+        return Err(format!(
+            "fused test: fused {fused} instructions per operation against one cell's {local}; {fused_cycles} cycles \
+             against the sandbox rung's {sandboxed}"
+        ));
+    }
+
+    eprintln!("xtask: fused test: the ramdisk crashes at random points inside fused calls");
+    let mut b = Build::new(true, &["qemu-exit", "cells/inject-faults"]);
+    b.policy = false;
+    b.sandbox = "console,shell,store,ramdisk";
+    b.fuse = "store>ramdisk";
+    let esp = build(&b)?;
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, out) = shell_session(&esp, &image, &["store test 300", "halt"], None, true)?;
+    let _ = fs::write(root().join("target").join("fused-test-inject.log"), &out);
+    let crashes = out.matches("inject: crashing at ramdisk").count();
+    let rolled = out.matches("supervisor: ramdisk rolled back").count();
+    if code != QEMU_SUCCESS || !out.contains("store: 300 keys put and read back; all correct") {
+        return Err(format!("fused test: keys were lost or wrong under crashes (status {code})"));
+    }
+    if crashes == 0 || rolled < crashes {
+        return Err(format!("fused test: {crashes} crashes but {rolled} group rollbacks of the ramdisk"));
+    }
+    eprintln!(
+        "xtask: fused test passed: fused {:.2}x one cell's instructions, {:.1}x faster than the sandbox rung; \
+         {crashes} crashes inside fused calls, each rolled back the whole group, all 300 keys correct",
+        fused as f64 / local.max(1) as f64,
+        sandboxed as f64 / fused_cycles.max(1) as f64
+    );
+    Ok(())
+}
+
 /// Phase 7 "done when": under memory pressure, the pager's ECS reclaim
 /// stalls the workload less than the FIFO baseline, with every page's
 /// contents intact.
@@ -1140,6 +1252,7 @@ fn test() -> Result {
     placement_test()?;
     reclaim_test()?;
     undo_test()?;
+    fused_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }
@@ -1152,6 +1265,7 @@ fn repro() -> Result {
         release: true,
         features: vec![],
         sandbox: "console,ping,pinger",
+        fuse: "",
         policy: true,
         third_party: "",
         workspace: ws.clone(),
@@ -1164,6 +1278,7 @@ fn repro() -> Result {
         release: true,
         features: vec![],
         sandbox: "console,ping,pinger",
+        fuse: "",
         policy: true,
         third_party: "",
         target_dir: copy_dir.join("target"),

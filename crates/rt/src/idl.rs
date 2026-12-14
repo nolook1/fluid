@@ -105,6 +105,35 @@ pub fn badge() -> u64 {
 /// Client side of one operation. `attached` is the frame slot last
 /// attached to this server (0 for none), re-attached after a restart.
 pub fn invoke(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
+    #[cfg(target_arch = "x86")]
+    if let Some(r) = fused_call(ep, label, args) {
+        return r;
+    }
+    send_request(ep, attached, label, args, replay)
+}
+
+/// The fused rung's path, kept out of [`send_request`]: the unoptimising
+/// IR compiler clears every local of a function on entry, so a fused
+/// call must not pay for the message path's locals.
+#[cfg(target_arch = "x86")]
+#[inline(never)]
+fn fused_call(ep: u64, label: u64, args: &[u64]) -> Option<Result<u64, u64>> {
+    if args.len() > 4 {
+        return None;
+    }
+    let w = |i: usize| if i < args.len() { args[i] } else { 0 };
+    // SAFETY: imports the compiler resolves (fused rung) or the host
+    // answers with status 0 ("not fused").
+    let (value, status) = unsafe { (fluid_fused(ep, label, w(0), w(1), w(2), w(3)), fluid_aux_get()) };
+    match status {
+        FUSED_OK => Some(Ok(value)),
+        FUSED_ERR => Some(Err(value)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
     let mut tries = 0;
     loop {
         match ipc::call(ep, label, args, &[]) {
@@ -202,7 +231,8 @@ fn park(slot: u64, save: &mut impl FnMut(&mut [u8]) -> Option<usize>) {
 /// Server loop shared by every interface. `dispatch` gets the message and
 /// returns the result; `attach` gets the slot a received frame landed in;
 /// `save` and `restore` carry the server's state across a move to
-/// another rung (`rt::placement`).
+/// another rung (`rt::placement`). `fused` is the same dispatch as a plain
+/// function and its data, for callers fused with this cell.
 pub fn serve(
     ep: u64,
     first_cap_slot: u64,
@@ -210,8 +240,16 @@ pub fn serve(
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
     mut save: impl FnMut(&mut [u8]) -> Option<usize>,
     mut restore: impl FnMut(&[u8]),
+    fused: Fused,
 ) -> ! {
     restore_moved(&mut restore);
+    #[cfg(target_arch = "x86")]
+    // SAFETY: `fused`'s data outlives this function, which never returns.
+    unsafe {
+        *(&raw mut FUSED) = Some(fused)
+    };
+    #[cfg(not(target_arch = "x86"))]
+    let _ = fused;
     let slot = core::cell::Cell::new(first_cap_slot);
     // Requests served since the last load report to the supervisor.
     let served = core::cell::Cell::new(0u64);
@@ -372,9 +410,67 @@ pub fn dispatch_direct(label: u64, words: [u64; 4], info: u64, badge: u64) -> u6
     0
 }
 
+// The fused rung (Phase 8). A call through `fluid_fused` on an endpoint
+// whose server is fused with this cell is compiled into a direct call of
+// the server's `fluid_op` (see `cellir::x64::compile_fused`), which runs
+// the server's handler on this cell's thread and stack: no message, no
+// host, no server loop. The status travels in the context's `aux` word.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" {
+    fn fluid_fused(ep: u64, label: u64, w0: u64, w1: u64, w2: u64, w3: u64) -> u64;
+    fn fluid_aux_get() -> u64;
+    fn fluid_aux_set(v: u64);
+}
+
+#[cfg(target_arch = "x86")]
+const FUSED_OK: u64 = 1;
+#[cfg(target_arch = "x86")]
+const FUSED_ERR: u64 = 2;
+
+/// A fused entry: an interface's dispatch as a plain function, and the
+/// server it dispatches to. A plain function, not a closure behind a
+/// `dyn` pointer: the fused path is the hot path, and each layer of
+/// indirection costs a call in the IR compiler.
+#[doc(hidden)]
+pub type Fused = (fn(*const (), &Msg) -> Result<u64, u64>, *const ());
+
+/// The server's handler for fused calls: the interface's dispatch only.
+/// Tracing, load reports and checkpoints belong to the fused group's
+/// entry, whose request this is part of.
+#[cfg(target_arch = "x86")]
+static mut FUSED: Option<Fused> = None;
+
+/// A fused caller's request (exported as `fluid_op`). Status 0 if this
+/// cell is not serving yet, so the caller falls back to a message.
+#[cfg(target_arch = "x86")]
+pub fn fused_op(badge: u64, label: u64, words: [u64; 4]) -> u64 {
+    // SAFETY: set once by `serve`, which never returns; a fused group runs
+    // one request at a time on its entry's thread.
+    let (status, value) = match unsafe { *(&raw const FUSED) } {
+        None => (0, 0),
+        Some((dispatch, server)) => {
+            BADGE.store(badge, Ordering::Relaxed);
+            let m = Msg { badge, label, words, word_count: 4, caps: 0 };
+            match dispatch(server, &m) {
+                Ok(v) => (FUSED_OK, v),
+                Err(e) => (FUSED_ERR, e),
+            }
+        }
+    };
+    // SAFETY: an intrinsic: writes this cell's context word.
+    unsafe { fluid_aux_set(status) };
+    value
+}
+
 /// Reads the arguments of a received message.
 pub fn args<const N: usize>(m: &Msg) -> [u64; N] {
-    core::array::from_fn(|i| ipc::word(m, i))
+    // A plain loop, not `core::array::from_fn`: every request runs this,
+    // and the IR compiler does not optimise away `from_fn`'s layers.
+    let mut a = [0; N];
+    for (i, w) in a.iter_mut().enumerate() {
+        *w = ipc::word(m, i);
+    }
+    a
 }
 
 /// Declares an interface; see the [module documentation](self).
@@ -451,11 +547,8 @@ macro_rules! interface {
         /// Serves the interface on `ep` forever. Frames received through
         /// `attach` land in consecutive slots from `first_cap_slot`.
         $vis fn $serve<S: $name>(server: &mut S, ep: u64, first_cap_slot: u64) -> ! {
-            let server = core::cell::RefCell::new(server);
-            $crate::idl::serve(
-                ep,
-                first_cap_slot,
-                |m| match m.label {
+            fn dispatch<S: $name>(server: &core::cell::RefCell<&mut S>, m: &$crate::sys::Msg) -> Result<u64, u64> {
+                match m.label {
                     $(
                         $label => {
                             let [$($arg),*] = $crate::idl::args(m);
@@ -463,10 +556,23 @@ macro_rules! interface {
                         }
                     )*
                     _ => Err($crate::idl::err::UNSUPPORTED),
-                },
+                }
+            }
+            let server = core::cell::RefCell::new(server);
+            let fused: $crate::idl::Fused = (
+                // SAFETY: the data is `server` below, which lives as long as
+                // the cell: `serve` never returns.
+                |p, m| dispatch::<S>(unsafe { &*(p as *const core::cell::RefCell<&mut S>) }, m),
+                &server as *const core::cell::RefCell<&mut S> as *const (),
+            );
+            $crate::idl::serve(
+                ep,
+                first_cap_slot,
+                |m| dispatch(&server, m),
                 |slot| server.borrow_mut().attach(slot),
                 |out| server.borrow_mut().save_state(out),
                 |state| server.borrow_mut().restore_state(state),
+                fused,
             )
         }
     };

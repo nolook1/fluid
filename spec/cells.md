@@ -389,3 +389,56 @@ policy diverges at a step replay can name.
 
 **Not done in Phase 7:** device management as ECS systems waits for the
 remaining Phase 6 drivers and hotplug, which give it devices to manage.
+
+## 8. The fused rung (Phase 8)
+
+Two IR cells in the sandbox can be **fused**: the client's calls to the
+server become direct calls in compiled code (`spec/ir.md` §6, fused
+calls), with no host and no message. `FLUID_FUSE=client>server` at build
+time asks for it; the supervisor checks, and refuses with a reason, unless:
+
+* both are active in the sandbox, first party and hold no secrets;
+* both have `checkpoint=yes` (a fused group must be replayable);
+* the client uses the server, the server has exactly one user, and
+  neither is already fused.
+
+**One recovery unit.** The group's entry (the client) runs every request;
+the server's code runs inside it. When the entry commits a request, the
+supervisor commits the server's pages too; when either traps, both roll
+back to the last commit, and the request is replayed under the usual
+replay rules (§4). `check_move` refuses to move a fused cell.
+
+**Outbox.** Inside a fused call the server may make no system calls but
+debug output: anything else traps (`fused_syscall`), and the whole group
+rolls back. So every effect that leaves the group goes through the
+entry, whose outgoing calls follow the same replay rules as an unfused
+cell's. Debug output from a request that is later rolled back is not
+withdrawn.
+
+**Measured** (`cargo xtask fused`; `store` over `ramdisk`, 400 operations,
+each a 4 KiB block read, and for puts a write):
+
+| Path | Per operation | Same code in one cell |
+| --- | --- | --- |
+| address-space rung (IPC) | 244k cycles | 3.2k (native) |
+| sandbox rung | 671k cycles | 77k (IR) |
+| fused rung | 191k cycles; 50.3k instructions | 110k; 30.9k instructions |
+
+Fused is 1.63× one cell in instructions and 3.5× faster than the sandbox
+rung. Instruction counts come from `-icount` and are exact; cycles under
+emulation vary up to 2× with the host's load. The gap to one cell is not
+the switch, which is a few dozen instructions: an empty fused call costs
+about 6,000, spread over some ten layers of Rust (client stub, `invoke`,
+`fluid_op`, the interface's dispatch, `RefCell`, `Result`), each costing
+300 to 1,000 instructions in IR that is not yet optimised. Closing it is
+the optimising compiler's job (Phase 9). With `cells/inject-faults`, the
+ramdisk crashes halfway through writes inside fused calls: in the test,
+20 crashes, each rolling back the whole group, and all 300 keys correct.
+
+Prior art: fusing protection domains has a long line: Lightweight RPC and
+thread migration (Bershad et al. 1990; Ford and Lepreau 1994), Singularity
+(software-isolated processes sharing an address space), Theseus (cells as
+crates in one address space), and Wasm component linking. What is
+specific here is that fusion is a runtime placement decision over the
+same verified IR, and that the fused group shares kernel undo.
+
