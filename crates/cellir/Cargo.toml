@@ -1,0 +1,10 @@
+[package]
+name = "cellir"
+description = "The cell IR: module format, encoding, validator and the reference interpreter that is its executable specification."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

@@ -7,6 +7,10 @@ name = "boot-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cellir"
+version = "0.1.0"
+
+[[package]]
 name = "cells"
 version = "0.1.0"
 dependencies = [
