@@ -66,13 +66,14 @@ fn main() -> ExitCode {
         Some("bugreport") => bugreport_test(),
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
+        Some("restart") => restart_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|repro|size|verify|ci> [--release] [--check] [--window]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -831,6 +832,29 @@ fn desktop_test() -> Result {
         return Err("desktop test: the desktop uses 400 MiB or more".into());
     }
     eprintln!("xtask: desktop test passed");
+    Ok(())
+}
+
+/// A cell restarted from scratch attaches its frames to its servers
+/// again: the shell crashes itself, natively and in the sandbox (where the
+/// attach is a direct call), and must come back and work.
+fn restart_test() -> Result {
+    eprintln!("xtask: restart test: the shell crashes and restarts from scratch");
+    for sandbox in ["", "console,shell"] {
+        let mut b = Build::new(true, &["qemu-exit"]);
+        b.policy = false;
+        b.sandbox = sandbox;
+        let esp = build(&b)?;
+        let image = root().join("target").join("restart-test.img");
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        let (code, out) = shell_session(&esp, &image, &["crash", "ls", "halt"], None, true)?;
+        let after = out.split("fluid> crash").nth(1).unwrap_or("");
+        let rung = if sandbox.is_empty() { "address-space rung" } else { "sandbox" };
+        if code != QEMU_SUCCESS || !after.contains("readme.txt  85 bytes") || after.contains("attach console buffer") {
+            return Err(format!("restart test: the shell did not come back in the {rung} (status {code})"));
+        }
+        eprintln!("xtask: restart test: the shell crashed and came back in the {rung}");
+    }
     Ok(())
 }
 
@@ -1846,6 +1870,7 @@ fn test() -> Result {
     bugreport_test()?;
     cache_test()?;
     desktop_test()?;
+    restart_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

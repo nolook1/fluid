@@ -312,6 +312,13 @@ pub fn serve(
             if m.caps == 1 {
                 let r = attach(slot.get());
                 slot.set(slot.get() + 1);
+                // The next capability lands in the next slot. Set it now,
+                // not only at the next receive: a direct call (sandbox
+                // rung) delivers into the slot the IPC buffer names
+                // while this thread is still inside its last receive.
+                // Without this, a client restarted from scratch could not
+                // attach its frames again (they collided with the old one).
+                ipc::set_recv_slots(&[slot.get()]);
                 r
             } else {
                 Err(err::INVALID)

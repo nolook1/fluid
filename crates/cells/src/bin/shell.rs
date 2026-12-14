@@ -427,7 +427,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -519,6 +519,9 @@ impl Shell {
                 }
                 _ => self.out(b"kv: no key-value cell\n"),
             },
+            // Crashes the shell itself: it restarts from scratch and
+            // attaches its frames to its servers again.
+            b"crash" => panic!("crash requested"),
             b"kv" if rest == b"crash" => {
                 let r = self.kv.crash();
                 self.out(if r == Err(err::RESTARTED) {
