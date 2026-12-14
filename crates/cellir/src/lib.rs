@@ -43,7 +43,7 @@ pub const MAX_ITEMS: u32 = 0x10_0000;
 /// Call depth at which a call traps with [`Trap::StackExhausted`].
 pub const MAX_DEPTH: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     I32,
     I64,
@@ -72,7 +72,7 @@ pub type BlockId = u32;
 /// Index in the function index space: imports first, then functions.
 pub type FuncId = u32;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Sig {
     pub params: Vec<Ty>,
     pub result: Option<Ty>,

@@ -1,0 +1,19 @@
+[package]
+name = "rustc_codegen_cellir"
+description = "A rustc code-generation backend that emits cell IR."
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+cellir = { path = "../crates/cellir" }
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# Not part of the main workspace: it needs the pinned nightly.
+[workspace]
