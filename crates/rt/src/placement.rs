@@ -102,7 +102,15 @@ pub mod refused {
     /// such cell or rung.
     pub const BUSY: u64 = 4;
     pub const INVALID: u64 = 5;
+    /// Not now: the user is interacting (input in the last half second),
+    /// and a move must not land inside a frame or input deadline. Ask
+    /// again later (Phase 10).
+    pub const DEFERRED: u64 = 6;
 }
+
+/// From the compositor (a `launcher=yes` cell) to the supervisor: input
+/// arrived; keep placement changes away for `words[0]` milliseconds.
+pub const INTERACTIVE: u64 = 0x1a7e;
 
 /// The invariants, checked by the supervisor on every placement whatever
 /// asked for it: code that may be hostile stays behind a hardware

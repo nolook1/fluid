@@ -75,7 +75,7 @@ A crashing component usually causes a hiccup of milliseconds, not a system crash
 - **External effects wait in an outbox.** Packets, DMA transfers and disk flushes are released only when a request commits, so replay happens before anything leaves the machine.
 - **Replayability is declared in the interface.** Each operation is marked replayable, idempotent (safe to repeat) or irreversible. Cells with irreversible operations never fuse; if one crashes mid-request, that request fails with an error instead of being replayed.
 - After recovery, the cell or group is demoted one rung.
-- **A request that keeps crashing is quarantined, not replayed until it gives up.** Replays are capped, and a request that crashes the same cell deterministically is refused from then on, with the cell demoted (decided 2026-12-14; today the stub replays 16 times).
+- **A request that keeps crashing is quarantined, not replayed until it gives up.** Replays are capped, and a request that crashes the same cell deterministically is refused from then on, with the cell demoted (decided 2026-12-14). Since Phase 10 the stub replays at most three times and then quarantines the request in that client; quarantine across clients and demotion for it are not built.
 - **Checkpoints copy only what changed.** A commit or rollback touches only pages dirtied since the last checkpoint, not the cell's whole state (decided 2026-12-14). This waits on the mixed-state fix: a blocked request can let a direct call run between its two halves, and a checkpoint taken then saves a mixture of both.
 
 The same per-cell state model allows live updates: a driver or file system can be replaced without rebooting.
@@ -106,7 +106,7 @@ Work is scheduled by the deadline of the user action that caused it, and idle co
 - A click's 8 ms frame deadline follows the work to the GPU, and every cell schedules by it.
 - Background indexing carries a low-energy, no-deadline passport and runs only on efficiency cores when the system is idle.
 - End-to-end tracing comes for free: a slow click shows exactly where its time went.
-- Placement changes that are not urgent (moving or re-fusing cells, re-lowering code) wait until no frame or input deadline is close, so they never land inside a latency-critical window (decided 2026-12-14).
+- Placement changes that are not urgent (moving or re-fusing cells, re-lowering code) wait until no frame or input deadline is close, so they never land inside a latency-critical window (decided 2026-12-14). Since Phase 10 input defers moves for 500 ms; frame deadlines do not yet, because nothing draws on a deadline.
 
 **Idle means near zero.** Cells are event-driven, not threads: an idle cell has no stack and no running thread. Its code pages can be dropped (reloadable from the native-code cache) and its state compressed. Services start on demand, and the UI uses a native toolkit rather than embedded web engines. The target is a graphical desktop idling in roughly 200–400 MB.
 
@@ -325,7 +325,7 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 - Mixed-state checkpoints: a blocking call inside a request releases the cell's lock, so a direct call can run between the two halves of a request, and the next commit checkpoints that mixed state. This blocks dirty-only checkpoints.
 - Capabilities received and frames attached after the last commit survive a rollback.
 - A cell restarted from scratch (not resumed) attaches its shared frames to its servers again, and the servers refuse because the old mappings are still there. Found in Phase 8: a crash of the shell loops for this reason. Servers that crash in their first request now resume instead, but the re-attach problem itself is open.
-- No demotion or quarantine of a cell that keeps crashing on the same request (the stub gives up after 16 replays). Phase 9 made this concrete: a request that crashes a cell deterministically is replayed 16 times and crashes it 17 times, which is why the bug-report test's operation is marked irreversible. Capped replays and quarantine are planned **(P10)**.
+- Quarantine is per client since Phase 10: after a crash and three replays the stub fails the request with `QUARANTINED` and refuses to send it again (the bug-report test's request now crashes ping four times instead of 17). Another client can still send the same request, and a quarantine does not demote the server.
 - No checkpoints of device state.
 - Paged cells trust their pager with their whole address space, and their crashes stop at the pager instead of going to kernel undo.
 - A fault in the sandbox host's own code still restarts the whole sandbox.
@@ -393,7 +393,8 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 - **Desktop.** A compositor cell owns the display and draws windows with title bars, a pointer and a top bar with a launcher; windows are raised by clicking and moved by dragging. Two input driver cells (virtio keyboard and tablet, behind the IOMMU) use MSI-X, which the substrate now supports. Two apps, Notes (a text area) and Monitor (RAM in use and cells running), are cells that start on demand when their launcher button is clicked (about 0.6 ms each to start under QEMU). An app's window is its own heap pages, attached to the compositor; the compositor signals the app's notification when it has an event, so an idle app sleeps. The toolkit is about 230 lines: surfaces, a 5×7 font scaled by two, buttons and a text area.
 - **Idle.** The substrate's timer runs only while a thread runs. Test (`cargo xtask desktop`): the launcher is clicked through QMP, text typed with the virtio keyboard and checked, both apps open, then nothing for 10 seconds: 1 wakeup from idle and 0 timer ticks (the wakeup is the serial line delivering the next shell command).
 - **Memory.** With the desktop and both apps open, 33 MiB of usable RAM is in use. Counting the substrate's image (7 MiB) and boot memory the substrate never reclaims (52 MiB), 92 MiB. This is far below the 400 MB target, but the comparison is not like-for-like: there is no font rendering beyond a bitmap font, no images, no GPU, no audio and two tiny apps, and five IR cells sit compiled and dormant in the sandbox. Init now gets the largest free run of RAM (159 MiB of a 256 MiB guest) instead of a fixed 32 MiB.
-- **Not done yet in this phase:** audio; dropping idle cells' code pages; energy budgets in passports; the review items (placement deferred away from input deadlines, capped replays and quarantine, frame handover, lowering a fused group as one unit, proven bounds-check removal). The desktop runs only in QEMU: the MacBook Pro needs the parked USB HID work first.
+- **From the review, done:** placement changes wait for input to settle (the compositor reports input; a move asked for within 500 ms of it is deferred, and the test sees kv's promotion deferred during input and done afterwards), and capped replays with per-client quarantine (above, under kernel undo).
+- **Not done yet in this phase:** audio; dropping idle cells' code pages; energy budgets in passports; the remaining review items (frame handover, lowering a fused group as one unit, proven bounds-check removal). The desktop runs only in QEMU: the MacBook Pro needs the parked USB HID work first.
 
 ### Phase 11: Security hardening
 

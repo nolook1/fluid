@@ -837,6 +837,10 @@ struct Supervisor {
     links: Links,
     /// The mover thread's notification (0: no mover, placement is fixed).
     mover: u64,
+    /// No moves before this time stamp: input is in progress (Phase 10).
+    quiet_until: u64,
+    /// A move was deferred since the last input report (printed once).
+    deferred: bool,
     moving: Option<Move>,
     s: Slots,
     tsc_khz: u64,
@@ -872,6 +876,7 @@ fn refusal(code: u64) -> &'static str {
         placement::refused::SECRETS => "it holds secrets, so it never shares an address space",
         placement::refused::NO_IR => "it has no IR build, no endpoint, or owns hardware that cannot be handed over",
         placement::refused::BUSY => "already there, or another move is in progress",
+        placement::refused::DEFERRED => "the user is interacting; deferred",
         _ => "invalid request",
     }
 }
@@ -900,6 +905,8 @@ pub fn run(s: &mut Slots) -> ! {
         fault_ep,
         links: Links { migrate: 0, board: board_frame, note },
         mover: 0,
+        quiet_until: 0,
+        deferred: false,
         moving: None,
         s: Slots(s.0),
         tsc_khz: sys::tsc_khz().max(1),
@@ -1327,6 +1334,11 @@ impl Supervisor {
             placement::PARKED => return self.parked(i, m.words[0]),
             abi::LAUNCH if cell.launcher => return Some(self.launch(m.words[0])),
             abi::MEMINFO => return Some(self.meminfo(m.words[0])),
+            placement::INTERACTIVE if cell.launcher => {
+                self.quiet_until = sys::rdtsc() + m.words[0].min(2000) * self.tsc_khz;
+                self.deferred = false;
+                return Some(0);
+            }
             abi::READY => {
                 let (crashed_at, restarts) = match (cell.rung, cell.k, self.host.as_mut()) {
                     (rung::SANDBOX, Some(k), Some(h)) => {
@@ -1574,6 +1586,15 @@ impl Supervisor {
     /// started, or why not (`placement::refused`). The invariants are
     /// checked here, whoever asks.
     fn request_move(&mut self, i: usize, to: u64) -> u64 {
+        // Not inside an input or frame deadline: moves are not urgent.
+        if sys::rdtsc() < self.quiet_until {
+            if !self.deferred {
+                let name = self.cells.get(i).and_then(|c| c.as_ref()).map_or("?", |c| c.name);
+                println!("supervisor: deferred moving {name} to the {} rung: input in progress", rung::name(to));
+                self.deferred = true;
+            }
+            return placement::refused::DEFERRED;
+        }
         let r = self.check_move(i, to).and_then(|()| self.begin_move(i, to).map_err(|_| placement::refused::INVALID));
         match r {
             Ok(()) => 0,

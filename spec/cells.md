@@ -144,14 +144,20 @@ about 0.2 ms.
 
 **Replay.** The client stub holds its request until answered. On `NoReply`
 it re-attaches its shared frame and re-sends `Idempotent` and `Replayable`
-operations (up to 16 times); an `Irreversible` operation fails with
+operations (up to 3 times); an `Irreversible` operation fails with
 `RESTARTED`, because the stub cannot tell whether its effect happened.
+A request that crashed its server on the first try and on every replay
+is treated as the cause (Phase 10): the stub fails it with
+`QUARANTINED`, prints that it did, and from then on fails the same
+request (same endpoint, operation and arguments; the last 8 such) without
+sending it.
 
 Not yet: the outbox (holding a request's external effects until it
 commits, which would let irreversible operations be replayed too),
-checkpoints of device state, and cells that keep crashing on the same
-request (the stub gives up after 16 replays; the supervisor never demotes
-or quarantines a cell yet).
+checkpoints of device state, and quarantine that holds across clients:
+it lives in each client's stub, so another client can still send the
+same crashing request, and only the placement policy's crash count
+demotes the server.
 
 ## 5. Placement and the sandbox rung (Phase 4)
 
@@ -535,6 +541,11 @@ supervisor, which starts a `start=demand` cell in under a millisecond
 under QEMU and replies 0 (started), 1 (already running) or 2 (refused).
 `MEMINFO` (any cell) returns RAM in use, total RAM, cells running, or
 the part init handed out.
+
+**Input defers placement.** On input the compositor tells the supervisor
+(`INTERACTIVE`, at most every 100 ms) to keep moves away for 500 ms; a
+move asked for meanwhile is refused with `DEFERRED`, and the policy asks
+again on its next decision.
 
 **Idle.** Nothing in the desktop has a timer. The substrate stops its
 own timer when the processor goes idle (tickless idle), so an untouched

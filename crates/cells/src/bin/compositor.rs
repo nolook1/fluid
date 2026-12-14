@@ -145,6 +145,9 @@ struct Desktop {
     moved: bool,
     redraws: u64,
     events: u64,
+    /// When the supervisor last heard of input, and the TSC rate.
+    told: u64,
+    khz: u64,
 }
 
 fn dispi(reg: u64, v: u16) {
@@ -412,6 +415,13 @@ impl Compositor for Desktop {
         if !self.on {
             return Ok(0);
         }
+        // Tell the supervisor the user is interacting, at most every
+        // 100 ms, so placement changes wait (Phase 10).
+        let now = sys::rdtsc();
+        if now.wrapping_sub(self.told) > self.khz * 100 {
+            self.told = now;
+            let _ = sys::call(cell::SUPERVISOR, rt::placement::INTERACTIVE, [500, 0, 0, 0]);
+        }
         match (kind, code) {
             (EV_KEY, BTN_LEFT) => self.click(value != 0),
             (EV_KEY, 42 | 54) => self.shift = value != 0,
@@ -576,6 +586,8 @@ fn main() -> ! {
         moved: false,
         redraws: 0,
         events: 0,
+        told: 0,
+        khz: sys::tsc_khz().max(1),
     };
     d.compose(SCREEN);
     rt::println!("compositor: {W}x{H}, 32 bits per pixel");

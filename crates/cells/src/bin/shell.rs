@@ -272,7 +272,11 @@ impl Shell {
                 Err(e) => {
                     self.out(b"bench check: the ping cell failed on ");
                     self.number(x);
-                    self.out(if e == err::RESTARTED { b" and was restarted\n" } else { b"\n" });
+                    self.out(match e {
+                        err::RESTARTED => b" and was restarted\n",
+                        err::QUARANTINED => b" on every try; the request is quarantined\n",
+                        _ => b"\n",
+                    });
                     return;
                 }
             }

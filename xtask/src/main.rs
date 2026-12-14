@@ -731,6 +731,11 @@ fn desktop_test() -> Result {
     let script = [
         "desktop",
         "@wait compositor: desktop started",
+        // Input, then load that makes the policy want to move the
+        // key-value cell: the move waits until the input has settled.
+        "@point 600 500",
+        "@click",
+        "kvtest 300",
         "@point 160 15",
         "@click",
         "@wait notes: window open",
@@ -747,6 +752,10 @@ fn desktop_test() -> Result {
         "@point 260 15",
         "@click",
         "@wait monitor: RAM in use",
+        // Once the input has settled, the same load does move it.
+        "@sleep 700",
+        "kvtest 300",
+        "@wait supervisor: moved kv to the sandbox rung",
         "@sleep 500",
         "@shot desktop-test",
         // Idle: nothing typed or moved for ten seconds.
@@ -759,7 +768,14 @@ fn desktop_test() -> Result {
     if code != QEMU_SUCCESS {
         return Err(format!("desktop test: exited with status {code}"));
     }
-    for w in ["virtio-keyboard: ", "virtio-tablet: ", "started cell notes", "started cell monitor"] {
+    for w in [
+        "virtio-keyboard: ",
+        "virtio-tablet: ",
+        "started cell notes",
+        "started cell monitor",
+        "supervisor: deferred moving kv",
+        "supervisor: moved kv to the sandbox rung",
+    ] {
         if !out.contains(w) {
             return Err(format!("desktop test: expected {w:?} in the output"));
         }
@@ -1348,7 +1364,12 @@ fn bugreport_test() -> Result {
     if !out.contains("bench check: the ping cell failed on 0") || a.cell != "ping" || a.cpu != "baseline" {
         return Err(format!("bug-report test: machine A did not hit the planted bug as expected: {a:?}"));
     }
-    eprintln!("xtask: machine A (qemu64) reported: {a:?}");
+    // The request crashed ping once and on each of three replays, then
+    // was quarantined instead of crashing it again (Phase 10).
+    if !out.contains("crashed its server 4 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
+        return Err("bug-report test: the crashing request was not quarantined".into());
+    }
+    eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 3 times, then quarantined");
 
     // Machine B, lowering for its own CPU, does not.
     let out = session(&b, Some(B))?;
