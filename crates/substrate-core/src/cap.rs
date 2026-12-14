@@ -63,6 +63,7 @@ pub enum ObjType {
 
 /// A capability: which object, with which rights, with which badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Cap {
     pub kind: ObjType,
     pub rights: Rights,
@@ -71,8 +72,17 @@ pub struct Cap {
     /// Delivered to receivers (endpoints, notifications); 0 = unbadged.
     pub badge: u64,
     /// Type-specific data (for `Memory`: size in bytes; for `Frame`: the
-    /// `TRUSTED` flag of spec I7).
+    /// `TRUSTED` flag of spec I7; for `AddressSpace`/`CapTable`: size).
     pub extra: u64,
+    /// Type-specific mutable state (for `Memory`: bytes already retyped;
+    /// for `Frame`: where it is mapped, see the substrate's `object` module).
+    pub aux: [u64; 3],
+}
+
+impl Cap {
+    pub const fn new(kind: ObjType, object: u64, rights: Rights) -> Cap {
+        Cap { kind, rights, object, badge: 0, extra: 0, aux: [0; 3] }
+    }
 }
 
 /// `Frame` caps: code in this frame has been vouched for (spec I7, O1).
@@ -80,6 +90,7 @@ pub const FRAME_TRUSTED: u64 = 1;
 
 /// One capability slot and its place in the derivation list.
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct Slot {
     pub cap: Option<Cap>,
     prev: SlotRef,
@@ -153,6 +164,9 @@ pub fn derive<S: SlotStore>(
         return Err(CapError::InsufficientRights);
     }
     cap.rights = rights;
+    // Mutable per-capability state (retype watermark, mapping) belongs to
+    // the original; a copy starts fresh.
+    cap.aux = [0; 3];
     if let Some(b) = badge {
         let badgeable = matches!(cap.kind, ObjType::Endpoint | ObjType::Notification);
         if !badgeable || cap.badge != 0 || b == 0 {
@@ -263,7 +277,7 @@ mod tests {
     }
 
     fn ep(obj: u64) -> Cap {
-        Cap { kind: ObjType::Endpoint, rights: Rights::ALL, object: obj, badge: 0, extra: 0 }
+        Cap::new(ObjType::Endpoint, obj, Rights::ALL)
     }
 
     /// Checks the structural invariants over every slot.
@@ -319,7 +333,7 @@ mod tests {
         derive(&mut a, 1, 3, Rights::ALL, Some(5)).unwrap();
         assert_eq!(derive(&mut a, 3, 4, Rights::ALL, Some(6)), Err(CapError::InvalidBadge), "re-badging");
         assert_eq!(derive(&mut a, 1, 2, Rights::READ, None), Err(CapError::SlotOccupied));
-        let mem = Cap { kind: ObjType::Memory, rights: Rights::ALL, object: 9, badge: 0, extra: 4096 };
+        let mem = Cap { extra: 4096, ..Cap::new(ObjType::Memory, 9, Rights::ALL) };
         insert_root(&mut a, 5, mem).unwrap();
         assert_eq!(derive(&mut a, 5, 6, Rights::ALL, Some(1)), Err(CapError::InvalidBadge));
         check(&a);
@@ -353,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn random_operations_keep_invariants() {
         // Random derive/delete/revoke/move against a reference model of
         // parent links, checking structure and the revoke guarantee.

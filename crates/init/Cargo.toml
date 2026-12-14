@@ -1,0 +1,16 @@
+[package]
+name = "init"
+description = "The first user process. In Phase 1 it is the user-mode test suite for the substrate interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+substrate-core = { path = "../substrate-core" }

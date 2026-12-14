@@ -168,6 +168,27 @@ pub fn translate<P: PhysAccess>(mem: &mut P, root: u64, virt: u64) -> Option<(u6
     }
 }
 
+/// Returns a pointer to the 4 KiB leaf entry for `virt`, if every level
+/// above it is present and none is a large page. The entry itself may be
+/// empty.
+pub fn leaf_entry<P: PhysAccess>(mem: &mut P, root: u64, virt: u64) -> Option<*mut u64> {
+    if !is_canonical(virt) {
+        return None;
+    }
+    let mut table = root;
+    for level in (1..=3).rev() {
+        let ptr = mem.table(table);
+        // SAFETY: `PhysAccess` guarantees 512 valid entries.
+        let entry = unsafe { ptr.add(index(virt, level)).read() };
+        if entry & flags::PRESENT == 0 || entry & flags::HUGE != 0 {
+            return None;
+        }
+        table = entry & ADDR_MASK;
+    }
+    // SAFETY: as above; index < 512.
+    Some(unsafe { mem.table(table).add(index(virt, 0)) })
+}
+
 /// Maps `[phys, phys + len)` at `virt` using 2 MiB pages. All three values
 /// must be 2 MiB aligned.
 pub fn map_range_2m<P: PhysAccess>(
@@ -262,6 +283,18 @@ mod tests {
         assert_eq!(map(&mut ram, root, 0x20_1000, 0, PageSize::Size4K, 0), Err(MapError::HugePageInTheWay));
         // Four frames used: root, PDPT, PD, PT. A new PDPT is needed for this one.
         assert_eq!(map(&mut ram, root, 0x80_0000_0000, 0, PageSize::Size4K, 0), Err(MapError::OutOfFrames));
+    }
+
+    #[test]
+    fn leaf_entry_finds_and_clears() {
+        let (mut ram, root) = FakeRam::new(16);
+        map(&mut ram, root, 0x40_0000, 0x1000, PageSize::Size4K, WRITABLE).unwrap();
+        let e = leaf_entry(&mut ram, root, 0x40_0000).unwrap();
+        // SAFETY: points into FakeRam's boxed table.
+        unsafe { e.write(0) };
+        assert_eq!(translate(&mut ram, root, 0x40_0000), None);
+        assert!(leaf_entry(&mut ram, root, 0x8000_0000).is_none());
+        map(&mut ram, root, 0x40_0000, 0x2000, PageSize::Size4K, 0).unwrap();
     }
 
     #[test]

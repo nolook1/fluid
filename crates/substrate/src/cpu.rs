@@ -13,10 +13,7 @@ use core::mem::size_of;
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 /// User selectors (RPL 3). Data precedes code, the order `sysret` expects.
-/// Used once user mode exists (later in Phase 1).
-#[allow(dead_code)]
 pub const USER_DS: u16 = 0x18 | 3;
-#[allow(dead_code)]
 pub const USER_CS: u16 = 0x20 | 3;
 const TSS_SEL: u16 = 0x28;
 
@@ -37,9 +34,9 @@ struct Tss {
 }
 
 #[repr(C, align(16))]
-struct Stack([u8; IST_STACK_SIZE]);
+struct Stack<const N: usize>([u8; N]);
 
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; IST_STACK_SIZE]);
+static mut DOUBLE_FAULT_STACK: Stack<IST_STACK_SIZE> = Stack([0; IST_STACK_SIZE]);
 
 static mut TSS: Tss = Tss {
     reserved0: 0,
@@ -111,9 +108,10 @@ impl Gate {
 
 static IDT: SpinLock<[Gate; 256]> = SpinLock::new([Gate::MISSING; 256]);
 
-/// Registers saved by the common entry stub, in push order reversed.
+/// Registers saved by the common entry stub, in push order reversed. The
+/// same layout is a thread's saved user context.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Frame {
     pub r15: u64,
     pub r14: u64,
@@ -138,6 +136,42 @@ pub struct Frame {
     pub rsp: u64,
     pub ss: u64,
 }
+
+impl Frame {
+    pub const fn zeroed() -> Frame {
+        Frame {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rbp: 0,
+            rdi: 0,
+            rsi: 0,
+            rdx: 0,
+            rcx: 0,
+            rbx: 0,
+            rax: 0,
+            vector: 0,
+            error_code: 0,
+            rip: 0,
+            cs: 0,
+            rflags: 0,
+            rsp: 0,
+            ss: 0,
+        }
+    }
+
+    pub fn copy_from(&mut self, other: &Frame) {
+        *self = *other;
+    }
+}
+
+/// `Frame::vector` value marking entry through `syscall`.
+pub const SYSCALL_VECTOR: u64 = 0x100;
 
 // Entry stubs for the 32 exception vectors. Vectors that push an error code
 // themselves are 8, 10-14, 17, 21, 29, 30; the others push a zero so every
@@ -164,17 +198,40 @@ macro_rules! stubs {
             "    cld",
             "    call {handler}",
             "    mov rsp, rbx",
+            ".global exception_restore",
+            "exception_restore:",
             "    pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
             "    pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
             // Drop vector and error code.
             "    add rsp, 16",
             "    iretq",
+            // `syscall` entry: interrupts are masked (SFMASK), rcx = user
+            // rip, r11 = user rflags, rsp still the user stack. Switch to
+            // the kernel entry stack and build the same frame an
+            // interrupt from user mode would, then share the common path.
+            ".global syscall_entry",
+            "syscall_entry:",
+            "    mov [rip + {user_rsp}], rsp",
+            "    mov rsp, [rip + {kstack}]",
+            "    push {user_ds}",
+            "    push [rip + {user_rsp}]",
+            "    push r11",
+            "    push {user_cs}",
+            "    push rcx",
+            "    push 0",
+            "    push {sysvec}",
+            "    jmp exception_common",
             ".section .rodata",
             ".balign 8",
             "exception_stub_table:",
             $(concat!("    .quad exception_stub_", $v),)*
             ".text",
             handler = sym exception_handler,
+            user_rsp = sym USER_RSP_SCRATCH,
+            kstack = sym KERNEL_STACK_TOP,
+            user_ds = const USER_DS as u64,
+            user_cs = const USER_CS as u64,
+            sysvec = const SYSCALL_VECTOR,
         );
     };
 }
@@ -242,21 +299,44 @@ const NAMES: [&str; 32] = [
 pub static BREAKPOINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 extern "sysv64" fn exception_handler(frame: &mut Frame) {
+    let v = frame.vector;
+    let from_user = frame.cs & 3 == 3;
+    let from_idle = !from_user && crate::sched::interrupted_idle(frame);
+    if !from_user && !from_idle {
+        // Interrupted substrate code (boot path or in-kernel tests).
+        match v {
+            32 => {
+                crate::apic::eoi();
+                crate::timer::tick();
+            }
+            255 => {}
+            3 => {
+                BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            _ => kernel_fault(frame),
+        }
+        return;
+    }
+    if from_user {
+        crate::sched::save_current(frame);
+    }
+    match v {
+        32 => {
+            crate::apic::eoi();
+            crate::timer::tick();
+            crate::sched::preempt();
+        }
+        255 => {}
+        SYSCALL_VECTOR => crate::syscall::dispatch(crate::sched::current()),
+        _ => crate::syscall::user_fault(crate::sched::current(), v, frame.error_code),
+    }
+    crate::object::reap();
+    crate::sched::exit_to(frame, from_idle);
+}
+
+/// An exception in substrate code is a substrate bug.
+fn kernel_fault(frame: &Frame) -> ! {
     let v = frame.vector as usize;
-    if v == crate::apic::TIMER_VECTOR as usize {
-        crate::apic::eoi();
-        crate::timer::tick();
-        return;
-    }
-    if v == crate::apic::SPURIOUS_VECTOR as usize {
-        return; // spurious interrupts take no EOI
-    }
-    if v == 3 {
-        BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    // Until user mode exists, every other exception is a substrate bug.
-    // Later, faults from user threads go to their fault endpoint (spec 7.5).
     let name = NAMES.get(v).copied().unwrap_or("unknown");
     if v == 14 {
         panic!(
@@ -267,6 +347,61 @@ extern "sysv64" fn exception_handler(frame: &mut Frame) {
         );
     }
     panic!("EXCEPTION: {name} (vector {v}) at rip {:#x}, error {:#x}\n{frame:#x?}", frame.rip, frame.error_code);
+}
+
+// ------------------------------------------------------------ kernel stack
+
+const KERNEL_STACK_SIZE: usize = 32 * 1024;
+static mut KERNEL_STACK: Stack<KERNEL_STACK_SIZE> = Stack([0; KERNEL_STACK_SIZE]);
+/// Read by `syscall_entry`; also loaded into TSS.rsp0.
+#[unsafe(no_mangle)]
+static mut KERNEL_STACK_TOP: u64 = 0;
+/// One CPU only (spec O4): the user stack pointer during `syscall` entry.
+static mut USER_RSP_SCRATCH: u64 = 0;
+
+pub fn kernel_stack_top() -> u64 {
+    (&raw const KERNEL_STACK) as u64 + KERNEL_STACK_SIZE as u64
+}
+
+/// Name of a CPU exception vector.
+pub fn exception_name(v: u64) -> &'static str {
+    NAMES.get(v as usize).copied().unwrap_or("unknown")
+}
+
+/// Loads a complete frame and returns to it with `iretq`.
+///
+/// # Safety
+/// `frame` must be a valid, sanitised return frame on the kernel entry
+/// stack, and the current page tables must map its target.
+pub unsafe fn return_to(frame: *mut Frame) -> ! {
+    // SAFETY: forwarded to the caller.
+    unsafe { asm!("mov rsp, {}", "jmp exception_restore", in(reg) frame, options(noreturn)) }
+}
+
+const IA32_STAR: u32 = 0xc000_0081;
+const IA32_LSTAR: u32 = 0xc000_0082;
+const IA32_FMASK: u32 = 0xc000_0084;
+
+unsafe extern "C" {
+    fn syscall_entry();
+}
+
+/// Enables `syscall` and points it and TSS.rsp0 at the kernel entry stack.
+fn init_user_entry() {
+    let top = kernel_stack_top();
+    // SAFETY: boot CPU, before user mode exists; the MSR values follow the
+    // GDT layout above (kernel CS/SS at 0x08/0x10, user base 0x10 so that
+    // sysret would use 0x18/0x20). We return with iretq, never sysret.
+    unsafe {
+        KERNEL_STACK_TOP = top;
+        let tss = &raw mut TSS;
+        (*tss).rsp[0] = top;
+        crate::arch::wrmsr(crate::arch::IA32_EFER, crate::arch::rdmsr(crate::arch::IA32_EFER) | 1);
+        crate::arch::wrmsr(IA32_STAR, (KERNEL_CS as u64) << 32 | ((0x10 | 3) as u64) << 48);
+        crate::arch::wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
+        // Mask IF, DF, TF and AC on entry.
+        crate::arch::wrmsr(IA32_FMASK, 0x200 | 0x400 | 0x100 | 0x4_0000);
+    }
 }
 
 /// Installs the GDT, TSS and IDT on this CPU. Call once, early, with
@@ -316,4 +451,6 @@ pub fn init() {
     // SAFETY: the IDT lives in a static and every installed gate points at
     // a valid stub; vectors without a stub are not present.
     unsafe { asm!("lidt [{}]", in(reg) &ptr, options(nostack, readonly)) };
+    drop(idt);
+    init_user_entry();
 }

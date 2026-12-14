@@ -7,6 +7,13 @@ name = "boot-abi"
 version = "0.1.0"
 
 [[package]]
+name = "init"
+version = "0.1.0"
+dependencies = [
+ "substrate-core",
+]
+
+[[package]]
 name = "loader"
 version = "0.1.0"
 dependencies = [

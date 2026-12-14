@@ -6,5 +6,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod abi;
 pub mod cap;
 pub mod frames;

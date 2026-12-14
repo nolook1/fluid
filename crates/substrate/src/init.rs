@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Creates the first user process (spec §10) from the init ELF embedded at
+//! build time, and hands it the capabilities it starts with.
+
+use crate::object::{self, Slots};
+use crate::{kprintln, mm, sched, vspace};
+use boot_abi::PAGE_SIZE;
+use boot_abi::elf::Elf;
+use substrate_core::abi::{init_slots, perm};
+use substrate_core::cap::{self, Cap, FRAME_TRUSTED, ObjType, Rights};
+
+/// The init program, built by `cargo xtask` and passed in `FLUID_INIT_ELF`
+/// (see build.rs).
+const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
+
+/// Untyped memory given to init (v0: one contiguous block).
+const INIT_MEMORY_PAGES: u64 = 2048; // 8 MiB
+const INIT_STACK_PAGES: u64 = 4;
+const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
+const INIT_PRIORITY: u8 = 16;
+
+fn alloc(kind: ObjType, pages: u64) -> Cap {
+    let phys = mm::frames::alloc_zeroed_range(pages).expect("out of memory creating init");
+    object::create(kind, phys, pages)
+}
+
+fn put(table: u64, index: u64, cap: Cap) {
+    let r = object::slot_ref(table, index).expect("init slot");
+    cap::insert_root(&mut Slots, r, cap).expect("init slot free");
+}
+
+/// Builds init and makes it ready to run.
+pub fn create() {
+    if INIT_ELF.is_empty() {
+        kprintln!("init: no init program was built into this image");
+        return;
+    }
+    let elf = Elf::parse(INIT_ELF).expect("init ELF");
+    let thread = alloc(ObjType::Thread, 1);
+    let space = alloc(ObjType::AddressSpace, 64);
+    let table = alloc(ObjType::CapTable, 4);
+    let t = table.object;
+    put(t, init_slots::SELF_THREAD, thread);
+    put(t, init_slots::SELF_SPACE, space);
+    put(t, init_slots::SELF_CAP_TABLE, table);
+    put(t, init_slots::MEMORY, alloc(ObjType::Memory, INIT_MEMORY_PAGES));
+
+    // Image: one frame capability per page, in address order. Code and
+    // read-only data were loaded by the substrate from the boot volume, so
+    // they are marked Trusted (spec I7); writable data is not executable.
+    let mut slot = init_slots::IMAGE_FRAMES;
+    let (mut text_pages, mut ro_pages) = (0u64, 0u64);
+    let mut code_base = u64::MAX;
+    for seg in elf.load_segments() {
+        let start = boot_abi::align_down(seg.vaddr, PAGE_SIZE);
+        let end = boot_abi::align_up(seg.vaddr + seg.mem_size, PAGE_SIZE);
+        let data = elf.segment_data(&seg);
+        let perms = if seg.executable() {
+            perm::READ | perm::EXECUTE
+        } else if seg.writable() {
+            perm::READ | perm::WRITE
+        } else {
+            perm::READ
+        };
+        let mut v = start;
+        while v < end {
+            let mut f = alloc(ObjType::Frame, 1);
+            // Copy the part of the segment that overlaps this page.
+            for (i, b) in data.iter().enumerate() {
+                let addr = seg.vaddr + i as u64;
+                if addr >= v && addr < v + PAGE_SIZE {
+                    // SAFETY: fresh frame, offset < 4096.
+                    unsafe { object::ptr::<u8>(f.object + (addr - v)).write(*b) };
+                }
+            }
+            f.rights =
+                if seg.writable() { Rights::READ.union(Rights::WRITE) } else { Rights::READ.union(Rights::EXECUTE) };
+            if !seg.writable() {
+                f.extra = FRAME_TRUSTED;
+                code_base = code_base.min(v);
+                if seg.executable() { text_pages += 1 } else { ro_pages += 1 }
+            }
+            put(t, slot, f);
+            let r = object::slot_ref(t, slot).unwrap();
+            vspace::map(space.object, r, f, v, perms).expect("map init image");
+            slot += 1;
+            v += PAGE_SIZE;
+        }
+    }
+    for i in 0..INIT_STACK_PAGES {
+        let f = alloc(ObjType::Frame, 1);
+        put(t, slot, f);
+        let r = object::slot_ref(t, slot).unwrap();
+        let v = INIT_STACK_TOP - (INIT_STACK_PAGES - i) * PAGE_SIZE;
+        vspace::map(space.object, r, f, v, perm::READ | perm::WRITE).expect("map init stack");
+        slot += 1;
+    }
+
+    let none = object::ObjRef::NONE;
+    sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY);
+    // SAFETY: freshly created thread, not yet visible to anything else.
+    let tcb = unsafe { object::get::<object::Tcb>(thread.object) };
+    tcb.prio = INIT_PRIORITY;
+    let r = &mut tcb.regs;
+    r.rip = elf.entry;
+    r.rsp = INIT_STACK_TOP - 8; // as if called: rsp + 8 is 16-byte aligned
+    r.rflags = 0x202;
+    r.rdi = init_slots::IMAGE_FRAMES;
+    r.rsi = text_pages;
+    r.rdx = code_base;
+    r.rcx = ro_pages;
+    r.r8 = slot; // first free slot
+    sched::make_ready(thread.object);
+    kprintln!(
+        "init: {} image pages, {} MiB of memory, {} free slots from {}",
+        slot - init_slots::IMAGE_FRAMES - INIT_STACK_PAGES,
+        (INIT_MEMORY_PAGES * PAGE_SIZE) >> 20,
+        object::table_slots(t) - slot + 1,
+        slot
+    );
+}

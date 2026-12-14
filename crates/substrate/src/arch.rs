@@ -129,11 +129,6 @@ pub fn invlpg(virt: u64) {
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
 }
 
-pub fn interrupts_enable() {
-    // SAFETY: the IDT is installed before anything calls this.
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
-}
-
 pub fn interrupts_disable() {
     // SAFETY: masking interrupts is always safe.
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };

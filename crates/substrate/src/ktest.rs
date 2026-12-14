@@ -5,7 +5,7 @@
 //! handler reports the failure and exits QEMU with a failure status. Tests
 //! run in order and stop at the first failure.
 
-use crate::{arch, kprintln, mm, qemu};
+use crate::{arch, kprintln, mm};
 use boot_abi::paging::flags::{NO_EXECUTE, USER, WRITABLE};
 use boot_abi::{BootInfo, PAGE_SIZE, RegionKind};
 
@@ -29,15 +29,16 @@ const TESTS: &[Test] = &[
     ("timer_interrupts_arrive", timer_interrupts_arrive),
 ];
 
-pub fn run(info: &BootInfo) -> ! {
+/// Runs the in-kernel tests. The user-mode half of the suite runs next, in
+/// init, which ends the QEMU run.
+pub fn run(info: &BootInfo) {
     kprintln!("ktest: running {} tests", TESTS.len());
     for (name, test) in TESTS {
         crate::serial::print(format_args!("ktest: {name} ... "));
         test(info);
         kprintln!("ok");
     }
-    kprintln!("ktest: all {} tests passed", TESTS.len());
-    qemu::exit(qemu::ExitCode::Success)
+    kprintln!("ktest: all {} kernel tests passed", TESTS.len());
 }
 
 fn regions(info: &BootInfo) -> &[boot_abi::MemoryRegion] {

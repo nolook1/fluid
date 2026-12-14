@@ -113,6 +113,23 @@ fn build(b: &Build) -> Result<PathBuf> {
     // them apart by fingerprint, but the output file name is the same, so
     // the ESP is assembled right after each build.
     let remap = format!("--remap-path-prefix={}=/fluid", b.workspace.display());
+
+    // User programs first: linked low, without the kernel code model, in
+    // their own target directory so their flags never invalidate the
+    // substrate's build.
+    let user_dir = b.target_dir.join("user");
+    let mut cmd = cargo();
+    cmd.current_dir(&b.workspace)
+        .args(["build", "--package", "init", "--target", KERNEL_TARGET])
+        .arg("--target-dir")
+        .arg(&user_dir)
+        .env("CARGO_ENCODED_RUSTFLAGS", ["-Crelocation-model=static", &remap].join("\x1f"));
+    if b.release {
+        cmd.arg("--release");
+    }
+    status(&mut cmd, "build init")?;
+    let init_elf = user_dir.join(KERNEL_TARGET).join(b.profile()).join("init");
+
     for (pkg, target, features) in
         [("loader", LOADER_TARGET, String::new()), ("substrate", KERNEL_TARGET, b.features.join(","))]
     {
@@ -121,6 +138,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .args(["build", "--package", pkg, "--target", target])
             .arg("--target-dir")
             .arg(&b.target_dir)
+            .env("FLUID_INIT_ELF", &init_elf)
             // Appended to the rustflags in .cargo/config.toml.
             .arg("--config")
             .arg(format!("target.{target}.rustflags=[\"{remap}\"]"));
@@ -300,11 +318,11 @@ fn test() -> Result {
         "host tests",
     )?;
 
-    eprintln!("xtask: in-kernel tests under QEMU");
+    eprintln!("xtask: kernel and user-mode tests under QEMU");
     let esp = build(&Build::new(true, &["ktest"]))?;
     let (code, out) = boot_and_capture(&esp)?;
-    if code != QEMU_SUCCESS || !out.contains("ktest: all ") {
-        return Err(format!("in-kernel tests failed (QEMU exit status {code})"));
+    if code != QEMU_SUCCESS || !out.contains("ktest: all ") || !out.contains("utest: all ") {
+        return Err(format!("kernel or user tests failed (QEMU exit status {code})"));
     }
 
     eprintln!("xtask: panic-path test under QEMU");
@@ -383,6 +401,7 @@ fn ci() -> Result {
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), "ktest"),
+        ("init", Some(KERNEL_TARGET), ""),
     ] {
         let mut cmd = cargo();
         cmd.current_dir(root()).args(["clippy", "--package", pkg]);

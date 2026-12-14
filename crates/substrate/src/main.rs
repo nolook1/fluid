@@ -16,14 +16,20 @@
 mod apic;
 mod arch;
 mod cpu;
+mod init;
+mod ipc;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
+mod object;
 #[cfg(feature = "qemu-exit")]
 mod qemu;
+mod sched;
 mod serial;
 mod sync;
+mod syscall;
 mod timer;
+mod vspace;
 
 use boot_abi::{BootInfo, RegionKind};
 
@@ -77,8 +83,9 @@ fn kmain(info: &BootInfo) -> ! {
 
     #[allow(unreachable_code)]
     {
-        kprintln!("substrate: boot complete, halting");
-        arch::halt_forever()
+        init::create();
+        kprintln!("substrate: boot complete, entering user mode");
+        sched::run()
     }
 }
 

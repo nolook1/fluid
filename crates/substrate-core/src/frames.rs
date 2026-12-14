@@ -103,6 +103,27 @@ impl<'a> FrameBitmap<'a> {
         None
     }
 
+    /// Takes `count` consecutive free frames, lowest address first.
+    pub fn alloc_range(&mut self, count: u64) -> Option<FrameNumber> {
+        if count == 0 || count > self.free {
+            return None;
+        }
+        let mut run = 0;
+        for f in 0..self.frames {
+            if self.is_free(f) {
+                run += 1;
+                if run == count {
+                    let start = f + 1 - count;
+                    self.reserve_range(start, count);
+                    return Some(start);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+
     /// Returns a frame to the pool.
     pub fn free(&mut self, f: FrameNumber) -> Result<(), FrameError> {
         if f >= self.frames {
@@ -166,6 +187,19 @@ mod tests {
         assert_eq!(b.free(f), Err(FrameError::DoubleFree));
         assert_eq!(b.free(64), Err(FrameError::OutOfRange));
         assert_eq!(b.free_count(), 1);
+    }
+
+    #[test]
+    fn alloc_range_finds_runs() {
+        let mut s = [0u64; 2];
+        let mut b = FrameBitmap::new(&mut s, 128);
+        b.release_range(3, 2);
+        b.release_range(10, 6);
+        assert_eq!(b.alloc_range(3), Some(10));
+        assert_eq!(b.alloc_range(3), Some(13));
+        assert_eq!(b.alloc_range(3), None);
+        assert_eq!(b.alloc_range(2), Some(3));
+        assert_eq!(b.free_count(), 0);
     }
 
     #[test]

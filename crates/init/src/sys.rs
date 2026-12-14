@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+//! System-call wrappers (ABI: `substrate_core::abi`).
+
+use core::arch::asm;
+pub use substrate_core::abi::{Error, init_slots, kind, label, perm, sys};
+
+/// Raw system call: returns (rax, rdi, rsi, rdx, r10, r8, r9).
+#[inline(always)]
+pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
+    let (rax, rdi, rsi, rdx, r10, r8, r9);
+    // SAFETY: `syscall` enters the substrate, which validates everything;
+    // rcx and r11 are clobbered by the instruction.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => rax,
+            inlateout("rdi") a[0] => rdi,
+            inlateout("rsi") a[1] => rsi,
+            inlateout("rdx") a[2] => rdx,
+            inlateout("r10") a[3] => r10,
+            inlateout("r8") a[4] => r8,
+            inlateout("r9") a[5] => r9,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        )
+    };
+    (rax, [rdi, rsi, rdx, r10, r8, r9])
+}
+
+fn check(rax: u64) -> Result<(), Error> {
+    match Error::from_u64(rax) {
+        Error::Ok => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// A received message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msg {
+    pub badge: u64,
+    pub label: u64,
+    pub words: [u64; 4],
+}
+
+fn msg(r: [u64; 6]) -> Msg {
+    Msg { badge: r[0], label: r[1], words: [r[2], r[3], r[4], r[5]] }
+}
+
+pub fn print(s: &str) {
+    for chunk in s.as_bytes().chunks(256) {
+        raw(sys::DEBUG_PRINT, [chunk.as_ptr() as u64, chunk.len() as u64, 0, 0, 0, 0]);
+    }
+}
+
+pub fn call(ep: u64, label: u64, w: [u64; 4]) -> Result<Msg, Error> {
+    let (rax, r) = raw(sys::CALL, [ep, label, w[0], w[1], w[2], w[3]]);
+    check(rax).map(|_| msg(r))
+}
+
+pub fn send(ep: u64, label: u64, w: [u64; 4]) -> Result<(), Error> {
+    check(raw(sys::SEND, [ep, label, w[0], w[1], w[2], w[3]]).0)
+}
+
+pub fn recv(ep: u64) -> Result<Msg, Error> {
+    let (rax, r) = raw(sys::RECV, [ep, 0, 0, 0, 0, 0]);
+    check(rax).map(|_| msg(r))
+}
+
+pub fn reply_recv(ep: u64, label: u64, w: [u64; 4]) -> Result<Msg, Error> {
+    let (rax, r) = raw(sys::REPLY_RECV, [ep, label, w[0], w[1], w[2], w[3]]);
+    check(rax).map(|_| msg(r))
+}
+
+pub fn signal(n: u64) -> Result<(), Error> {
+    check(raw(sys::SIGNAL, [n, 0, 0, 0, 0, 0]).0)
+}
+
+pub fn wait(n: u64) -> Result<u64, Error> {
+    let (rax, r) = raw(sys::WAIT, [n, 0, 0, 0, 0, 0]);
+    check(rax).map(|_| r[0])
+}
+
+pub fn yield_now() {
+    raw(sys::YIELD, [0; 6]);
+}
+
+pub fn retype(mem: u64, kind: u64, size: u64, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::RETYPE, [mem, kind, size, table, index, 0]).0)
+}
+
+pub fn derive(src: u64, table: u64, index: u64, rights: u8, badge: u64) -> Result<(), Error> {
+    check(raw(sys::DERIVE, [src, table, index, rights as u64, badge, 0]).0)
+}
+
+pub fn delete(slot: u64) -> Result<(), Error> {
+    check(raw(sys::DELETE, [slot, 0, 0, 0, 0, 0]).0)
+}
+
+pub fn revoke(slot: u64) -> Result<(), Error> {
+    check(raw(sys::REVOKE, [slot, 0, 0, 0, 0, 0]).0)
+}
+
+pub fn map(space: u64, frame: u64, vaddr: u64, perms: u64) -> Result<(), Error> {
+    check(raw(sys::MAP, [space, frame, vaddr, perms, 0, 0]).0)
+}
+
+pub fn unmap(frame: u64) -> Result<(), Error> {
+    check(raw(sys::UNMAP, [frame, 0, 0, 0, 0, 0]).0)
+}
+
+pub fn thread_configure(t: u64, space: u64, table: u64, fault_ep: u64, prio: u64) -> Result<(), Error> {
+    check(raw(sys::THREAD_CONFIGURE, [t, space, table, fault_ep, prio, 0]).0)
+}
+
+pub fn thread_start(t: u64, rip: u64, rsp: u64, arg: u64) -> Result<(), Error> {
+    check(raw(sys::THREAD_START, [t, rip, rsp, arg, 0, 0]).0)
+}
+
+/// `(kind, rights, badge)` of the capability in `slot`.
+pub fn identify(slot: u64) -> Result<(u64, u64, u64), Error> {
+    let (rax, r) = raw(sys::IDENTIFY, [slot, 0, 0, 0, 0, 0]);
+    check(rax).map(|_| (r[0], r[1], r[2]))
+}
+
+pub fn debug_exit(code: u64) {
+    raw(sys::DEBUG_EXIT, [code, 0, 0, 0, 0, 0]);
+}
+
+/// Tiny formatter for `print!` without allocation.
+pub struct Out;
+
+impl core::fmt::Write for Out {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        print(s);
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+        let _ = writeln!($crate::sys::Out, $($arg)*);
+    }};
+}

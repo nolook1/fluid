@@ -106,6 +106,13 @@ pub mod frames {
         FRAMES.lock().as_mut()?.alloc().map(|f| f * PAGE_SIZE)
     }
 
+    /// Allocates `count` physically contiguous, zeroed frames.
+    pub fn alloc_zeroed_range(count: u64) -> Option<u64> {
+        let f = FRAMES.lock().as_mut()?.alloc_range(count)? * PAGE_SIZE;
+        crate::object::zero(f, count);
+        Some(f)
+    }
+
     /// Returns a frame allocated by [`alloc`].
     pub fn free(phys: u64) -> Result<(), FrameError> {
         FRAMES.lock().as_mut().ok_or(FrameError::OutOfRange)?.free(phys / PAGE_SIZE)
