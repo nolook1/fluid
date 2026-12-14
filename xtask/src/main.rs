@@ -644,6 +644,8 @@ fn test() -> Result {
             "substrate-core",
             "--package",
             "fluidfs",
+            "--package",
+            "cellir",
         ]),
         "host tests",
     )?;
@@ -734,6 +736,7 @@ fn ci() -> Result {
         ("substrate", Some(KERNEL_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), "ktest"),
         ("fluidfs", None, ""),
+        ("cellir", None, ""),
         ("rt", Some(KERNEL_TARGET), ""),
         ("interfaces", Some(KERNEL_TARGET), ""),
         ("cells", Some(KERNEL_TARGET), ""),
