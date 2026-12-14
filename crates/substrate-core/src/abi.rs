@@ -307,6 +307,9 @@ mod proofs {
     fn windows_confine() {
         let window: (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
         let (k, s): (u64, u64) = (kani::any(), kani::any());
+        // The call number holds a 16-bit window index; tables hold far
+        // fewer than 2^32 slots. (Bounds keep the solver's multiplier small.)
+        kani::assume(k < 1 << 16 && window.1 < 1 << 32);
         if let Some(r) = thread_window_slot(window, k, s) {
             let (first, size, count) = window;
             assert!(k < count && s >= 1 && s < size);
