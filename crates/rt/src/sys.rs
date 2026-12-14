@@ -256,6 +256,13 @@ pub fn vouch(code_signing: u64, frame: u64, table: u64, index: u64) -> Result<()
     check(raw(sys::VOUCH, [code_signing, frame, table, index, 0, 0]).0)
 }
 
+/// Accessed and dirty masks of the mappings of the frames in slots
+/// `first..first + count` (at most 64); clears the accessed bits.
+pub fn page_bits(first: u64, count: u64) -> Result<(u64, u64), Error> {
+    let (rax, r) = raw(sys::PAGE_BITS, [first, count, 0, 0, 0, 0]);
+    check(rax).map(|()| (r[0], r[1]))
+}
+
 /// Registers of a stopped thread, in the order rax rbx rcx rdx rsi rdi rbp
 /// r8–r15 rip rsp rflags.
 pub type Registers = [u64; 18];

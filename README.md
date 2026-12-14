@@ -82,6 +82,21 @@ the key-value cell to the sandbox in the middle of a load test, demotes
 it after two crashes, and checks that its table and every request
 survived both moves. See `spec/cells.md` §6.
 
+**Phase 6 (real hardware): in progress, parked.** fluid boots from a USB
+stick on a 2017 MacBook Pro and shows its log on the built-in display
+(see `docs/real-hardware.md`). The drivers for that machine (xHCI and USB
+keyboards, NVMe read-only, USB Ethernet, hotplug) are still to do.
+
+**Phase 7 (ECS policy layer): done.** `crates/ecs` is the policy layer's
+entity-component system. A pager cell backs a workload's memory on
+demand and reclaims frames with ECS systems that read the hardware's
+accessed and dirty bits through frame capabilities (a new `page_bits`
+call); `reclaim` in the shell (and `cargo xtask reclaim`) compares it with
+a FIFO baseline under memory pressure: 35% fewer stalls, 81% fewer
+write-backs, no page contents lost. The placement policy is now ECS
+systems too, and replays its own journal to check its decisions are
+deterministic. See `spec/cells.md` §7.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -89,12 +104,13 @@ survived both moves. See `spec/cells.md` §6.
 | `crates/substrate` | the substrate (privileged code), including the VT-d IOMMU driver |
 | `crates/substrate-core` | the substrate's pure data structures (frame bitmap, capability derivation tree) and the system-call ABI; host-tested and model-checked with Kani |
 | `crates/sandbox-core` | the sandbox host's rules (allowed system calls, slot windows, pointer checks) as pure functions; host-tested and model-checked with Kani |
+| `crates/ecs` | the policy layer's entity-component system: packed columns, a conflict-free batch plan (model-checked with Kani), digests and deterministic replay; no allocation |
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
-| `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping and Bench interfaces |
+| `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping, Bench, Pager and Pressure interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, x86-64 compiler (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, the sandbox host and the placement policy |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, the sandbox host, the placement policy, the pager and a memory-pressure workload |
 | `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |

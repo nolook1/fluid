@@ -67,6 +67,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "pager"
+path = "src/bin/pager.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "pressure"
+path = "src/bin/pressure.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
 test = false
@@ -86,3 +98,4 @@ rt = { path = "../rt" }
 interfaces = { path = "../interfaces" }
 fluidfs = { path = "../fluidfs" }
 sandbox-core = { path = "../sandbox-core" }
+ecs = { path = "../ecs" }

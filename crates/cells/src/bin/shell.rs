@@ -7,12 +7,12 @@
 use cells::Shared;
 use interfaces::{
     Bench, BenchClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient,
-    Kv, KvClient, Net, NetClient,
+    Kv, KvClient, Net, NetClient, Pressure, PressureClient, pager,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?\nheap=3\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?,pressure?\nheap=3\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -254,6 +254,32 @@ impl Shell {
         }
     }
 
+    /// Runs the memory-pressure workload under each reclaim policy (the
+    /// pressure cell prints the details) and compares the stalls.
+    fn reclaim(&mut self, rounds: u64) {
+        let mut p = PressureClient::new(USES + 6);
+        let mut faults = [0u64; 2];
+        for (policy, f) in [pager::FIFO, pager::ECS].into_iter().zip(faults.iter_mut()) {
+            match p.run(policy, rounds) {
+                Ok(n) => *f = n,
+                Err(_) => return self.out(b"reclaim: no pressure or pager cell, or the run failed\n"),
+            }
+        }
+        self.out(b"reclaim: ");
+        self.number(rounds);
+        self.out(b" rounds: fifo ");
+        self.number(faults[0]);
+        self.out(b" stalls, ecs ");
+        self.number(faults[1]);
+        if faults[1] < faults[0] {
+            self.out(b" stalls (");
+            self.number((faults[0] - faults[1]) * 100 / faults[0].max(1));
+            self.out(b"% fewer)\n");
+        } else {
+            self.out(b" stalls (no fewer)\n");
+        }
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -278,7 +304,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -388,6 +414,10 @@ impl Shell {
             b"bench" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.bench(n.clamp(1, 100_000));
+            }
+            b"reclaim" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.reclaim(if n == 0 { 200 } else { n.min(10_000) });
             }
             b"halt" => {
                 self.out(b"halting\n");

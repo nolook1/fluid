@@ -83,6 +83,7 @@ pub fn dispatch(t: u64) {
         }),
         sys::IRQ_BIND => irq_bind(t, a0, a1),
         sys::VOUCH => vouch(t, a0, a1, a2, a3),
+        sys::PAGE_BITS => page_bits(t, a0, a1),
         sys::IRQ_ACK => {
             object::lookup(t, a0, Some(ObjType::Interrupt), Rights::NONE).map(|(_, c)| irq::ack(c.object as u32))
         }
@@ -425,5 +426,27 @@ fn irq_bind(t: u64, irq_idx: u64, note: u64) -> Result<(), Error> {
     let (_, i) = object::lookup(t, irq_idx, Some(ObjType::Interrupt), Rights::NONE)?;
     let (_, n) = object::lookup(t, note, Some(ObjType::Notification), Rights::WRITE)?;
     irq::bind(i.object as u32, object::obj_ref(n.object), if n.badge == 0 { 1 } else { n.badge });
+    Ok(())
+}
+
+/// `page_bits`: checks every slot first (so a bad one changes nothing),
+/// then reads and clears.
+fn page_bits(t: u64, first: u64, count: u64) -> Result<(), Error> {
+    if count == 0 || count > 64 || first.checked_add(count).is_none() {
+        return Err(Error::InvalidArgument);
+    }
+    for i in 0..count {
+        object::lookup(t, first + i, Some(ObjType::Frame), Rights::READ)?;
+    }
+    let (mut accessed, mut dirty) = (0u64, 0u64);
+    for i in 0..count {
+        let (_, c) = object::lookup(t, first + i, Some(ObjType::Frame), Rights::READ)?;
+        let (a, d) = vspace::page_bits(&c);
+        accessed |= (a as u64) << i;
+        dirty |= (d as u64) << i;
+    }
+    let out = regs(t);
+    out.rdi = accessed;
+    out.rsi = dirty;
     Ok(())
 }

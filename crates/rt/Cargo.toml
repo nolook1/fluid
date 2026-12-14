@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 substrate-core = { path = "../substrate-core" }
 sandbox-core = { path = "../sandbox-core" }
+ecs = { path = "../ecs" }

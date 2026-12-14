@@ -43,8 +43,13 @@ pub const MIGRATE_IN: u64 = 17;
 /// board (read-only frame) and the notification it signals on changes.
 pub const PLACEMENT_BOARD: u64 = 18;
 pub const PLACEMENT_NOTE: u64 = 19;
+/// Only in cells whose manifest says `memory=N`: the cell's own
+/// capability table and `N` pages of untyped memory, so it can make its
+/// own frames (the pager does).
+pub const OWN_TABLE: u64 = 20;
+pub const OWN_MEMORY: u64 = 21;
 /// First slot for capabilities the cell receives.
-pub const FIRST_FREE: u64 = 20;
+pub const FIRST_FREE: u64 = 22;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
@@ -55,6 +60,12 @@ pub const HEAP_MAX: u64 = 64;
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
 /// Where [`map_attached`] maps received frames, one page per slot.
 pub const ATTACH_BASE: u64 = 0x0000_2000_0000_0000;
+/// A cell whose manifest says `pager=SERVICE` has its page faults sent
+/// to that service instead of the supervisor; the pager backs this window
+/// with memory on demand (Phase 7). The cell hands the pager its address
+/// space with `attach`, so it trusts the pager as an L4 task trusts its
+/// pager.
+pub const PAGED_BASE: u64 = 0x0000_4000_0000_0000;
 /// A read-only copy of the PCI device's configuration space (`pci=`).
 pub const PCI_CONFIG: u64 = 0x0000_3000_0000_0000;
 /// Memory BAR `n` of the device is mapped (uncached) at

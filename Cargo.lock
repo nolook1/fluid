@@ -17,11 +17,16 @@ dependencies = [
 name = "cells"
 version = "0.1.0"
 dependencies = [
+ "ecs",
  "fluidfs",
  "interfaces",
  "rt",
  "sandbox-core",
 ]
+
+[[package]]
+name = "ecs"
+version = "0.1.0"
 
 [[package]]
 name = "fluidfs"
@@ -55,6 +60,7 @@ dependencies = [
 name = "rt"
 version = "0.1.0"
 dependencies = [
+ "ecs",
  "sandbox-core",
  "substrate-core",
 ]

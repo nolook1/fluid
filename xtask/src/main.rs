@@ -52,6 +52,7 @@ fn main() -> ExitCode {
         Some("undo") => undo_test(),
         Some("sandbox") => sandbox_test(),
         Some("placement") => placement_test(),
+        Some("reclaim") => reclaim_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
@@ -644,7 +645,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 9 cells running",
+            "supervisor: 11 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -842,6 +843,53 @@ fn sandbox_test() -> Result {
 /// there demote it again, and its table moves with it. `ping` is built as
 /// third-party code, so the supervisor refuses to put it in the sandbox
 /// even though the build asks for it.
+/// Phase 7 "done when": under memory pressure, the pager's ECS reclaim
+/// stalls the workload less than the FIFO baseline, with every page's
+/// contents intact.
+fn reclaim_test() -> Result {
+    eprintln!("xtask: reclaim test: a workload touches more pages than its pager keeps resident");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("reclaim-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, out) = shell_session(&esp, &image, &["reclaim 300", "halt"], None, false)?;
+    let _ = fs::write(root().join("target").join("reclaim-test.log"), &out);
+    if code != QEMU_SUCCESS {
+        return Err(format!("reclaim test: exited with status {code}"));
+    }
+    let line = |policy: &str| -> Result<String> {
+        let tag = format!("pressure: {policy}: ");
+        out.lines()
+            .find_map(|l| l.find(&tag).map(|i| l[i + tag.len()..].to_string()))
+            .ok_or(format!("reclaim test: no result for {policy}"))
+    };
+    let field = |l: &str, after: &str| -> Result<u64> {
+        let words: Vec<&str> = l.split([' ', '(', ',']).filter(|w| !w.is_empty()).collect();
+        words
+            .windows(2)
+            .find(|w| w[1] == after)
+            .and_then(|w| w[0].parse().ok())
+            .ok_or(format!("reclaim test: no {after:?} in {l:?}"))
+    };
+    let (fifo, ecs) = (line("fifo")?, line("ecs")?);
+    for l in [&fifo, &ecs] {
+        if field(l, "data")? != 0 {
+            return Err(format!("reclaim test: pages came back wrong: {l}"));
+        }
+    }
+    let (f_faults, e_faults) = (field(&fifo, "faults")?, field(&ecs, "faults")?);
+    let (f_us, e_us) = (field(&fifo, "us")?, field(&ecs, "us")?);
+    let (f_wb, e_wb) = (field(&fifo, "write-backs")?, field(&ecs, "write-backs")?);
+    eprintln!(
+        "xtask: reclaim: fifo {f_faults} faults, {f_us} us stalled, {f_wb} write-backs; ecs {e_faults} faults, \
+         {e_us} us stalled, {e_wb} write-backs"
+    );
+    if e_faults >= f_faults || e_us >= f_us {
+        return Err("reclaim test: ECS reclaim did not stall the workload less than FIFO".into());
+    }
+    eprintln!("xtask: reclaim test passed");
+    Ok(())
+}
+
 fn placement_test() -> Result {
     eprintln!("xtask: placement test: the policy moves the key-value cell between rungs under load");
     let mut b = Build::new(true, &["qemu-exit"]);
@@ -876,7 +924,7 @@ fn placement_test() -> Result {
     for w in [
         "supervisor: refused to place ping in the sandbox: it is not first-party code",
         "supervisor: started cell ping (badge 7)\n",
-        "placement: policy v1 running",
+        "placement: policy v2 running as ECS systems",
         "placement: kv served",
         "supervisor: moving kv from the address-space rung to the sandbox rung",
         "supervisor: moved kv to the sandbox rung",
@@ -885,6 +933,7 @@ fn placement_test() -> Result {
         "supervisor: moving kv from the sandbox rung to the address-space rung",
         "supervisor: moved kv to the address-space rung",
         "bench: 100 calls to the ping cell",
+        "placement: replayed 16 steps from the journal: same decisions",
     ] {
         if !out.contains(w) && !clean.contains(w) {
             return Err(format!("placement test: expected {w:?} in the output"));
@@ -901,6 +950,9 @@ fn placement_test() -> Result {
     }
     if out.contains("supervisor: cell sandbox crashed") {
         return Err("placement test: the sandbox host crashed".into());
+    }
+    if out.contains("REPLAY DIVERGED") {
+        return Err("placement test: replaying the policy's journal gave different decisions".into());
     }
     if code != QEMU_SUCCESS {
         return Err(format!("placement test: exited with status {code}"));
@@ -1056,6 +1108,8 @@ fn test() -> Result {
             "cellir",
             "--package",
             "sandbox-core",
+            "--package",
+            "ecs",
         ]),
         "host tests",
     )?;
@@ -1084,6 +1138,7 @@ fn test() -> Result {
     cells_test()?;
     sandbox_test()?;
     placement_test()?;
+    reclaim_test()?;
     undo_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
@@ -1169,6 +1224,7 @@ fn ci() -> Result {
         ("boot-abi", None, ""),
         ("substrate-core", None, ""),
         ("sandbox-core", None, ""),
+        ("ecs", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
@@ -1236,8 +1292,9 @@ fn size() -> Result {
 }
 
 fn verify() -> Result {
-    // The substrate's data structures, and the sandbox host's rules.
-    for c in ["substrate-core", "sandbox-core"] {
+    // The substrate's data structures, the sandbox host's rules, and the
+    // ECS batch plan.
+    for c in ["substrate-core", "sandbox-core", "ecs"] {
         status(cargo().current_dir(root().join("crates").join(c)).arg("kani"), &format!("cargo kani ({c})"))?;
     }
     Ok(())

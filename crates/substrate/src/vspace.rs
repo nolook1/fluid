@@ -158,6 +158,32 @@ pub fn protect(frame: Cap, perms: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reads the accessed and dirty bits of the mapping recorded in a frame
+/// capability and clears the accessed bit (spec §7.2 `page_bits`). An
+/// unmapped frame, or one mapped for a device's DMA, reads as neither.
+pub fn page_bits(frame: &Cap) -> (bool, bool) {
+    if frame.aux[2] & 1 == 0 || frame.aux[2] & 4 != 0 {
+        return (false, false);
+    }
+    let space = ObjRef { addr: frame.aux[0], id: frame.aux[1] };
+    let Some(space) = space.live(ObjType::AddressSpace) else { return (false, false) };
+    let vaddr = frame.aux[2] & !(PAGE_SIZE - 1);
+    let Some(e) = paging::leaf_entry(&mut Walk, root_of(space), vaddr) else { return (false, false) };
+    // SAFETY: `e` points into a live page table of this space.
+    let v = unsafe { e.read() };
+    let (a, d) = (v & flags::ACCESSED != 0, v & flags::DIRTY != 0);
+    if a {
+        // SAFETY: as above. The processor sets the bit again on the next
+        // access once the stale translation is gone: other spaces' entries
+        // go at the next CR3 switch, this one's now.
+        unsafe { e.write(v & !flags::ACCESSED) };
+        if crate::arch::read_cr3() == root_of(space) {
+            crate::arch::invlpg(vaddr);
+        }
+    }
+    (a, d)
+}
+
 pub fn unmap(frame_slot: SlotRef, frame: Cap) -> Result<(), Error> {
     if frame.aux[2] == 0 {
         return Err(Error::NotMapped);

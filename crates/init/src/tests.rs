@@ -34,6 +34,7 @@ pub fn run(boot: &Boot, s: &mut Slots) {
         ("bad_capabilities_are_refused", bad_capabilities_are_refused),
         ("notification_signal_and_wait", notification_signal_and_wait),
         ("map_rules", map_rules),
+        ("page_bits_report_use", page_bits_report_use),
         ("two_processes_talk_through_capabilities", two_processes_talk_through_capabilities),
         ("shared_memory_ring_with_doorbell", shared_memory_ring_with_doorbell),
         ("timer_preempts_threads", timer_preempts_threads),
@@ -109,6 +110,35 @@ fn map_rules(_: &Boot, s: &mut Slots) {
     sys::delete(ro).unwrap();
     sys::unmap(f).unwrap();
     assert_eq!(sys::unmap(f), Err(Error::NotMapped));
+}
+
+/// `page_bits` (Phase 7): the accessed and dirty bits of a mapping, read
+/// through the frame capability, with the accessed bit cleared each time.
+fn page_bits_report_use(_: &Boot, s: &mut Slots) {
+    let (a, b) = (s.take(), s.take());
+    for f in [a, b] {
+        sys::retype(slots::MEMORY, kind::FRAME, 1, slots::SELF_CAP_TABLE, f).unwrap();
+    }
+    assert_eq!(sys::page_bits(a, 2), Ok((0, 0)), "unmapped frames read as unused");
+    sys::map(slots::SELF_SPACE, a, SCRATCH, perm::READ | perm::WRITE).unwrap();
+    sys::map(slots::SELF_SPACE, b, SCRATCH + 0x1000, perm::READ | perm::WRITE).unwrap();
+    assert_eq!(sys::page_bits(a, 2), Ok((0, 0)), "new mappings are unused");
+    // SAFETY: both frames are mapped read-write just above.
+    unsafe {
+        (SCRATCH as *const u64).read_volatile();
+        ((SCRATCH + 0x1000) as *mut u64).write_volatile(1);
+    }
+    assert_eq!(sys::page_bits(a, 2), Ok((0b11, 0b10)));
+    assert_eq!(sys::page_bits(a, 2), Ok((0, 0b10)), "accessed bits are cleared, dirty ones stay");
+    // SAFETY: as above. The cleared bit must come back: the stale
+    // translation was flushed.
+    unsafe { (SCRATCH as *const u64).read_volatile() };
+    assert_eq!(sys::page_bits(a, 1), Ok((1, 0)));
+    assert_eq!(sys::page_bits(a, 0), Err(Error::InvalidArgument));
+    assert_eq!(sys::page_bits(a, 65), Err(Error::InvalidArgument));
+    assert_eq!(sys::page_bits(slots::MEMORY, 1), Err(Error::InvalidCap));
+    sys::delete(a).unwrap();
+    sys::delete(b).unwrap();
 }
 
 /// Runs in a separate address space with one capability: a send-only,

@@ -15,6 +15,8 @@
 //! The supervisor never waits for the policy cell: it only signals it,
 //! and answers its requests.
 
+pub mod policy;
+
 /// Rungs a cell can run on today (Phase 5 has two of the ladder's five).
 pub mod rung {
     /// Its own address space (and I/O space): a hardware boundary.

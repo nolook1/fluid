@@ -54,6 +54,14 @@ pub mod sys {
     /// read+execute copy of `frame` (which must be read+execute and not
     /// writable) at `index` of `table` (spec I7, O1).
     pub const VOUCH: u64 = 35;
+    /// `page_bits(first, count)`: for the `count` (1..=64) frame
+    /// capabilities in slots `first..first + count`, returns in `rdi` a
+    /// mask of those whose mapping was accessed and in `rsi` a mask of
+    /// those whose mapping was written, and clears the accessed bits.
+    /// Bit `i` is slot `first + i`; an unmapped frame reads as neither.
+    /// This is how a pager cell sees page use (Phase 7): through the
+    /// frame capabilities it holds, never through a global table.
+    pub const PAGE_BITS: u64 = 36;
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability

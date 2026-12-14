@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 11] = [
+const CELLS: [(&str, &[u8]); 13] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -39,6 +39,8 @@ const CELLS: [(&str, &[u8]); 11] = [
     ("shell", include_bytes!(env!("FLUID_CELL_SHELL"))),
     ("sandbox", include_bytes!(env!("FLUID_CELL_SANDBOX"))),
     ("placement", include_bytes!(env!("FLUID_CELL_PLACEMENT"))),
+    ("pager", include_bytes!(env!("FLUID_CELL_PAGER"))),
+    ("pressure", include_bytes!(env!("FLUID_CELL_PRESSURE"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -89,6 +91,14 @@ pub(crate) const SCRATCH: u64 = 0x3000_0000;
 const STACK_PAGES: u64 = 16;
 const STACK_TOP: u64 = 0x0000_7000_0000_0000;
 const TABLE_PAGES: u64 = 4;
+/// Most pages a manifest's `memory=` may ask for.
+const MAX_MEMORY: u64 = 512;
+
+/// Table pages for a cell: room for two slots per page of `memory=`
+/// (a cell makes frames from it and may map each twice).
+fn table_pages(memory: u64) -> u64 {
+    TABLE_PAGES + (2 * memory).div_ceil(48)
+}
 const SPACE_PAGES: u64 = 24;
 pub(crate) const CELL_PRIORITY: u64 = 10;
 pub(crate) const PAGE: u64 = 4096;
@@ -113,6 +123,12 @@ pub(crate) struct Manifest<'a> {
     pub secrets: bool,
     /// It is the placement policy: it gets the board.
     pub placement: bool,
+    /// Pages of untyped memory it gets for its own objects (`memory=`),
+    /// with its own table to make them in.
+    pub memory: u64,
+    /// The service its page faults go to (`pager=`), instead of the
+    /// supervisor.
+    pub pager: Option<&'a str>,
 }
 
 fn number(s: &str) -> Result<u64, &'static str> {
@@ -145,11 +161,16 @@ pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "checkpoint" => m.checkpoint = v == "yes",
             "secrets" => m.secrets = v == "yes",
             "placement" => m.placement = v == "yes",
+            "memory" => m.memory = number(v)?,
+            "pager" => m.pager = Some(v),
             _ => return Err("unknown manifest key"),
         }
     }
     if m.name.is_empty() || m.heap > abi::HEAP_MAX {
         return Err("manifest needs a name and at most HEAP_MAX heap pages");
+    }
+    if m.memory > MAX_MEMORY {
+        return Err("manifest asks for more memory= than a cell may have");
     }
     Ok(m)
 }
@@ -461,7 +482,7 @@ fn start(
     // Writable pages (frame slot, address), for checkpoints.
     let mut writable = [(0u64, 0u64); crate::checkpoint::MAX_PAGES + 16];
     let mut nw = 0;
-    sys::retype(mem, kind::CAP_TABLE, TABLE_PAGES, me, table).map_err(e)?;
+    sys::retype(mem, kind::CAP_TABLE, table_pages(m.memory), me, table).map_err(e)?;
     sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
     sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
 
@@ -512,6 +533,10 @@ fn start(
         sys::derive(fault_ep, table, abi::CHECKPOINT, W, id).map_err(e)?;
     }
     sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
+    if m.memory > 0 {
+        sys::retype(mem, kind::MEMORY, m.memory, table, abi::OWN_MEMORY).map_err(e)?;
+        sys::derive(table, table, abi::OWN_TABLE, R | W, 0).map_err(e)?;
+    }
 
     let confined = grant(&m, 0, id, table, mem, space, fault_ep, services, s)?;
     if links.migrate != 0 {
@@ -525,8 +550,14 @@ fn start(
         sys::derive(links.note, table, abi::PLACEMENT_NOTE, R, 0).map_err(e)?;
     }
 
+    // Faults go to the supervisor, or to the cell's pager. The pager
+    // gets them badged with the cell's id, like its requests.
     let fault = s.take();
-    sys::derive(fault_ep, me, fault, W, id).map_err(e)?;
+    let fault_to = match m.pager {
+        Some(name) => services.iter().flatten().find(|x| x.name == name).ok_or("its pager is missing")?.endpoint,
+        None => fault_ep,
+    };
+    sys::derive(fault_to, me, fault, W, id).map_err(e)?;
     sys::thread_configure(thread, space, table, fault, CELL_PRIORITY).map_err(|_| "thread configure")?;
     sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
     sys::thread_start(thread, elf.entry, STACK_TOP - 8, 0).map_err(|_| "thread start")?;
@@ -1003,8 +1034,9 @@ impl Supervisor {
         let id = i as u64 + 1;
         let r = if cell.mem == 0 {
             let mem = self.s.take();
-            sys::retype(slots::MEMORY, kind::MEMORY, CELL_PAGES, slots::SELF_CAP_TABLE, mem)
-                .map_err(|_| "out of memory")?;
+            let m = native_manifest(cell.image).and_then(parse)?;
+            let pages = CELL_PAGES + m.memory + table_pages(m.memory) - TABLE_PAGES;
+            sys::retype(slots::MEMORY, kind::MEMORY, pages, slots::SELF_CAP_TABLE, mem).map_err(|_| "out of memory")?;
             cell.mem = mem;
             cell.first_slot = self.s.0;
             let r = start(cell.image, id, mem, self.fault_ep, &self.services, links, &mut self.s, &mut self.ckpts[i]);

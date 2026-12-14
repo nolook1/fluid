@@ -181,6 +181,12 @@ unmap(space: CapIdx, vaddr: u64)
 protect(space: CapIdx, vaddr: u64, perms: Perms)          // copy-on-write checkpoints use this
   requires  as for map, against the existing frame's capability
   ensures   permissions narrowed or restored; never wider than the frame cap allows
+
+page_bits(first: CapIdx, count: 1..=64) -> (accessed: u64, dirty: u64)   // Phase 7
+  requires  slots first..first+count hold Frame caps with Read
+  ensures   bit i of each mask: the mapping recorded in cap first+i was
+            accessed / written; accessed bits cleared (TLB entry flushed);
+            unmapped frames read as neither
 ```
 
 ### 7.3 Threads and scheduling
@@ -363,8 +369,8 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). |
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI is not implemented. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
-| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. `VOUCH` (Phase 4) is described under I7. |
+| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. `VOUCH` (Phase 4) is described under I7. `PAGE_BITS` (Phase 7) is as §7.2: a pager cell learns which of its pages were used through the frame capabilities it holds; there is no global page table to read. |
 | Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
 | Multicore | One CPU (O4 unchanged). |
-| Size (§11) | 3,437 lines counted by `cargo xtask size`, which CI fails above 10,000. |
+| Size (§11) | 3,849 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

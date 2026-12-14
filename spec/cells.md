@@ -27,6 +27,8 @@ The manifest is `key=value` lines:
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 | `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
 | `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
+| `memory` | `N`: pages of untyped memory and its own table, to make frames itself (at most 512; the pager, §7) |
+| `pager` | `SERVICE`: its page faults go to that service instead of the supervisor (§7) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -54,19 +56,23 @@ exactly what its manifest names, in these slots:
 | 16 | the same, for `COMMIT`, only in cells with `checkpoint=yes` |
 | 17 | a frame holding the state it moved in with, only after a move (§6); the server loop deletes it |
 | 18, 19 | the placement board (read-only frame) and its notification, only in the policy cell (§6) |
-| 20–47 | free, for received capabilities |
+| 20, 21 | its own capability table and `N` pages of untyped memory, only with `memory=N` (§7) |
+| 22–47 | free, for received capabilities |
 | 48– | copies of its heap frames, to attach to servers |
 
 For `pci=` it also maps a read-only copy of the device's configuration
 space at `PCI_CONFIG` and each memory BAR (up to 4 MiB) uncached at
-`DEVICE_BASE + n × BAR_WINDOW`. It never gives a cell untyped memory, a
-thread or table capability, or configuration-space access.
+`DEVICE_BASE + n × BAR_WINDOW`. It never gives a cell a thread
+capability or configuration-space access, and gives untyped memory and
+a table capability only to a cell whose manifest says `memory=` (carved
+from the cell's own memory, so revoking that still takes everything).
 
 Each cell's objects are carved from a `Memory` capability of its own, so
 one `revoke` takes all of it back. Its service endpoint is made from the
 supervisor's memory instead, and outlives restarts, so clients keep their
 capabilities. Faults of every cell go to the supervisor's fault endpoint,
-badged with the cell's id (§4).
+badged with the cell's id (§4), except those of a cell with `pager=`,
+which go to its pager's endpoint with the same badge (§7).
 
 ## 3. Interfaces (IDL)
 
@@ -281,7 +287,8 @@ requests); crashes on either rung count. The supervisor signals the
 policy's notification (slot 19) on every change and never waits for the
 policy: it only answers its `MOVE` requests (0, or a `refused` code).
 
-**Policy v1** (deliberately simple): promote a cell on the address-space
+**Policy v1** (deliberately simple; Phase 7 rewrote it as ECS systems
+with the same rules, §7): promote a cell on the address-space
 rung to the sandbox once it has served 100 requests since its last move
 without crashing (IR clients then call it directly); demote a cell in the
 sandbox after 2 crashes since its last move, and never promote it again.
@@ -328,3 +335,57 @@ Cells without an endpoint (the shell) cannot move, and neither can drivers: an i
 their memory in the sandbox whether or not they are ever used. The
 supervisor and mover are trusted: a bug in either can break the
 invariants they enforce.
+
+## 7. The ECS policy layer: paging and placement (Phase 7)
+
+Policy cells are written as systems over components in packed columns
+(`crates/ecs`): entities with generations, one sparse-set column per
+component kind, systems that declare what they read and write, and a
+batch plan that never puts conflicting systems in one batch and keeps
+conflicting systems in order (both proved with Kani). Cells have one
+thread, so batches run one after another today. Digests of component
+state and a replay function give deterministic replay.
+
+**Paging.** A cell with `pager=pager` has its faults sent to the pager
+cell (`crates/cells/src/bin/pager.rs`), which has `memory=176`: 32
+resident frames, each with a second capability mapped in the pager, and
+a 128-page store. The client attaches its address space (`Pager`
+interface, `attach`); a fault in its window at `PAGED_BASE` is answered
+by copying the page in from the store, mapping a resident frame and
+replying, which resumes the client. When no frame is free one is
+reclaimed by the policy chosen with `reset`:
+
+* `fifo`, the baseline: the page loaded longest ago, always written back;
+* `ecs`: one entity per resident page with components home, use bits and
+  age. Systems *sample* (the substrate's `page_bits` call reads and
+  clears the accessed bits of all 32 mappings through the pager's frame
+  capabilities, one call), *age* (shift right, accessed bit on top) and
+  *pick* (oldest, clean first on ties). Only dirty pages are written back.
+
+The pressure cell (`pressure.rs`) is the workload: 128 pages, a hot set of
+16 + 12 pages and a cyclic scan over the other 100, from a fixed seed,
+with every page's contents checked. `reclaim N` in the shell runs it
+under both policies. `cargo xtask reclaim` (300 rounds, 21,600 touches,
+QEMU TCG): fifo 6,279 faults and 6,247 write-backs, ecs 4,062 faults
+(35% fewer) and 1,156 write-backs; time stalled fell by 30–55% across
+runs (TCG timing is noisy; the fault counts are exact and repeatable).
+The store is memory, so a stall is a fault round trip and a page copy;
+with a disk behind it the gap would be wider.
+
+Limits: the client trusts the pager with its whole address space (as an
+L4 task trusts its pager; a capability to only the window is future
+work). A crash of a paged cell reaches the pager, which reports it and
+leaves the cell stopped: handing such faults back to the supervisor for
+kernel undo is not done yet.
+
+**Placement.** The policy cell's rules now live in
+`rt::placement::policy` as three systems (*observe* the board, *track*
+moves, *decide*), one entity per cell. A step is a pure function of the
+policy's state and a copy of the board, so the cell journals every board
+with the digest after the step, replays each 16 steps from the snapshot
+taken before them, and reports a divergence (the placement test fails
+on one). Host tests replay a scripted run, and show that a changed
+policy diverges at a step replay can name.
+
+**Not done in Phase 7:** device management as ECS systems waits for the
+remaining Phase 6 drivers and hotplug, which give it devices to manage.

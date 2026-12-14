@@ -121,3 +121,53 @@ rt::interface! {
         4 Irreversible fn crash_server();
     }
 }
+
+rt::interface! {
+    /// The pager (Phase 7): backs a client's paged window
+    /// (`rt::cell::PAGED_BASE`) with a few resident frames and a store,
+    /// mapping pages in as the client faults on them and reclaiming frames
+    /// when they run out. The client first attaches its address space.
+    pub trait Pager, client PagerClient, serve serve_pager {
+        /// Empties the window, makes it `pages` long and reclaims with
+        /// `policy` ([`pager::FIFO`] or [`pager::ECS`]) from now on.
+        1 Irreversible fn reset(policy, pages);
+        /// One counter since the last reset (`pager::FAULTS`, …).
+        2 Idempotent fn stat(which);
+    }
+}
+
+/// Constants of the `Pager` interface.
+pub mod pager {
+    /// First in, first out, without looking at page use: the baseline.
+    pub const FIFO: u64 = 0;
+    /// The ECS reclaim systems: age pages by their accessed bits, evict
+    /// the oldest, prefer clean ones, write back only dirty ones.
+    pub const ECS: u64 = 1;
+    pub const FAULTS: u64 = 0;
+    pub const WRITEBACKS: u64 = 1;
+    /// Cycles the pager spent handling faults.
+    pub const CYCLES: u64 = 2;
+    /// Faults that evicted a page.
+    pub const EVICTIONS: u64 = 3;
+    /// Frames the pager keeps resident, and the longest window it backs.
+    pub const RESIDENT: u64 = 32;
+    pub const MAX_PAGES: u64 = 128;
+
+    pub const fn policy_name(p: u64) -> &'static str {
+        match p {
+            FIFO => "fifo",
+            ECS => "ecs",
+            _ => "?",
+        }
+    }
+}
+
+rt::interface! {
+    /// A workload under memory pressure (Phase 7), run by the shell's
+    /// `reclaim`: it touches more pages than the pager keeps resident.
+    pub trait Pressure, client PressureClient, serve serve_pressure {
+        /// Runs the access pattern for `rounds` rounds with the pager on
+        /// `policy`; returns the page faults (stalls) it suffered.
+        1 Irreversible fn run(policy, rounds);
+    }
+}

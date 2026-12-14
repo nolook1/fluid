@@ -1,0 +1,10 @@
+[package]
+name = "ecs"
+description = "The policy layer's entity-component system (Phase 7): packed component columns, systems that declare what they read and write, a conflict-free batch plan, digests and deterministic replay. No allocation, so cells can use it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
