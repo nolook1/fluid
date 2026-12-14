@@ -309,6 +309,12 @@ fn test() -> Result {
     if code != QEMU_FAILURE || !out.contains("PANIC: ") || !out.contains("deliberate panic") {
         return Err(format!("panic path misbehaved (QEMU exit status {code}, expected {QEMU_FAILURE})"));
     }
+    eprintln!("xtask: exception-path test under QEMU (guard-page fault)");
+    let esp = build(&Build::new(true, &["ktest-pagefault"]))?;
+    let (code, out) = boot_and_capture(&esp)?;
+    if code != QEMU_FAILURE || !out.contains("EXCEPTION: page fault") {
+        return Err(format!("page fault not reported (QEMU exit status {code}, expected {QEMU_FAILURE})"));
+    }
     eprintln!("xtask: all tests passed");
     Ok(())
 }

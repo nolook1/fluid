@@ -13,6 +13,7 @@
 #![cfg_attr(not(feature = "ktest"), allow(dead_code))]
 
 mod arch;
+mod cpu;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
@@ -33,6 +34,7 @@ use boot_abi::{BootInfo, RegionKind};
 #[unsafe(link_section = ".text.entry")]
 pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     serial::init();
+    cpu::init();
     // SAFETY: the loader passes a pointer into the direct map; we check the
     // magic, version and size before trusting anything else in it.
     let info = unsafe { &*info };
@@ -43,7 +45,7 @@ pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 }
 
 fn kmain(info: &BootInfo) -> ! {
-    kprintln!("fluid substrate {} (phase 0)", env!("CARGO_PKG_VERSION"));
+    kprintln!("fluid substrate {} (phase 1)", env!("CARGO_PKG_VERSION"));
     print_memory_summary(info);
 
     #[cfg(feature = "ktest")]
@@ -51,6 +53,14 @@ fn kmain(info: &BootInfo) -> ! {
 
     #[cfg(feature = "ktest-panic")]
     panic!("deliberate panic to test the panic path");
+
+    #[cfg(feature = "ktest-pagefault")]
+    {
+        // Touch the boot stack's guard page: must be reported, not reset.
+        let guard = (boot_abi::BOOT_STACK_TOP - boot_abi::BOOT_STACK_SIZE - 8) as *const u64;
+        // SAFETY: deliberately faulting; the read never completes.
+        unsafe { core::ptr::read_volatile(guard) };
+    }
 
     #[allow(unreachable_code)]
     {

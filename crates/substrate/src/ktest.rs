@@ -21,6 +21,8 @@ const TESTS: &[Test] = &[
     ("direct_map_is_not_executable", direct_map_is_not_executable),
     ("boot_stack_has_guard_page", boot_stack_has_guard_page),
     ("nothing_is_user_accessible", nothing_is_user_accessible),
+    ("breakpoint_returns", breakpoint_returns),
+    ("own_gdt_and_tss_loaded", own_gdt_and_tss_loaded),
 ];
 
 pub fn run(info: &BootInfo) -> ! {
@@ -142,4 +144,20 @@ fn nothing_is_user_accessible(info: &BootInfo) {
     for v in [mm::image::start(), boot_abi::BOOT_STACK_TOP - PAGE_SIZE, info.direct_map_base] {
         assert_eq!(mm::translate(v).unwrap().1 & USER, 0, "{v:#x} is user-accessible");
     }
+}
+
+fn breakpoint_returns(_: &BootInfo) {
+    use core::sync::atomic::Ordering;
+    let before = crate::cpu::BREAKPOINTS.load(Ordering::Relaxed);
+    // SAFETY: int3 traps into our handler, which returns.
+    unsafe { core::arch::asm!("int3") };
+    assert_eq!(crate::cpu::BREAKPOINTS.load(Ordering::Relaxed), before + 1);
+}
+
+fn own_gdt_and_tss_loaded(_: &BootInfo) {
+    let (cs, tr): (u16, u16);
+    // SAFETY: reading segment selectors has no side effects.
+    unsafe { core::arch::asm!("mov {0:x}, cs", "str {1:x}", out(reg) cs, out(reg) tr) };
+    assert_eq!(cs, crate::cpu::KERNEL_CS);
+    assert_eq!(tr, 0x28);
 }

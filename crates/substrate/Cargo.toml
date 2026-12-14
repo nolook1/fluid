@@ -17,6 +17,8 @@ bench = false
 ktest = ["qemu-exit"]
 # Deliberately panic after boot, to test the panic path end to end.
 ktest-panic = ["qemu-exit"]
+# Deliberately touch an unmapped page, to test exception reporting.
+ktest-pagefault = ["qemu-exit"]
 # Allow writing to the QEMU isa-debug-exit port. Never enable on hardware.
 qemu-exit = []
 

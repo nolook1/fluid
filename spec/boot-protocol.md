@@ -45,7 +45,8 @@ will let a later phase replace the substrate without rebuilding the loader.
 Consequence of the GDT/IDT row: until the substrate installs its own GDT and
 IDT, it must not reload segment registers, enable interrupts, or fault. Any
 exception before then is a triple fault (QEMU resets; with `-no-reboot` it
-exits). Phase 1 installs both as the first action after the serial console.
+exits). The substrate installs its own GDT, TSS and IDT right after the serial
+console, so this window is a few hundred instructions long.
 
 ## Virtual address space at entry
 
