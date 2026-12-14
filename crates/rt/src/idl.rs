@@ -35,12 +35,17 @@
 //! substrate fails the call with `NoReply` and the supervisor restarts the
 //! server behind the same endpoint. The client stub then re-attaches its
 //! shared frame and re-sends the request if the operation is `Idempotent`
-//! or `Replayable`; an `Irreversible` one fails with [`err::RESTARTED`],
-//! because the stub cannot know whether its effect happened.
+//! or `Replayable`. An `Irreversible` one is re-sent with the same request
+//! id, and the server decides: a server with an outbox (`rt::outbox`)
+//! runs it again without repeating the effects the first attempt already
+//! had; any other server refuses the replay with [`err::RESTARTED`],
+//! because it cannot know whether the effect happened.
 //!
 //! Wire format: the message label is the operation number, the words are
-//! the arguments in order. The reply label is [`OK`] or [`ERR`] and word 0
-//! is the value or the error code.
+//! the arguments in order. An `Irreversible` operation (at most four
+//! arguments) has its arguments padded to four words, then its request id
+//! and attempt number (0 the first time). The reply label is [`OK`] or
+//! [`ERR`] and word 0 is the value or the error code.
 
 use crate::ipc;
 use crate::sys::{Error, Msg};
@@ -56,7 +61,8 @@ pub enum Replay {
     /// gives the same state (writes of whole blocks, file replacement).
     Replayable,
     /// Has an effect outside the cell's state (bytes on a wire, a console
-    /// line consumed). Never re-sent; the client gets an error instead.
+    /// line consumed, a request to another cell). Re-sent with its request
+    /// id; only a server with an outbox runs it again, others refuse.
     Irreversible,
 }
 
@@ -167,15 +173,44 @@ fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay
     if quarantined(hash) {
         return Err(err::QUARANTINED);
     }
+    // An irreversible call made while serving a request with an outbox:
+    // if the first attempt at that request already made it, its answer.
+    let mut seq = u64::MAX;
+    let mut words = [0u64; 6];
+    if replay == Replay::Irreversible {
+        if args.len() > 4 {
+            return Err(err::INVALID);
+        }
+        match crate::outbox::before_call() {
+            Ok(logged) => return logged,
+            Err(s) => seq = s,
+        }
+        words[..args.len()].copy_from_slice(args);
+        words[4] = crate::outbox::rid(seq);
+    }
+    let r =
+        send_tagged(ep, attached, label, if replay == Replay::Irreversible { &mut words } else { &mut [] }, args, hash);
+    crate::outbox::after_call(seq, r);
+    r
+}
+
+/// The message loop of [`send_request`]. `tagged` is the six words of an
+/// irreversible request (empty for others), whose attempt number goes up
+/// with each replay.
+fn send_tagged(ep: u64, attached: u64, label: u64, tagged: &mut [u64], args: &[u64], hash: u64) -> Result<u64, u64> {
     let mut tries = 0;
     // Server restarts during this request, in a row.
     let mut crashes = 0;
     loop {
-        match ipc::call(ep, label, args, &[]) {
-            Err(Error::NoReply) if replay != Replay::Irreversible && tries < MAX_REPLAYS => {
+        let words = if tagged.is_empty() { args } else { &*tagged };
+        match ipc::call(ep, label, words, &[]) {
+            Err(Error::NoReply) if tries < MAX_REPLAYS => {
                 tries += 1;
                 crashes += 1;
                 REPLAYED.fetch_add(1, Ordering::Relaxed);
+                if let Some(a) = tagged.get_mut(5) {
+                    *a += 1;
+                }
                 if attached != 0 {
                     let _ = attach(ep, attached);
                 }
@@ -183,9 +218,6 @@ fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay
             Err(Error::NoReply) => {
                 if attached != 0 {
                     let _ = attach(ep, attached);
-                }
-                if replay == Replay::Irreversible {
-                    return Err(err::RESTARTED);
                 }
                 quarantine(hash);
                 crate::println!(
@@ -272,14 +304,19 @@ fn park(slot: u64, save: &mut impl FnMut(&mut [u8]) -> Option<usize>) {
     let _ = crate::sys::call(crate::cell::SUPERVISOR, crate::placement::PARKED, [len, 0, 0, 0]);
 }
 
-/// Server loop shared by every interface. `dispatch` gets the message and
+/// Server loop shared by every interface. `irreversible` tells which
+/// labels are `Irreversible` operations (see `rt::outbox`); `dispatch` gets the message and
 /// returns the result; `attach` gets the slot a received frame landed in;
 /// `save` and `restore` carry the server's state across a move to
 /// another rung (`rt::placement`). `fused` is the same dispatch as a plain
 /// function and its data, for callers fused with this cell.
+// Called only by the code `interface!` generates, one argument per part
+// of the interface.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     ep: u64,
     first_cap_slot: u64,
+    irreversible: fn(u64) -> bool,
     mut dispatch: impl FnMut(&Msg) -> Result<u64, u64>,
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
     mut save: impl FnMut(&mut [u8]) -> Option<usize>,
@@ -287,6 +324,7 @@ pub fn serve(
     fused: Fused,
 ) -> ! {
     restore_moved(&mut restore);
+    crate::outbox::open();
     #[cfg(target_arch = "x86")]
     // SAFETY: `fused`'s data outlives this function, which never returns.
     unsafe {
@@ -327,6 +365,8 @@ pub fn serve(
             // Only the supervisor holds the unbadged endpoint.
             park(slot.get(), &mut save);
             Err(err::INVALID)
+        } else if irreversible(m.label) && m.word_count >= 6 {
+            serve_irreversible(m, &mut dispatch)
         } else {
             dispatch(m)
         };
@@ -398,6 +438,27 @@ pub fn serve(
     loop {
         run()
     }
+}
+
+/// One irreversible request (see `rt::outbox`): a replay of one this
+/// cell already answered gets the same answer; a replay of one it did not
+/// finish runs again only if the cell has an outbox.
+fn serve_irreversible(m: &Msg, dispatch: &mut impl FnMut(&Msg) -> Result<u64, u64>) -> Result<u64, u64> {
+    use crate::outbox;
+    let (rid, attempt) = (ipc::word(m, 4), ipc::word(m, 5));
+    if let Some((ok, v)) = outbox::finished(m.badge, rid) {
+        return if ok { Ok(v) } else { Err(v) };
+    }
+    if !outbox::enabled() {
+        return if attempt == 0 { dispatch(m) } else { Err(err::RESTARTED) };
+    }
+    outbox::begin(m.badge, rid);
+    let r = dispatch(m);
+    match r {
+        Ok(v) => outbox::end(true, v),
+        Err(e) => outbox::end(false, e),
+    }
+    r
 }
 
 /// The server loop, for [`resume`] (IR cells only).
@@ -620,9 +681,18 @@ macro_rules! interface {
                 |p, m| dispatch::<S>(unsafe { &*(p as *const core::cell::RefCell<&mut S>) }, m),
                 &server as *const core::cell::RefCell<&mut S> as *const (),
             );
+            fn irreversible(label: u64) -> bool {
+                $(
+                    if label == $label {
+                        return $crate::idl::Replay::$replay == $crate::idl::Replay::Irreversible;
+                    }
+                )*
+                false
+            }
             $crate::idl::serve(
                 ep,
                 first_cap_slot,
+                irreversible,
                 |m| dispatch(&server, m),
                 |slot| server.borrow_mut().attach(slot),
                 |out| server.borrow_mut().save_state(out),

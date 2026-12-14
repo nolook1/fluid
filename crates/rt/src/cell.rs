@@ -54,8 +54,12 @@ pub const PLACEMENT_NOTE: u64 = 19;
 /// own frames (the pager does).
 pub const OWN_TABLE: u64 = 20;
 pub const OWN_MEMORY: u64 = 21;
+/// Only in cells whose manifest says `outbox=yes`, on the address-space
+/// rung: the cell's outbox page, which outlives restarts and rollbacks
+/// (see [`crate::outbox`]).
+pub const OUTBOX: u64 = 22;
 /// First slot for capabilities the cell receives.
-pub const FIRST_FREE: u64 = 22;
+pub const FIRST_FREE: u64 = 23;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;

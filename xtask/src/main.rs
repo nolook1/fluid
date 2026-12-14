@@ -839,7 +839,7 @@ fn desktop_test() -> Result {
 /// again: the shell crashes itself, natively and in the sandbox (where the
 /// attach is a direct call), and must come back and work.
 fn restart_test() -> Result {
-    eprintln!("xtask: restart test: the shell crashes and restarts from scratch");
+    eprintln!("xtask: restart test: the shell crashes and restarts from scratch; the outbox replays exactly once");
     for sandbox in ["", "console,shell"] {
         let mut b = Build::new(true, &["qemu-exit"]);
         b.policy = false;
@@ -847,13 +847,36 @@ fn restart_test() -> Result {
         let esp = build(&b)?;
         let image = root().join("target").join("restart-test.img");
         disk::create(&image, &[("readme.txt", WELCOME)])?;
-        let (code, out) = shell_session(&esp, &image, &["crash", "ls", "halt"], None, true)?;
+        // On the address-space rung the pinger has its outbox: each
+        // `bench outbox` request bumps ping's counter and then crashes the
+        // pinger, whose replay must not bump it again.
+        let script: &[&str] = if sandbox.is_empty() {
+            &["crash", "ls", "bench outbox", "bench crash", "halt"]
+        } else {
+            &["crash", "ls", "halt"]
+        };
+        let (code, out) = shell_session(&esp, &image, script, None, true)?;
         let after = out.split("fluid> crash").nth(1).unwrap_or("");
         let rung = if sandbox.is_empty() { "address-space rung" } else { "sandbox" };
         if code != QEMU_SUCCESS || !after.contains("readme.txt  85 bytes") || after.contains("attach console buffer") {
             return Err(format!("restart test: the shell did not come back in the {rung} (status {code})"));
         }
         eprintln!("xtask: restart test: the shell crashed and came back in the {rung}");
+        if sandbox.is_empty() {
+            let clean = without_logs(&out);
+            for w in [
+                "ping counted 1 then 2; the replays did not bump again",
+                "bench: the pinger cell crashed and was restarted",
+            ] {
+                if !clean.contains(w) {
+                    return Err(format!("restart test: expected {w:?} in the output"));
+                }
+            }
+            eprintln!(
+                "xtask: restart test: the pinger crashed after each of two irreversible calls to ping; its \
+                 replays took ping's answers from the outbox, so ping counted 1 then 2"
+            );
+        }
     }
     Ok(())
 }

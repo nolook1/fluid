@@ -155,6 +155,10 @@ pub(crate) struct Manifest<'a> {
     /// `notify=yes`: gets a notification at `IRQ_NOTE` without an
     /// interrupt (to sleep on, e.g. for window events).
     pub notify: bool,
+    /// `outbox=yes`: gets an outbox page that outlives its restarts, so
+    /// that it can replay irreversible requests (`rt::outbox`). Needs
+    /// `provides=`.
+    pub outbox: bool,
     /// Pages of untyped memory it gets for its own objects (`memory=`),
     /// with its own table to make them in.
     pub memory: u64,
@@ -205,6 +209,7 @@ pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "start" => m.demand = v == "demand",
             "launcher" => m.launcher = v == "yes",
             "notify" => m.notify = v == "yes",
+            "outbox" => m.outbox = v == "yes",
             "memory" => m.memory = number(v)?,
             "slots" => m.slots = number(v)?,
             "pager" => m.pager = Some(v),
@@ -438,6 +443,9 @@ fn grant_device(d: &Device, mem: u64, space: u64, table: u64, s: &mut Slots) -> 
 pub(crate) struct Service {
     pub name: &'static str,
     pub endpoint: u64,
+    /// The provider's outbox page (`outbox=yes`), or 0. Like the
+    /// endpoint, it is made from init's own memory and outlives restarts.
+    pub outbox: u64,
 }
 
 fn page_range(start: u64, end: u64) -> impl Iterator<Item = u64> {
@@ -663,6 +671,13 @@ pub(crate) fn grant(
     if let Some(name) = m.provides {
         let svc = services.iter().flatten().find(|x| x.name == name).ok_or("service endpoint missing")?;
         sys::derive(svc.endpoint, table, base + abi::SERVE, R | W, 0).map_err(e)?;
+        // The outbox is offered on the address-space rung only: the
+        // sandbox host would have to map it into the cell's memory.
+        if svc.outbox != 0 && base == 0 {
+            sys::derive(svc.outbox, table, abi::OUTBOX, R | W, 0).map_err(e)?;
+        }
+    } else if m.outbox {
+        return Err("outbox=yes needs provides=");
     }
     sys::derive(fault_ep, table, base + abi::SUPERVISOR, W, id).map_err(e)?;
     for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
@@ -729,8 +744,13 @@ fn register_service(
     let Some(name) = m.provides else { return Ok(()) };
     let ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, ep).map_err(|_| "out of memory")?;
+    let mut outbox = 0;
+    if m.outbox {
+        outbox = s.take();
+        sys::retype(slots::MEMORY, kind::FRAME, 1, slots::SELF_CAP_TABLE, outbox).map_err(|_| "out of memory")?;
+    }
     let free = services.iter_mut().find(|x| x.is_none()).ok_or("too many services")?;
-    *free = Some(Service { name, endpoint: ep });
+    *free = Some(Service { name, endpoint: ep, outbox });
     Ok(())
 }
 

@@ -12,7 +12,7 @@
 use interfaces::{Bench, Ping, PingClient, serve_bench};
 use rt::{cell, sys};
 
-rt::manifest!(b"name=pinger\nprovides=bench\nuses=ping\n");
+rt::manifest!(b"name=pinger\nprovides=bench\nuses=ping\noutbox=yes\n");
 rt::cell_main!(main);
 
 struct Local;
@@ -27,6 +27,10 @@ impl Ping for Local {
     }
 
     fn check(&mut self, _: u64) -> Result<u64, u64> {
+        Err(rt::idl::err::INVALID)
+    }
+
+    fn bump(&mut self) -> Result<u64, u64> {
         Err(rt::idl::err::INVALID)
     }
 }
@@ -58,6 +62,11 @@ impl Bench for Pinger {
     }
 
     fn crash(&mut self) -> Result<u64, u64> {
+        // The shell replays this request and this cell has an outbox, so
+        // the replay runs here again: it reports the crash instead.
+        if rt::outbox::replaying() {
+            return Err(rt::idl::err::RESTARTED);
+        }
         panic!("crashing on request")
     }
 
@@ -70,6 +79,14 @@ impl Bench for Pinger {
 
     fn check(&mut self, x: u64) -> Result<u64, u64> {
         PingClient::new(cell::USES).check(x)
+    }
+
+    fn logged(&mut self) -> Result<u64, u64> {
+        let n = PingClient::new(cell::USES).bump()?;
+        if !rt::outbox::replaying() {
+            panic!("crashing after an irreversible call (outbox test)");
+        }
+        Ok(n)
     }
 }
 

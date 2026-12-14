@@ -11,7 +11,9 @@ use rt::cell;
 rt::manifest!(b"name=ping\nprovides=ping\n");
 rt::cell_main!(main);
 
-struct Server;
+struct Server {
+    bumps: u64,
+}
 
 impl Ping for Server {
     fn ping(&mut self, x: u64) -> Result<u64, u64> {
@@ -35,6 +37,11 @@ impl Ping for Server {
             }
         }
         Ok(got[0].into())
+    }
+
+    fn bump(&mut self) -> Result<u64, u64> {
+        self.bumps += 1;
+        Ok(self.bumps)
     }
 }
 
@@ -60,5 +67,5 @@ fn ones(x: u64) -> u32 {
 }
 
 fn main() -> ! {
-    serve_ping(&mut Server, cell::SERVE, cell::FIRST_FREE)
+    serve_ping(&mut Server { bumps: 0 }, cell::SERVE, cell::FIRST_FREE)
 }

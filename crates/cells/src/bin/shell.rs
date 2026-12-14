@@ -427,7 +427,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping|outbox, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -539,6 +539,25 @@ impl Shell {
                 });
             }
             b"bench" if rest == b"check" => self.check(),
+            b"bench" if rest == b"outbox" => {
+                // Each request bumps ping's counter, then crashes the
+                // pinger; the replay must not bump it again.
+                let mut b = BenchClient::new(USES + 5);
+                match (b.logged(), b.logged()) {
+                    (Ok(x), Ok(y)) => {
+                        self.out(b"bench outbox: the pinger crashed after each bump; ping counted ");
+                        self.number(x);
+                        self.out(b" then ");
+                        self.number(y);
+                        self.out(if y == x + 1 {
+                            b"; the replays did not bump again\n"
+                        } else {
+                            b"; a replay bumped again\n"
+                        });
+                    }
+                    _ => self.out(b"bench outbox: failed\n"),
+                }
+            }
             b"bench" if rest == b"crash" => {
                 let r = BenchClient::new(USES + 5).crash();
                 self.out(if r == Err(err::RESTARTED) {
