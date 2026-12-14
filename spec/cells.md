@@ -144,7 +144,7 @@ about 0.2 ms.
 
 **Replay.** The client stub holds its request until answered. On `NoReply`
 it re-attaches its shared frame and re-sends `Idempotent` and `Replayable`
-operations (up to 3 times); an `Irreversible` operation fails with
+operations (up to 8 times); an `Irreversible` operation fails with
 `RESTARTED`, because the stub cannot tell whether its effect happened.
 A request that crashed its server on the first try and on every replay
 is treated as the cause (Phase 10): the stub fails it with
@@ -212,8 +212,11 @@ thread. The host still checks the caller's capability (`IDENTIFY`: badge,
 and `Grant` for capabilities), copies words, passport and capabilities as
 IPC would, and saves and restores the provider's context around the call.
 Each cell has a lock held while its code runs; a blocking system call
-releases it unless a direct call into that cell is in progress, so one
-request never interleaves with another. Calls from other rungs reach the
+releases it unless a direct call into that cell is in progress. A
+direct call into a cell whose own thread is inside a request (it has
+received one and not yet gone back to its receive) goes through the
+cell's endpoint instead and waits there, so one request never
+interleaves with another (since 2026-12-14). Calls from other rungs reach the
 same cell through its endpoint as before.
 
 **Faults: per-cell recovery.** A trap in an IR cell (bounds, a bad
@@ -251,10 +254,7 @@ restarting `ping` or `pinger` from scratch takes about 1.4 ms from crash
 to ready (33 pages restored).
 
 **Limitations.** Capabilities received and frames attached after the last
-commit survive a rollback (as for native cells). A blocking call inside a
-request releases the cell's lock, so a direct call can run between two
-halves of a request on the cell's own thread; its commit then
-checkpoints that mixed state. Demoting a crashing cell to its own address
+commit survive a rollback (as for native cells). Demoting a crashing cell to its own address
 space is in §6.
 
 **Measured** under QEMU TCG (one run; cycles are host TSC cycles, so only

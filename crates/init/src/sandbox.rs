@@ -389,6 +389,8 @@ pub fn start(
             nested: 0,
             ipc: 0,
             serving: 0,
+            in_request: 0,
+            deferred_calls: 0,
             direct_calls: 0,
             direct_cycles: 0,
             served_cycles: 0,

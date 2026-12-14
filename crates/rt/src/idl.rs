@@ -100,7 +100,7 @@ pub fn replayed() -> u64 {
 /// How often one request is re-sent before giving up. A request that
 /// crashes its server on the first try and on every replay is treated as
 /// the cause, not a victim: it is quarantined.
-const MAX_REPLAYS: u32 = 3;
+const MAX_REPLAYS: u32 = 8;
 
 /// Requests quarantined by this cell, as hashes of (endpoint, label,
 /// arguments): the most recent [`QUARANTINE_SLOTS`], 0 for none.

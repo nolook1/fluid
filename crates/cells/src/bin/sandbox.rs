@@ -245,7 +245,7 @@ fn fresh(i: &mut Instance) {
             let _ = sys::delete(h);
         }
     }
-    (i.attach_used, i.serving, i.ipc) = (0, 0, 0);
+    (i.attach_used, i.serving, i.ipc, i.in_request) = (0, 0, 0, 0);
 }
 
 #[panic_handler]
@@ -581,10 +581,22 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
         // SAFETY: this thread holds the instance's lock.
         unsafe { (*p).serving = 1 };
     }
+    let serve_loop = matches!(n, nr::RECV | nr::REPLY_RECV) && a[0] == cell::SERVE;
+    if serve_loop {
+        // Between requests: direct calls may come in now.
+        // SAFETY: this thread holds the instance's lock.
+        unsafe { (*p).in_request = 0 };
+    }
     let released = release(p);
     let r = sys::raw(n, [ep, a[1], a[2], a[3], a[4], a[5]]);
     if released {
         lock(p);
+    }
+    if serve_loop && r.0 == Error::Ok as u64 {
+        // A request arrived: until the loop comes back here, direct calls
+        // into the cell queue on its endpoint.
+        // SAFETY: as above.
+        unsafe { (*p).in_request = 1 };
     }
     cell_buf.words[4..].copy_from_slice(&real.words[4..]);
     cell_buf.passport = real.passport;
@@ -649,6 +661,12 @@ fn serve_directly(
     // memory are ours until it is released; the caller's IPC buffer is
     // only read.
     let (qi, from) = unsafe { (&mut *q, &*ipc) };
+    if qi.in_request != 0 {
+        // Its own thread is halfway through a request (blocked in a call
+        // it makes): this one waits on the endpoint until that is done.
+        qi.deferred_calls += 1;
+        return Ok(None);
+    }
     if qi.serving == 0
         || qi.dispatch == 0
         || qi.ipc == 0

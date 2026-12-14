@@ -163,7 +163,7 @@ rt::interface! {
         /// trailing zeros, ones) against plain loops, and panics if they
         /// disagree: the bug-report test (Phase 9). Returns the leading
         /// zeros. A request that crashes the cell every time is replayed
-        /// three times and then quarantined (Phase 10).
+        /// eight times and then quarantined (Phase 10).
         3 Idempotent fn check(x);
     }
 }

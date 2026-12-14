@@ -1410,10 +1410,10 @@ fn bugreport_test() -> Result {
     }
     // The request crashed ping once and on each of three replays, then
     // was quarantined instead of crashing it again (Phase 10).
-    if !out.contains("crashed its server 4 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
+    if !out.contains("crashed its server 9 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
         return Err("bug-report test: the crashing request was not quarantined".into());
     }
-    eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 3 times, then quarantined");
+    eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 8 times, then quarantined");
 
     // Machine B, lowering for its own CPU, does not.
     let out = session(&b, Some(B))?;
