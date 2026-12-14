@@ -508,12 +508,17 @@ impl Shell {
 /// cell in the sandbox in turn (its own included, which is allowed). With
 /// memory keys each stray store faults; the store cell alone is stopped and
 /// rolled back, and the call fails. Without keys (or without the planted
-/// bug) the stores are not stopped (or not made).
+/// bug) the stores are not stopped (or not made). `keytest crash` stores
+/// to an unmapped address, which crashes the sandbox host itself.
 fn keytest(sh: &mut Shell, what: &[u8]) {
     use rt::sandbox;
     let mut st = StoreClient::new(USES + 7);
     let targets: &[u64] = if what == b"host" {
         &[sandbox::info(0) + 4096]
+    } else if what == b"crash" {
+        // Unmapped: the host faults, and the whole sandbox restarts (the
+        // native-code cache test).
+        &[8]
     } else {
         &[sandbox::memory(0) + 16, sandbox::memory(1) + 16, sandbox::memory(2) + 16, sandbox::memory(3) + 16]
     };

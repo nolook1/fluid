@@ -164,6 +164,7 @@ pub fn trap_of(status: u32, result: u64) -> Option<Trap> {
     })
 }
 
+#[derive(Clone)]
 pub struct Compiled {
     pub code: Vec<u8>,
     /// Offset of each function (function index space, imports first).

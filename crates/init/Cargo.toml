@@ -24,3 +24,6 @@ cellir = { path = "../cellir" }
 planted-bug = ["cellir/planted-bug"]
 # Test builds only: cellir's `planted-clz-bug` (the bug-report test).
 planted-clz-bug = ["cellir/planted-clz-bug"]
+# Test builds only: flip a bit of the store cell's cached code, so the
+# cache test sees a signature check fail (crate::codecache).
+tamper-cache = []

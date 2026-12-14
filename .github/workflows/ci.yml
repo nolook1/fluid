@@ -13,10 +13,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU, OVMF and GDB
+      - name: Install QEMU, OVMF, GDB and swtpm
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdb
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdb swtpm
       - name: Install the pinned Rust toolchain
         # rustup is preinstalled on GitHub runners; rust-toolchain.toml pins
         # the version, components and targets.

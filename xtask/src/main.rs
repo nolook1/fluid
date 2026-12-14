@@ -13,6 +13,8 @@
 //!   suite and the panic-path test in QEMU
 //! * `bugreport`          Phase 9: a bug captured on one QEMU CPU model
 //!   reproduces on another from its report tuple
+//! * `cache`              Phase 9: the native-code cache, signed by a TPM
+//!   (swtpm) and by the fallback key, with a tampered entry
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
@@ -59,13 +61,14 @@ fn main() -> ExitCode {
         Some("fused") => fused_test(),
         Some("keys") => keys_test(),
         Some("bugreport") => bugreport_test(),
+        Some("cache") => cache_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|repro|size|verify|ci> [--release] [--check]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|repro|size|verify|ci> [--release] [--check]"
             );
             return ExitCode::from(2);
         }
@@ -400,6 +403,9 @@ static PKU: AtomicBool = AtomicBool::new(false);
 /// A QEMU CPU model instead of the default (the bug-report test's second
 /// machine).
 static CPU: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// A software TPM's control socket (swtpm), attached as a TPM 2.0 TIS
+/// device.
+static TPM: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let (code, vars) = ovmf()?;
@@ -429,6 +435,14 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
         .arg(format!("format=raw,file=fat:rw:{}", esp.display()));
     if debug_exit {
         cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+    }
+    if let Some(sock) = TPM.lock().unwrap().as_ref() {
+        cmd.arg("-chardev").arg(format!("socket,id=chrtpm,path={}", sock.display())).args([
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=chrtpm",
+            "-device",
+            "tpm-tis,tpmdev=tpm0",
+        ]);
     }
     Ok(cmd)
 }
@@ -1194,6 +1208,116 @@ fn bugreport_test() -> Result {
     Ok(())
 }
 
+/// A software TPM for one QEMU run; stops when dropped.
+struct Swtpm(std::process::Child);
+
+impl Swtpm {
+    /// Starts swtpm with its state in `target/tpm` (the same device key
+    /// on every run, like one machine's TPM). `None` if swtpm is missing.
+    fn start() -> Result<Option<Swtpm>> {
+        let dir = root().join("target").join("tpm");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let sock = env::temp_dir().join(format!("fluid-swtpm-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let child = match Command::new("swtpm")
+            .args(["socket", "--tpm2", "--tpmstate"])
+            .arg(format!("dir={}", dir.display()))
+            .arg("--ctrl")
+            .arg(format!("type=unixio,path={}", sock.display()))
+            .stdout(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        for _ in 0..100 {
+            if sock.exists() {
+                *TPM.lock().unwrap() = Some(sock);
+                return Ok(Some(Swtpm(child)));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err("swtpm did not create its socket".into())
+    }
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        if let Some(sock) = TPM.lock().unwrap().take() {
+            let _ = fs::remove_file(sock);
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Phase 9: the native-code cache. A planted bug crashes the sandbox host,
+/// so every cell in the sandbox is loaded again: from the cache, each
+/// entry's signature checked first. Run once with a TPM (swtpm) holding
+/// the device key, once without (the labelled fallback key) and with one
+/// entry tampered with, which must be refused and compiled again.
+fn cache_test() -> Result {
+    eprintln!("xtask: native-code cache test: the sandbox host crashes and its cells come back from the cache");
+    let image = root().join("target").join("cache-test.img");
+    let script = ["store test 20", "keytest crash", "store test 20", "halt"];
+    let session = |features: &[&str], tpm: bool| -> Result<String> {
+        let mut b = Build::new(true, features);
+        b.policy = false;
+        b.sandbox = "console,shell,store,ramdisk";
+        let esp = build(&b)?;
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        let swtpm = if tpm { Swtpm::start()? } else { None };
+        if tpm && swtpm.is_none() {
+            eprintln!("xtask: swtpm is not installed; skipping the TPM half of the cache test");
+            return Ok(String::new());
+        }
+        let run = shell_session(&esp, &image, &script, None, true);
+        drop(swtpm);
+        let (code, out) = run?;
+        if code != QEMU_SUCCESS {
+            return Err(format!("cache test: status {code}"));
+        }
+        if out.matches("store: 20 keys put and read back; all correct").count() != 2
+            || !out.contains("supervisor: cell sandbox crashed")
+        {
+            return Err("cache test: the store did not work before and after the sandbox restart".into());
+        }
+        Ok(out)
+    };
+    let base = ["qemu-exit", "init/planted-bug", "cells/planted-bug"];
+    let out = session(&base, true)?;
+    if !out.is_empty() {
+        let _ = fs::write(root().join("target").join("cache-tpm.log"), &out);
+        let loaded = out.matches("loaded from the cache, signature checked (TPM key)").count();
+        if !out.contains("tpm: TPM 2.0 found") || loaded != 4 {
+            return Err(format!("cache test: with a TPM, {loaded} of 4 cells came from the cache"));
+        }
+        let ms: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.split("cells set up in ").nth(1))
+            .filter_map(|l| l.split(' ').next())
+            .collect();
+        eprintln!(
+            "xtask: with a TPM (swtpm): 4 of 4 cells reloaded from the cache, signatures checked by the TPM; \
+             sandbox set up in {} ms at boot (compiling), {} ms after the crash (from the cache; QEMU TCG)",
+            ms.first().unwrap_or(&"?"),
+            ms.get(1).unwrap_or(&"?")
+        );
+    }
+    let out = session(&[&base[..], &["init/tamper-cache"]].concat(), false)?;
+    let _ = fs::write(root().join("target").join("cache-fallback.log"), &out);
+    let loaded = out.matches("loaded from the cache, signature checked (fallback key").count();
+    if !out.contains("not TPM-backed") || loaded != 3 || !out.contains("store's cache entry failed its signature check")
+    {
+        return Err(format!("cache test: without a TPM, {loaded} of 3 untampered cells came from the cache"));
+    }
+    eprintln!(
+        "xtask: cache test passed: without a TPM (fallback key, labelled), 3 cells reloaded and the tampered \
+         entry refused and compiled again"
+    );
+    Ok(())
+}
+
 /// Phase 7 "done when": under memory pressure, the pager's ECS reclaim
 /// stalls the workload less than the FIFO baseline, with every page's
 /// contents intact.
@@ -1494,6 +1618,7 @@ fn test() -> Result {
     fused_test()?;
     keys_test()?;
     bugreport_test()?;
+    cache_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

@@ -292,9 +292,9 @@ pub fn start(
             None => 0,
         };
         // Code: compiled here, vouched for, read+execute in the host.
-        let compiled = cellir::x64::compile_with(&module, &links[..nlinks], &lowering.options);
-        exits[k] = compiled.exit;
         ir_hash[k] = cellir::sha256::sha256(member.image);
+        let compiled = crate::codecache::get(member.name, &ir_hash[k], &module, &links[..nlinks], lowering, s);
+        exits[k] = compiled.exit;
         code_hash[k] = cellir::sha256::sha256(&compiled.code);
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();
@@ -476,7 +476,7 @@ pub fn start(
         sys::set_ipc_buffer(thread, ipc).map_err(e)?;
         threads[k] = thread;
         rt::println!(
-            "supervisor: compiled {} to {} KiB of code for the sandbox",
+            "supervisor: {} has {} KiB of code in the sandbox",
             member.name,
             compiled.code.len().div_ceil(1024)
         );
