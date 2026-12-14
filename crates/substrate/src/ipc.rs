@@ -218,6 +218,20 @@ pub fn wait(t: u64, n: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// A thread that owed a reply is being destroyed: its caller fails with
+/// `NoReply` instead of waiting forever. This is what lets a client tell
+/// that the server handling its request died (kernel undo, spec §7.5).
+/// A faulted caller stays blocked; its supervisor deals with it.
+pub fn abandon_reply(t: u64) {
+    let caller = core::mem::replace(&mut tcb(t).reply_to, ObjRef::NONE);
+    let Some(c) = caller.live(ObjType::Thread) else { return };
+    if tcb(c).state == ThreadState::BlockedReply && !tcb(c).is_fault {
+        tcb(c).state = ThreadState::Inactive;
+        set_result(c, Error::NoReply);
+        sched::make_ready(c);
+    }
+}
+
 /// Removes `t` from whatever it is waiting on (thread being destroyed).
 pub fn cancel(t: u64) {
     let on = tcb(t).blocked_on;

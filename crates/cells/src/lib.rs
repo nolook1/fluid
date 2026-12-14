@@ -5,6 +5,38 @@
 
 pub mod virtio;
 
+/// Fault injection for kernel-undo tests: with the `inject-faults`
+/// feature, crashes the cell at `point` with probability 1 in `rate`,
+/// alternating between an invalid instruction and a wild write. Without
+/// the feature it does nothing.
+#[inline(always)]
+pub fn maybe_crash(point: &str, rate: u64) {
+    #[cfg(feature = "inject-faults")]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static STATE: AtomicU64 = AtomicU64::new(0);
+        let mut x = STATE.load(Ordering::Relaxed);
+        if x == 0 {
+            x = rt::sys::rdtsc() | 1;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        STATE.store(x, Ordering::Relaxed);
+        if x % rate == 0 {
+            rt::println!("inject: crashing at {point}");
+            if x & 0x100 == 0 {
+                // SAFETY: deliberately raises #UD; nothing after it runs.
+                unsafe { core::arch::asm!("ud2", options(noreturn)) }
+            }
+            // SAFETY: deliberately faults; no memory is mapped at 8.
+            unsafe { core::ptr::write_volatile(8 as *mut u64, x) };
+        }
+    }
+    #[cfg(not(feature = "inject-faults"))]
+    let _ = (point, rate);
+}
+
 /// A shared 4 KiB frame mapped in this cell, viewed as bytes.
 pub struct Shared(pub u64);
 

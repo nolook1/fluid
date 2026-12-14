@@ -96,7 +96,7 @@ impl Fs for Server {
 }
 
 fn main() -> ! {
-    let mut blk = BlockClient { ep: USES };
+    let mut blk = BlockClient::new(USES);
     blk.attach(HEAP_FRAMES).expect("attach buffer to the block service");
     let disk = BlockDisk { blk, buf: Shared(heap(0)) };
     let fs = match fluidfs::Fs::mount(disk) {

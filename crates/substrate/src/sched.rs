@@ -238,6 +238,7 @@ fn unbind_space(t: u64) {
 
 pub fn destroy_thread(t: u64) {
     crate::ipc::cancel(t);
+    crate::ipc::abandon_reply(t);
     block(t, ThreadState::Inactive);
     unbind_space(t);
     // Unlink the embedded IPC-buffer capability from the derivation tree.

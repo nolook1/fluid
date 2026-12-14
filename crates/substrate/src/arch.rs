@@ -123,6 +123,12 @@ pub unsafe fn wrmsr(msr: u32, value: u64) {
 }
 
 /// Invalidates the TLB entry for one page.
+/// Reads the time-stamp counter.
+pub fn rdtsc() -> u64 {
+    // SAFETY: rdtsc only reads the counter (user mode may too, CR4.TSD is clear).
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 pub fn invlpg(virt: u64) {
     // SAFETY: dropping a TLB entry never breaks memory safety; at worst the
     // CPU walks the page tables again.

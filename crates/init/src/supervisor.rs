@@ -172,11 +172,11 @@ fn pci_device(vendor: u32, device: u32) -> Result<Device, &'static str> {
 /// its memory BARs mapped uncached, its first I/O BAR as a port
 /// capability, and an I/O space bound to the device when there is an
 /// IOMMU.
-fn grant_device(d: &Device, space: u64, table: u64, s: &mut Slots) -> Result<bool, &'static str> {
+fn grant_device(d: &Device, mem: u64, space: u64, table: u64, s: &mut Slots) -> Result<bool, &'static str> {
     let me = slots::SELF_CAP_TABLE;
     let e = |_| "out of memory or slots";
     let cfg = s.take();
-    sys::retype(slots::MEMORY, kind::FRAME, 1, me, cfg).map_err(e)?;
+    sys::retype(mem, kind::FRAME, 1, me, cfg).map_err(e)?;
     sys::map(slots::SELF_SPACE, cfg, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
     for off in (0..256u32).step_by(4) {
         // SAFETY: the frame is mapped read-write at SCRATCH.
@@ -206,7 +206,7 @@ fn grant_device(d: &Device, space: u64, table: u64, s: &mut Slots) -> Result<boo
     }
 
     let io = s.take();
-    sys::retype(slots::MEMORY, kind::IO_SPACE, 8, me, io).map_err(e)?;
+    sys::retype(mem, kind::IO_SPACE, 8, me, io).map_err(e)?;
     match sys::iospace_bind(io, slots::DMA_CONTROL, u64::from(d.bdf)) {
         Ok(()) => {
             sys::derive(io, table, abi::IOSPACE, R | W, 0).map_err(e)?;
@@ -224,21 +224,22 @@ struct Service {
     endpoint: u64,
 }
 
-struct Started {
-    name: &'static str,
-}
-
 fn page_range(start: u64, end: u64) -> impl Iterator<Item = u64> {
     (boot_abi::align_down(start, PAGE)..boot_abi::align_up(end, PAGE)).step_by(PAGE as usize)
 }
 
 /// Loads and starts one cell. `id` is its badge on the fault endpoint and
 /// on every endpoint it uses.
+/// Loads and starts one cell, carving everything it gets from `mem` so
+/// that revoking `mem` takes all of it back. Its service endpoint (made by
+/// `register_service`) is the exception: it outlives restarts, so clients
+/// keep their capabilities.
 fn start(
     image: &'static [u8],
     id: u64,
+    mem: u64,
     fault_ep: u64,
-    services: &mut [Option<Service>],
+    services: &[Option<Service>],
     s: &mut Slots,
 ) -> Result<&'static str, &'static str> {
     let elf = Elf::parse(image).map_err(|_| "not a valid ELF executable")?;
@@ -247,9 +248,9 @@ fn start(
     let e = |_| "out of memory or slots";
 
     let (table, space, thread) = (s.take(), s.take(), s.take());
-    sys::retype(slots::MEMORY, kind::CAP_TABLE, TABLE_PAGES, me, table).map_err(e)?;
-    sys::retype(slots::MEMORY, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
-    sys::retype(slots::MEMORY, kind::THREAD, 1, me, thread).map_err(e)?;
+    sys::retype(mem, kind::CAP_TABLE, TABLE_PAGES, me, table).map_err(e)?;
+    sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
+    sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
 
     // Image: copy each page through the scratch window, then map it into
     // the cell with its segment's permissions. The frames are not Trusted,
@@ -265,7 +266,7 @@ fn start(
             | if seg.executable() { perm::EXECUTE } else { 0 };
         for page in page_range(seg.vaddr, seg.vaddr + seg.mem_size) {
             let f = s.take();
-            sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
             let lo = page.max(seg.vaddr);
             let hi = (page + PAGE).min(seg.vaddr + data.len() as u64);
             if lo < hi {
@@ -285,16 +286,16 @@ fn start(
     // Stack, IPC buffer, heap.
     for i in 0..STACK_PAGES {
         let f = s.take();
-        sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+        sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
         sys::map(space, f, STACK_TOP - (STACK_PAGES - i) * PAGE, perm::READ | perm::WRITE).map_err(e)?;
     }
     let ipc_buffer = s.take();
-    sys::retype(slots::MEMORY, kind::FRAME, 1, me, ipc_buffer).map_err(e)?;
+    sys::retype(mem, kind::FRAME, 1, me, ipc_buffer).map_err(e)?;
     sys::map(space, ipc_buffer, rt::abi::INIT_IPC_BUFFER, perm::READ | perm::WRITE).map_err(e)?;
     // Back to back from the same memory, so physically contiguous.
     for i in 0..m.heap {
         let f = s.take();
-        sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+        sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
         sys::map(space, f, abi::heap(i), perm::READ | perm::WRITE).map_err(e)?;
         sys::derive(f, table, abi::HEAP_FRAMES + i, R | W, 0).map_err(e)?;
     }
@@ -302,12 +303,10 @@ fn start(
 
     // Endpoints.
     if let Some(name) = m.provides {
-        let ep = s.take();
-        sys::retype(slots::MEMORY, kind::ENDPOINT, 1, me, ep).map_err(e)?;
-        sys::derive(ep, table, abi::SERVE, R | W, 0).map_err(e)?;
-        let free = services.iter_mut().find(|x| x.is_none()).ok_or("too many services")?;
-        *free = Some(Service { name, endpoint: ep });
+        let svc = services.iter().flatten().find(|x| x.name == name).ok_or("service endpoint missing")?;
+        sys::derive(svc.endpoint, table, abi::SERVE, R | W, 0).map_err(e)?;
     }
+    sys::derive(fault_ep, table, abi::SUPERVISOR, W, id).map_err(e)?;
     for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
         if i >= 4 {
             return Err("a cell may use at most 4 services");
@@ -328,7 +327,7 @@ fn start(
     let mut confined = None;
     if let Some((ven, dev)) = m.pci {
         let d = pci_device(ven, dev)?;
-        confined = Some(grant_device(&d, space, table, s)?);
+        confined = Some(grant_device(&d, mem, space, table, s)?);
     }
     if let Some((first, count)) = m.ports {
         sys::ports_split(slots::IO_PORTS, first, count, table, abi::PORTS).map_err(|_| "ports refused")?;
@@ -336,7 +335,7 @@ fn start(
     if let Some(line) = m.irq {
         sys::irq_create(slots::INTERRUPT_CONTROL, line, true, table, abi::IRQ).map_err(|_| "interrupt refused")?;
         let n = s.take();
-        sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, n).map_err(e)?;
+        sys::retype(mem, kind::NOTIFICATION, 1, me, n).map_err(e)?;
         sys::derive(n, table, abi::IRQ_NOTE, R | W, 0).map_err(e)?;
     }
 
@@ -353,35 +352,114 @@ fn start(
     Ok(m.name)
 }
 
+/// Creates the endpoint for the service a cell provides, from init's own
+/// memory.
+fn register_service(image: &'static [u8], services: &mut [Option<Service>], s: &mut Slots) -> Result<(), &'static str> {
+    let elf = Elf::parse(image).map_err(|_| "not a valid ELF executable")?;
+    let Some(name) = parse(manifest(&elf)?)?.provides else { return Ok(()) };
+    let ep = s.take();
+    sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, ep).map_err(|_| "out of memory")?;
+    let free = services.iter_mut().find(|x| x.is_none()).ok_or("too many services")?;
+    *free = Some(Service { name, endpoint: ep });
+    Ok(())
+}
+
+/// Pages of memory each cell's objects are carved from.
+const CELL_PAGES: u64 = 192;
+/// Restarts after which a cell is left stopped.
+const MAX_RESTARTS: u32 = 1000;
+
+struct Cell {
+    name: &'static str,
+    image: &'static [u8],
+    mem: u64,
+    /// The slots `start` used, reused on every restart.
+    first_slot: u64,
+    end_slot: u64,
+    restarts: u32,
+    /// TSC when the cell last crashed, until it reports ready again.
+    crashed_at: u64,
+}
+
 pub fn run(s: &mut Slots) -> ! {
     let fault_ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, fault_ep).expect("fault endpoint");
     let mut services: [Option<Service>; 8] = Default::default();
-    let mut started: [Option<Started>; 8] = Default::default();
+    let mut cells: [Option<Cell>; 8] = Default::default();
     for (i, image) in CELLS.iter().enumerate() {
         if image.is_empty() {
             continue;
         }
         let id = i as u64 + 1;
-        match start(image, id, fault_ep, &mut services, s) {
+        let mem = s.take();
+        if sys::retype(slots::MEMORY, kind::MEMORY, CELL_PAGES, slots::SELF_CAP_TABLE, mem).is_err() {
+            println!("supervisor: out of memory for cell {i}");
+            continue;
+        }
+        if let Err(why) = register_service(image, &mut services, s) {
+            println!("supervisor: cell {i} not started: {why}");
+            continue;
+        }
+        let first_slot = s.0;
+        match start(image, id, mem, fault_ep, &services, s) {
             Ok(name) => {
                 println!("supervisor: started cell {name} (badge {id})");
-                started[i] = Some(Started { name });
+                cells[i] = Some(Cell { name, image, mem, first_slot, end_slot: s.0, restarts: 0, crashed_at: 0 });
             }
             Err(why) => println!("supervisor: cell {i} not started: {why}"),
         }
     }
-    let n = started.iter().flatten().count();
+    let n = cells.iter().flatten().count();
     println!("supervisor: {n} cells running, each in its own address space");
+    let tsc_khz = sys::tsc_khz().max(1);
     loop {
         let Ok(m) = ipc::recv(fault_ep, &[]) else { continue };
-        let name = started.get(m.badge as usize - 1).and_then(|c| c.as_ref()).map_or("?", |c| c.name);
-        if m.label & !0xffff == label::FAULT {
-            println!(
-                "supervisor: cell {name} faulted (vector {}, address {:#x}); it stays stopped until kernel undo (Phase 3)",
-                m.label & 0xffff,
-                m.words[0]
-            );
+        let Some(cell) = cells.get_mut((m.badge as usize).wrapping_sub(1)).and_then(|c| c.as_mut()) else { continue };
+        if m.label == abi::READY {
+            if cell.crashed_at != 0 {
+                let us = (sys::rdtsc() - cell.crashed_at) * 1000 / tsc_khz;
+                println!("supervisor: {} recovered in {us} us (restart {})", cell.name, cell.restarts);
+                cell.crashed_at = 0;
+            }
+            continue;
         }
+        if m.label & !0xffff != label::FAULT {
+            continue;
+        }
+        let t0 = sys::rdtsc();
+        println!(
+            "supervisor: cell {} crashed (vector {}, address {:#x}, rip {:#x})",
+            cell.name,
+            m.label & 0xffff,
+            m.words[0],
+            m.words[1]
+        );
+        if cell.restarts >= MAX_RESTARTS {
+            println!("supervisor: {} restarted too often; leaving it stopped", cell.name);
+            continue;
+        }
+        restart(cell, m.badge, fault_ep, &services);
+        // A crash before the restarted cell was ready extends the same
+        // recovery, so it is timed from the first crash.
+        if cell.crashed_at == 0 {
+            cell.crashed_at = t0;
+        }
+    }
+}
+
+/// Kernel undo, v1: throw the cell away and start it again from its
+/// image (its checkpoint) behind the same endpoint. Revoking its memory
+/// destroys its thread, which fails the request it was serving with
+/// `NoReply`; the client's stub then replays or fails the request by its
+/// IDL marking.
+fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>]) {
+    cell.restarts += 1;
+    let _ = sys::revoke(cell.mem);
+    for slot in cell.first_slot..cell.end_slot {
+        let _ = sys::delete(slot); // device frames and the fault badge copy
+    }
+    let mut s = Slots(cell.first_slot);
+    if let Err(why) = start(cell.image, id, cell.mem, fault_ep, services, &mut s) {
+        println!("supervisor: {} could not be restarted: {why}", cell.name);
     }
 }

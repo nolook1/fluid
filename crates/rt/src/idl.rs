@@ -20,8 +20,9 @@
 //!   operation takes `u64` arguments and returns `Result<u64, u64>`; bulk
 //!   data goes through a shared frame handed over with the built-in
 //!   `attach` operation;
-//! * `BlockClient { ep }`, which implements `Block` by calling across an
-//!   endpoint. A fused or language-isolated placement (later phases)
+//! * `BlockClient::new(ep)`, which implements `Block` by calling across an
+//!   endpoint, and holds the in-flight request until it is answered (see
+//!   "Kernel undo" below). A fused or language-isolated placement (later phases)
 //!   implements the same trait by a direct call, so the caller's code does
 //!   not change with the rung;
 //! * `serve_block(&mut impl Block, ep, first_cap_slot) -> !`, the server
@@ -29,6 +30,13 @@
 //! * `BlockClient::OPS`, the operation table with replay markings that
 //!   kernel undo (Phase 3) reads to decide which logged requests may be
 //!   re-sent to a restarted cell.
+//!
+//! Kernel undo (Phase 3): if the server dies while handling a request, the
+//! substrate fails the call with `NoReply` and the supervisor restarts the
+//! server behind the same endpoint. The client stub then re-attaches its
+//! shared frame and re-sends the request if the operation is `Idempotent`
+//! or `Replayable`; an `Irreversible` one fails with [`err::RESTARTED`],
+//! because the stub cannot know whether its effect happened.
 //!
 //! Wire format: the message label is the operation number, the words are
 //! the arguments in order. The reply label is [`OK`] or [`ERR`] and word 0
@@ -74,18 +82,48 @@ pub mod err {
     pub const IO: u64 = 0x104;
     pub const NOT_ATTACHED: u64 = 0x105;
     pub const EXISTS: u64 = 0x106;
+    /// The server restarted while handling an irreversible request.
+    pub const RESTARTED: u64 = 0x107;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);
+/// Requests this cell re-sent after a server restart.
+static REPLAYED: AtomicU64 = AtomicU64::new(0);
+
+pub fn replayed() -> u64 {
+    REPLAYED.load(Ordering::Relaxed)
+}
+
+/// How often one request is re-sent before giving up.
+const MAX_REPLAYS: u32 = 16;
 
 /// The badge of the client whose request is being served.
 pub fn badge() -> u64 {
     BADGE.load(Ordering::Relaxed)
 }
 
-/// Client side of one operation.
-pub fn invoke(ep: u64, label: u64, args: &[u64]) -> Result<u64, u64> {
-    reply(ipc::call(ep, label, args, &[]))
+/// Client side of one operation. `attached` is the frame slot last
+/// attached to this server (0 for none), re-attached after a restart.
+pub fn invoke(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
+    let mut tries = 0;
+    loop {
+        match ipc::call(ep, label, args, &[]) {
+            Err(Error::NoReply) if replay != Replay::Irreversible && tries < MAX_REPLAYS => {
+                tries += 1;
+                REPLAYED.fetch_add(1, Ordering::Relaxed);
+                if attached != 0 {
+                    let _ = attach(ep, attached);
+                }
+            }
+            Err(Error::NoReply) => {
+                if attached != 0 {
+                    let _ = attach(ep, attached);
+                }
+                return Err(err::RESTARTED);
+            }
+            r => return reply(r),
+        }
+    }
 }
 
 /// Client side of `attach`: hands a frame capability to the server.
@@ -111,6 +149,7 @@ pub fn serve(
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
 ) -> ! {
     let mut slot = first_cap_slot;
+    let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::cell::READY, [0; 4]);
     let mut next = ipc::recv(ep, &[slot]);
     loop {
         let result = match next {
@@ -173,9 +212,15 @@ macro_rules! interface {
         #[derive(Clone, Copy, Debug)]
         $vis struct $client {
             pub ep: u64,
+            /// Frame slot last attached (re-attached after a restart).
+            pub attached: u64,
         }
 
         impl $client {
+            pub const fn new(ep: u64) -> Self {
+                Self { ep, attached: 0 }
+            }
+
             pub const OPS: &'static [$crate::idl::Op] = &[
                 $($crate::idl::Op {
                     label: $label,
@@ -188,10 +233,11 @@ macro_rules! interface {
         impl $name for $client {
             $(
                 fn $op(&mut self, $($arg: u64),*) -> Result<u64, u64> {
-                    $crate::idl::invoke(self.ep, $label, &[$($arg),*])
+                    $crate::idl::invoke(self.ep, self.attached, $label, &[$($arg),*], $crate::idl::Replay::$replay)
                 }
             )*
             fn attach(&mut self, frame_slot: u64) -> Result<u64, u64> {
+                self.attached = frame_slot;
                 $crate::idl::attach(self.ep, frame_slot)
             }
         }

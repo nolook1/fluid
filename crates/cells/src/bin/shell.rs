@@ -128,6 +128,67 @@ impl Shell {
         self.out(b" display\n");
     }
 
+    /// Writes `n` files of different sizes, reads each back and checks it,
+    /// then removes them. Any failure the file system reports, or any
+    /// wrong byte, is printed; a clean run prints one summary line.
+    fn stress(&mut self, n: u64) {
+        let byte = |i: u64, j: u64| b'a' + ((i * 7 + j) % 26) as u8;
+        let size = |i: u64| 100 + (i * 397) % (FS_MAX_DATA - 100);
+        let mut name = *b"stress-000";
+        let set_name = |name: &mut [u8; 10], i: u64| {
+            name[7] = b'0' + (i / 100 % 10) as u8;
+            name[8] = b'0' + (i / 10 % 10) as u8;
+            name[9] = b'0' + (i % 10) as u8;
+        };
+        let mut failures = 0;
+        for i in 0..n {
+            set_name(&mut name, i);
+            let len = size(i);
+            let nl = self.name(&name);
+            for j in 0..len {
+                self.fs_buf.bytes()[(FS_DATA + j) as usize] = byte(i, j);
+            }
+            if let Err(e) = self.fs.write(nl, len) {
+                self.error(&name, e);
+                failures += 1;
+            }
+        }
+        for i in 0..n {
+            set_name(&mut name, i);
+            let nl = self.name(&name);
+            match self.fs.read(nl) {
+                Ok(got) if got == size(i) => {
+                    let data = &self.fs_buf.bytes()[FS_DATA as usize..];
+                    if (0..got).any(|j| data[j as usize] != byte(i, j)) {
+                        self.outs(&[&name, b": wrong contents\n"]);
+                        failures += 1;
+                    }
+                }
+                Ok(_) => {
+                    self.outs(&[&name, b": wrong size\n"]);
+                    failures += 1;
+                }
+                Err(e) => {
+                    self.error(&name, e);
+                    failures += 1;
+                }
+            }
+            if let Err(e) = self.fs.remove(nl) {
+                self.error(&name, e);
+                failures += 1;
+            }
+        }
+        self.out(b"stress: ");
+        self.number(n);
+        if failures == 0 {
+            self.out(b" files written, read back and removed; all correct\n");
+        } else {
+            self.out(b" files: ");
+            self.number(failures);
+            self.out(b" FAILURES\n");
+        }
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -151,7 +212,8 @@ impl Shell {
         let (cmd, rest) = split(line);
         match cmd {
             b"" => {}
-            b"help" => self.out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, halt\n"),
+            b"help" => self
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -205,6 +267,10 @@ impl Shell {
             }
             b"net" => self.arp(),
             b"fb" => self.fb(),
+            b"stress" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.stress(n.clamp(1, 60));
+            }
             b"halt" => {
                 self.out(b"halting\n");
                 return false;
@@ -229,13 +295,13 @@ fn split(s: &[u8]) -> (&[u8], &[u8]) {
 }
 
 fn main() -> ! {
-    let mut con = ConsoleClient { ep: USES };
-    let mut fs = FsClient { ep: USES + 1 };
+    let mut con = ConsoleClient::new(USES);
+    let mut fs = FsClient::new(USES + 1);
     con.attach(HEAP_FRAMES).expect("attach console buffer");
     fs.attach(HEAP_FRAMES + 1).expect("attach fs buffer");
-    let mut net = NetClient { ep: USES + 2 };
+    let mut net = NetClient::new(USES + 2);
     let net = net.attach(HEAP_FRAMES + 2).ok().map(|_| (net, Shared(heap(2))));
-    let display = DisplayClient { ep: USES + 3 };
+    let display = DisplayClient::new(USES + 3);
     let mut sh = Shell { con, con_buf: Shared(heap(0)), fs, fs_buf: Shared(heap(1)), net, display };
     sh.out(b"\nfluid shell. Type help for commands.\n");
     let mut line = [0u8; 256];

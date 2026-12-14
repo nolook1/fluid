@@ -192,6 +192,18 @@ pub fn iospace_map(space: u64, frame: u64, iova: u64, perms: u64) -> Result<(), 
     check(raw(sys::IOSPACE_MAP, [space, frame, iova, perms, 0, 0]).0)
 }
 
+/// Time-stamp counter frequency in kHz, as the substrate calibrated it.
+pub fn tsc_khz() -> u64 {
+    raw(sys::TSC_KHZ, [0; 6]).1[0]
+}
+
+/// Reads the time-stamp counter.
+pub fn rdtsc() -> u64 {
+    // SAFETY: rdtsc only reads the counter; the substrate leaves it
+    // readable from user mode.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 pub fn irq_ack(irq: u64) -> Result<(), Error> {
     check(raw(sys::IRQ_ACK, [irq, 0, 0, 0, 0, 0]).0)
 }

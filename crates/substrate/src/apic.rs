@@ -4,7 +4,7 @@
 
 use crate::arch::{inb, outb, rdmsr};
 use crate::mm::LAPIC_VIRT;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const TIMER_VECTOR: u8 = 32;
 pub const SPURIOUS_VECTOR: u8 = 255;
@@ -53,6 +53,9 @@ pub fn init() {
 }
 
 /// Measures APIC timer ticks over 10 ms of PIT channel 2.
+/// Time-stamp counter ticks per millisecond, from the same calibration.
+static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+
 fn calibrate() {
     const PIT_HZ: u32 = 1_193_182;
     let count = PIT_HZ / 100; // 10 ms
@@ -68,13 +71,21 @@ fn calibrate() {
         write(REG_LVT_TIMER, LVT_MASKED);
         outb(0x61, gate | 0x01); // gate high: start counting
         write(REG_TIMER_INITIAL, u32::MAX);
-        while inb(0x61) & 0x20 == 0 {
-            core::hint::spin_loop();
-        }
     }
+    let tsc0 = crate::arch::rdtsc();
+    // SAFETY: as above.
+    while unsafe { inb(0x61) } & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+    TSC_PER_MS.store(((crate::arch::rdtsc() - tsc0) / 10).max(1), Ordering::Relaxed);
     let elapsed = u32::MAX - read(REG_TIMER_CURRENT);
     write(REG_TIMER_INITIAL, 0);
     TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);
+}
+
+/// TSC frequency in kHz (ticks per millisecond).
+pub fn tsc_khz() -> u64 {
+    TSC_PER_MS.load(Ordering::Relaxed)
 }
 
 pub fn ticks_per_ms() -> u32 {

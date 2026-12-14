@@ -44,6 +44,8 @@ pub mod sys {
     pub const PORTS_SPLIT: u64 = 27;
     pub const IOSPACE_BIND: u64 = 28;
     pub const IOSPACE_MAP: u64 = 29;
+    /// Returns the time-stamp counter frequency in kHz (in `rdi`).
+    pub const TSC_KHZ: u64 = 30;
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability

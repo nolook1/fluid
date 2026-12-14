@@ -29,6 +29,8 @@ const T_OUT: u32 = 1;
 const SECTORS_PER_BLOCK: u64 = 8;
 const REQ_PAGE: u64 = 3;
 const CHECK_PAGE: u64 = 4;
+/// Fault-injection builds: chance of a crash at each injection point.
+const INJECT_RATE: u64 = 48;
 
 struct Driver {
     dev: Device,
@@ -42,6 +44,7 @@ struct Driver {
 
 impl Driver {
     fn request(&mut self, kind: u32, block: u64) -> Result<u64, u64> {
+        cells::maybe_crash("request start", INJECT_RATE);
         let data = self.data.ok_or(err::NOT_ATTACHED)?;
         if block >= self.blocks {
             return Err(err::INVALID);
@@ -62,10 +65,12 @@ impl Driver {
             Desc { addr: data, len: 4096, flags: data_flags, next: 0 },
             Desc { addr: self.req_dma + 16, len: 1, flags: DESC_WRITE, next: 0 },
         ];
+        cells::maybe_crash("before submitting to the device", INJECT_RATE);
         self.queue.run(&chain, &self.dev).map_err(|e| {
             rt::println!("virtio-blk: {e}");
             err::IO
         })?;
+        cells::maybe_crash("after the device completed", INJECT_RATE);
         // SAFETY: as above; the device has finished with the request.
         match unsafe { read_volatile((req + 16) as *const u8) } {
             0 => Ok(0),

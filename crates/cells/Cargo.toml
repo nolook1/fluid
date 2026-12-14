@@ -46,6 +46,11 @@ bench = false
 test = false
 bench = false
 
+[features]
+# Test builds only: drivers crash themselves at random points (Phase 3
+# fault-injection tests).
+inject-faults = []
+
 [dependencies]
 rt = { path = "../rt" }
 interfaces = { path = "../interfaces" }

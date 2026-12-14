@@ -63,6 +63,10 @@ pub fn dispatch(t: u64) {
             object::lookup(t, a0, Some(ObjType::Frame), Rights::NONE).map(|(_, c)| regs(t).rdi = c.object)
         }
         sys::IRQ_CREATE => irq_create(t, a0, a1, a2, a3, a4),
+        sys::TSC_KHZ => {
+            regs(t).rdi = crate::apic::tsc_khz();
+            Ok(())
+        }
         sys::IOSPACE_BIND => object::lookup(t, a1, Some(ObjType::DmaControl), Rights::NONE).and_then(|_| {
             let (_, s) = object::lookup(t, a0, Some(ObjType::IoSpace), Rights::WRITE)?;
             crate::iommu::bind(s.object, a2 as u32)

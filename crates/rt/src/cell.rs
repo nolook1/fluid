@@ -9,6 +9,11 @@ pub const SERVE: u64 = 1;
 /// Endpoints of the services listed in `uses=`, in order (up to 4). They
 /// carry the Grant right, so the cell can `attach` frames to them.
 pub const USES: u64 = 2;
+/// Send-only endpoint to the supervisor (badged with the cell's id). The
+/// server loop sends [`READY`] on it before waiting for its first
+/// request, which is how the supervisor times recovery.
+pub const SUPERVISOR: u64 = 6;
+pub const READY: u64 = 0x2ead;
 /// I/O ports for the device the cell drives (`ports=` or `pci=`).
 pub const PORTS: u64 = 8;
 /// The device's interrupt (`irq=`), and a notification for the cell to

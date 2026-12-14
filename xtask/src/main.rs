@@ -49,12 +49,13 @@ fn main() -> ExitCode {
         Some("gdb") => gdb(release, args.iter().any(|a| a == "--check")),
         Some("test") => test(),
         Some("cells") => cells_test(),
+        Some("undo") => undo_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|gdb|test|cells|repro|size|verify|ci> [--release] [--check]");
+            eprintln!("usage: cargo xtask <build|run|gdb|test|cells|undo|repro|size|verify|ci> [--release] [--check]");
             return ExitCode::from(2);
         }
     };
@@ -100,7 +101,7 @@ impl Build {
         let mut n = self.profile().to_string();
         for f in &self.features {
             n.push('-');
-            n.push_str(f);
+            n.push_str(&f.replace('/', "_"));
         }
         n
     }
@@ -134,6 +135,12 @@ fn build(b: &Build) -> Result<PathBuf> {
             .arg("--target-dir")
             .arg(&user_dir)
             .env("FLUID_CELLS_DIR", &user_out);
+        if pkg == "cells" {
+            let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("cells/")).collect();
+            if !f.is_empty() {
+                cmd.args(["--features", &f.join(",")]);
+            }
+        }
         // Cells are embedded in init, so their debug information would be
         // loaded into memory: strip it.
         let strip = if pkg == "cells" { "-Cstrip=debuginfo" } else { "-Cstrip=none" };
@@ -145,9 +152,14 @@ fn build(b: &Build) -> Result<PathBuf> {
     }
     let init_elf = user_out.join("init");
 
-    for (pkg, target, features) in
-        [("loader", LOADER_TARGET, String::new()), ("substrate", KERNEL_TARGET, b.features.join(","))]
-    {
+    for (pkg, target, features) in [
+        ("loader", LOADER_TARGET, String::new()),
+        (
+            "substrate",
+            KERNEL_TARGET,
+            b.features.iter().filter(|f| !f.contains('/')).cloned().collect::<Vec<_>>().join(","),
+        ),
+    ] {
         let mut cmd = cargo();
         cmd.current_dir(&b.workspace)
             .args(["build", "--package", pkg, "--target", target])
@@ -261,7 +273,13 @@ struct Screenshot<'a> {
 
 /// Boots with a disk, types `lines` into the shell (each after the next
 /// prompt), and returns the exit status and everything printed.
-fn shell_session(esp: &Path, image: &Path, lines: &[&str], shot: Option<&Screenshot>) -> Result<(i32, String)> {
+fn shell_session(
+    esp: &Path,
+    image: &Path,
+    lines: &[&str],
+    shot: Option<&Screenshot>,
+    allow_crashes: bool,
+) -> Result<(i32, String)> {
     const PROMPT: &str = "fluid> ";
     let mut cmd = qemu(esp, true)?;
     let monitor = esp.with_extension("monitor.sock");
@@ -317,7 +335,7 @@ fn shell_session(esp: &Path, image: &Path, lines: &[&str], shot: Option<&Screens
             }
             break s.code().unwrap_or(-1);
         }
-        let broken = out.contains("panic in cell") || out.contains("faulted (vector");
+        let broken = !allow_crashes && (out.contains("panic in cell") || out.contains(") crashed ("));
         if broken || start.elapsed() > BOOT_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
@@ -337,6 +355,46 @@ fn shell_session(esp: &Path, image: &Path, lines: &[&str], shot: Option<&Screens
 
 /// Phase 2 "done when": boot to the shell, write and read files through
 /// the file-system and block cells, and find them again after a reboot.
+/// Phase 3 "done when": the block driver crashes at random points during
+/// file I/O, and the application sees no failure. Reports recovery times.
+fn undo_test() -> Result {
+    eprintln!("xtask: kernel-undo test: block driver crashing at random points during file I/O");
+    let esp = build(&Build::new(true, &["qemu-exit", "cells/inject-faults"]))?;
+    let image = root().join("target").join("undo-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, out) = shell_session(&esp, &image, &["stress 40", "stress 40", "cat readme.txt", "halt"], None, true)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("undo test: exited with status {code}"));
+    }
+    let clean = out.matches("files written, read back and removed; all correct").count();
+    if clean != 2 || out.contains("FAILURES") || !out.contains("Welcome to fluid.") {
+        return Err("undo test: the shell saw a failure".into());
+    }
+    let mut times: Vec<u64> = out
+        .lines()
+        .filter_map(|l| l.split("virtio-blk recovered in ").nth(1))
+        .filter_map(|r| r.split(' ').next()?.parse().ok())
+        .collect();
+    let crashes = out.matches("supervisor: cell virtio-blk crashed").count();
+    if times.len() < 5 {
+        return Err(format!("undo test: only {} recoveries; the injection is not exercising anything", times.len()));
+    }
+    if !out.rsplit("supervisor: cell virtio-blk crashed").next().unwrap_or("").contains("virtio-blk recovered in") {
+        return Err("undo test: the last crash was not followed by a recovery".into());
+    }
+    times.sort_unstable();
+    let median = times[times.len() / 2];
+    eprintln!(
+        "xtask: undo test passed: {crashes} driver crashes, no failure seen by the shell; {} recoveries \
+         (crash to ready, including crashes during restart) min {} us, median {median} us, max {} us \
+         (QEMU TCG, not real hardware)",
+        times.len(),
+        times[0],
+        times[times.len() - 1]
+    );
+    Ok(())
+}
+
 /// Asks QEMU's monitor for a screenshot (PPM) and waits until it is written.
 fn screendump(monitor: &Path, file: &Path) -> Result {
     use std::os::unix::net::UnixStream;
@@ -402,7 +460,7 @@ fn cells_test() -> Result {
     };
     let shot = Screenshot { after: "fb: drew the test pattern", file: root().join("target").join("cells-test.ppm") };
     let script = ["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "net", "fb", "halt"];
-    let (code, out) = shell_session(&esp, &image, &script, Some(&shot))?;
+    let (code, out) = shell_session(&esp, &image, &script, Some(&shot), false)?;
     expect(
         &out,
         &[
@@ -439,7 +497,7 @@ fn cells_test() -> Result {
     }
     eprintln!("xtask: cells test: screenshot shows the framebuffer cell's test pattern");
     eprintln!("xtask: cells test: rebooting with the same disk");
-    let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"], None)?;
+    let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"], None, false)?;
     expect(&out, &["note.txt  11 bytes", "fluid> cat note.txt\nhello fluid\n"])?;
     if code != QEMU_SUCCESS {
         return Err(format!("cells test: second boot exited with status {code}"));
@@ -590,6 +648,7 @@ fn test() -> Result {
         return Err(format!("page fault not reported (QEMU exit status {code}, expected {QEMU_FAILURE})"));
     }
     cells_test()?;
+    undo_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }
