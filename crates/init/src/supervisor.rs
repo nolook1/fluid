@@ -39,10 +39,12 @@ const CELLS: [(&str, &[u8]); 10] = [
 
 /// The same cells' source built to IR (the sandbox rung), for those that
 /// have been.
-const IR_CELLS: [(&str, &[u8]); 3] = [
+const IR_CELLS: [(&str, &[u8]); 5] = [
     ("console", include_bytes!(env!("FLUID_IR_CONSOLE"))),
+    ("kv", include_bytes!(env!("FLUID_IR_KV"))),
     ("ping", include_bytes!(env!("FLUID_IR_PING"))),
     ("pinger", include_bytes!(env!("FLUID_IR_PINGER"))),
+    ("shell", include_bytes!(env!("FLUID_IR_SHELL"))),
 ];
 
 /// Placement policy, v0: the cells to run on the sandbox rung, chosen at
@@ -495,8 +497,8 @@ fn register_service(
 }
 
 /// Where the supervisor maps checkpointed cells' pages and shadows.
-const CHECKPOINT_BASE: u64 = 0x4000_0000;
-const CHECKPOINT_WINDOW: u64 = 0x100_0000;
+pub(crate) const CHECKPOINT_BASE: u64 = 0x4000_0000;
+pub(crate) const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 
 /// Pages of memory each cell's objects are carved from.
 const CELL_PAGES: u64 = 192;
@@ -516,6 +518,71 @@ struct Cell {
     thread: u64,
     /// This is the sandbox host, holding the IR cells placed there.
     sandbox: bool,
+    /// For the sandbox: its entry and each IR cell's thread, and how
+    /// each IR cell has been recovered.
+    started: crate::sandbox::Started,
+    members: [Member; rt::sandbox::MAX_INSTANCES as usize],
+}
+
+/// Recovery bookkeeping of one IR cell in the sandbox.
+#[derive(Clone, Copy, Default)]
+struct Member {
+    restarts: u32,
+    /// TSC when it last crashed, until it reports ready again.
+    crashed_at: u64,
+}
+
+/// The sandbox host's index in `CELLS`, and instance `k` of the IR cell
+/// with index `index` there.
+fn member_of(index: usize) -> Option<(usize, usize)> {
+    let host = CELLS.iter().position(|(name, _)| *name == "sandbox")?;
+    let k = sandbox_members().get().iter().position(|m| m.id as usize == index + 1)?;
+    Some((host, k))
+}
+
+/// Per-cell recovery in the sandbox: IR cell `k` trapped. Stops its
+/// thread, fails the request it was serving, copies its memory and
+/// globals back from their shadows, and starts the thread again: back
+/// in its server loop if it has a checkpoint, from `_start` otherwise.
+fn recover_member(cell: &mut Cell, k: usize, ckpts: &mut [Checkpoint], tsc_khz: u64) {
+    let members = sandbox_members();
+    let Some(m) = members.get().get(k) else { return };
+    let (thread, t0) = (cell.started.threads[k], sys::rdtsc());
+    println!("supervisor: cell {} crashed in the sandbox", m.name);
+    let _ = sys::thread_suspend(thread);
+    let _ = sys::thread_abandon_reply(thread);
+    let st = &mut cell.members[k];
+    if st.restarts >= MAX_RESTARTS {
+        println!("supervisor: {} restarted too often; leaving it stopped", m.name);
+        return;
+    }
+    st.restarts += 1;
+    let ckpt = &mut ckpts[m.id as usize - 1];
+    let pages = ckpt.restore().unwrap_or(0);
+    let mode = if ckpt.committed() { rt::sandbox::RESUME } else { rt::sandbox::START };
+    let (top, arg) = (rt::sandbox::stack_top(k as u64) - 8, rt::sandbox::entry_arg(k as u64, mode));
+    if sys::thread_start(thread, cell.started.entry, top, arg).is_err() {
+        println!("supervisor: {} could not be restarted", m.name);
+        return;
+    }
+    let us = (sys::rdtsc() - t0) * 1000 / tsc_khz;
+    if mode == rt::sandbox::RESUME {
+        ckpt.rollbacks += 1;
+        println!(
+            "supervisor: {} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {}); \
+             the rest of the sandbox kept running",
+            m.name, ckpt.rollbacks
+        );
+    } else {
+        println!(
+            "supervisor: {} restarted from its initial state ({pages} pages restored); the rest of the sandbox \
+             kept running",
+            m.name
+        );
+        if st.crashed_at == 0 {
+            st.crashed_at = t0;
+        }
+    }
 }
 
 /// Pages of memory the sandbox host and its IR cells are carved from.
@@ -569,9 +636,11 @@ pub fn run(s: &mut Slots) -> ! {
         let members = sandbox_members();
         let r = sys::retype(slots::MEMORY, kind::MEMORY, SANDBOX_PAGES, slots::SELF_CAP_TABLE, mem)
             .map_err(|_| "out of memory")
-            .and_then(|_| crate::sandbox::start(CELLS[host].1, members.get(), id, mem, fault_ep, &services, s));
+            .and_then(|_| {
+                crate::sandbox::start(CELLS[host].1, members.get(), id, mem, fault_ep, &services, s, &mut ckpts)
+            });
         match r {
-            Ok(thread) => {
+            Ok(started) => {
                 for m in members.get() {
                     println!("supervisor: started cell {} (badge {}) in the sandbox", m.name, m.id);
                 }
@@ -583,8 +652,10 @@ pub fn run(s: &mut Slots) -> ! {
                     end_slot: s.0,
                     restarts: 0,
                     crashed_at: 0,
-                    thread,
+                    thread: started.threads[0],
                     sandbox: true,
+                    started,
+                    members: Default::default(),
                 });
             }
             Err(why) => println!("supervisor: sandbox not started: {why}"),
@@ -614,6 +685,8 @@ pub fn run(s: &mut Slots) -> ! {
                     crashed_at: 0,
                     thread,
                     sandbox: false,
+                    started: Default::default(),
+                    members: Default::default(),
                 });
             }
             Err(why) => println!("supervisor: cell {name} not started: {why}"),
@@ -633,8 +706,41 @@ pub fn run(s: &mut Slots) -> ! {
         let next = if reply { ipc::reply_recv(fault_ep, 0, &[], &[]) } else { ipc::recv(fault_ep, &[]) };
         reply = false;
         let Ok(m) = next else { continue };
-        let index = (m.badge as usize).wrapping_sub(1);
+        // Faults of an IR cell's thread carry its instance above the
+        // sandbox's id (`rt::sandbox::fault_badge`).
+        let index = ((m.badge & 0xff) as usize).wrapping_sub(1);
+        if matches!(cells.get(index), Some(None)) {
+            // An IR cell in the sandbox, through its own capabilities.
+            let Some((host, k)) = member_of(index) else { continue };
+            let Some(cell) = cells[host].as_mut() else { continue };
+            if m.label == abi::COMMIT {
+                if let Err(err) = ckpts[index].commit_pages() {
+                    println!("supervisor: {}: checkpoint failed: {err:?}", CELLS[index].0);
+                }
+                reply = true;
+            } else if m.label == abi::READY && cell.members[k].crashed_at != 0 {
+                let st = &mut cell.members[k];
+                let us = (sys::rdtsc() - st.crashed_at) * 1000 / tsc_khz;
+                println!("supervisor: {} recovered in {us} us (restart {})", CELLS[index].0, st.restarts);
+                st.crashed_at = 0;
+            }
+            continue;
+        }
         let Some(cell) = cells.get_mut(index).and_then(|c| c.as_mut()) else { continue };
+        if cell.sandbox && m.label == rt::sandbox::CRASHED {
+            recover_member(cell, m.words[0] as usize, &mut ckpts, tsc_khz);
+            // The cell's own thread was restarted; another thread waits.
+            reply = m.words[1] == 0;
+            continue;
+        }
+        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
+        if cell.sandbox && write_fault {
+            let addr = m.words[0];
+            if sandbox_members().get().iter().any(|x| ckpts[x.id as usize - 1].copy_on_write(addr)) {
+                reply = true;
+                continue;
+            }
+        }
         let ckpt = &mut ckpts[index];
         if m.label == abi::COMMIT {
             if let Err(err) = ckpt.commit(cell.thread) {
@@ -680,7 +786,7 @@ pub fn run(s: &mut Slots) -> ! {
             println!("supervisor: {} restarted too often; leaving it stopped", cell.name);
             continue;
         }
-        restart(cell, m.badge, fault_ep, &services, ckpt);
+        restart(cell, index as u64 + 1, fault_ep, &services, &mut ckpts);
         // A crash before the restarted cell was ready extends the same
         // recovery, so it is timed from the first crash.
         if cell.crashed_at == 0 {
@@ -694,7 +800,7 @@ pub fn run(s: &mut Slots) -> ! {
 /// destroys its thread, which fails the request it was serving with
 /// `NoReply`; the client's stub then replays or fails the request by its
 /// IDL marking.
-fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>], ckpt: &mut Checkpoint) {
+fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>], ckpts: &mut [Checkpoint]) {
     cell.restarts += 1;
     let _ = sys::revoke(cell.mem);
     for slot in cell.first_slot..cell.end_slot {
@@ -702,9 +808,14 @@ fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>]
     }
     let mut s = Slots(cell.first_slot);
     let r = if cell.sandbox {
-        crate::sandbox::start(cell.image, sandbox_members().get(), id, cell.mem, fault_ep, services, &mut s)
+        crate::sandbox::start(cell.image, sandbox_members().get(), id, cell.mem, fault_ep, services, &mut s, ckpts).map(
+            |started| {
+                cell.started = started;
+                started.threads[0]
+            },
+        )
     } else {
-        start(cell.image, id, cell.mem, fault_ep, services, &mut s, ckpt).map(|(_, t)| t)
+        start(cell.image, id, cell.mem, fault_ep, services, &mut s, &mut ckpts[id as usize - 1]).map(|(_, t)| t)
     };
     match r {
         Ok(thread) => cell.thread = thread,

@@ -10,12 +10,20 @@
 //! the cell's slot `s` (in the usual `rt::cell` layout) is host slot
 //! `slot(k, s)`. The cell reaches the substrate only through the host,
 //! which translates slots and addresses (see `rt::sys::raw`).
+//!
+//! Recovery is per cell. When a cell traps, the host tells the
+//! supervisor ([`CRASHED`]), which stops the cell's thread, fails the
+//! request it was serving, copies the cell's memory and globals back
+//! from their shadows (its last checkpoint, or its initial state), and
+//! starts the thread again at the host's entry with [`RESUME`] (re-enter
+//! the server loop) or [`START`] (run `_start` again). The other cells
+//! in the sandbox keep running.
 
 /// Most IR cells in one sandbox.
 pub const MAX_INSTANCES: u64 = 8;
-/// Capability slots per instance: the `rt::cell` layout up to
-/// [`crate::cell::HEAP_FRAMES`] (IR cells have no heap frames yet).
-pub const WINDOW: u64 = crate::cell::HEAP_FRAMES;
+/// Capability slots per instance: the whole `rt::cell` layout, heap
+/// frames included.
+pub const WINDOW: u64 = crate::cell::HEAP_FRAMES + crate::cell::HEAP_MAX;
 /// Host slot of instance `k`'s window.
 pub const SLOT_BASE: u64 = 256;
 /// The host's own capability table (to move capabilities between
@@ -45,6 +53,41 @@ pub const fn stack_top(k: u64) -> u64 {
 }
 pub const fn ipc_buffer(k: u64) -> u64 {
     substrate_core::abi::INIT_IPC_BUFFER + k * 4096
+}
+
+/// How the host thread of instance `k` starts: the argument of the
+/// host's entry point is `k | mode << 8`.
+pub const START: u64 = 0;
+pub const RESUME: u64 = 1;
+pub const fn entry_arg(k: u64, mode: u64) -> u64 {
+    k | mode << 8
+}
+
+/// Badge of the fault endpoint of instance `k`'s thread in the sandbox
+/// cell `host_id`, so the supervisor knows which cell a fault is in.
+pub const fn fault_badge(host_id: u64, k: u64) -> u64 {
+    host_id | (k + 1) << 8
+}
+
+/// Host to supervisor: instance `words[0]` trapped; `words[1]` is 1 if
+/// the caller is that instance's own thread (which then waits to be
+/// restarted), 0 if it is another thread (which gets a reply).
+pub const CRASHED: u64 = 0xc7_a54e;
+
+/// Bits of `Instance::state`.
+pub mod state {
+    /// The cell trapped and waits for recovery: no direct calls into it.
+    pub const BROKEN: u64 = 1;
+    /// The cell's own thread is running a direct call in another cell
+    /// (so the supervisor must not stop it now).
+    pub const AWAY: u64 = 2;
+}
+
+/// The record is followed, on the next page boundary, by the cell's
+/// globals and table (`Ctx::globals`), which are checkpointed with its
+/// memory; the record itself is the host's and never rolled back.
+pub const fn globals_offset() -> u64 {
+    (core::mem::size_of::<Instance>() as u64).next_multiple_of(4096)
 }
 
 /// Host slot of instance `k`'s slot `s`, if `s` is in its window.
@@ -112,10 +155,11 @@ pub struct Instance {
     pub name: [u8; 16],
     /// The cell's badge (its supervisor id).
     pub id: u64,
-    /// Offsets in the code of `_start` and of `fluid_dispatch` (0: none).
-    /// The entry trampoline is at offset 0.
+    /// Offsets in the code of `_start`, `fluid_dispatch` and
+    /// `fluid_resume` (0: none). The entry trampoline is at offset 0.
     pub start: u64,
     pub dispatch: u64,
+    pub resume: u64,
     /// Host import number of each of the module's imports.
     pub imports: [u8; import::MAX],
     /// For each service in the cell's `uses=` list: the instance in this
@@ -125,8 +169,12 @@ pub struct Instance {
     /// Where the attach window starts in the cell's memory.
     pub attach_base: u64,
     // The host's state.
-    /// Pages of the attach window in use (bit mask).
+    /// Pages of the attach window in use (bit mask), and the host slot of
+    /// the frame mapped in each.
     pub attach_used: u64,
+    pub attached: [u64; ATTACH_PAGES as usize],
+    /// [`state`] bits.
+    pub state: core::sync::atomic::AtomicU64,
     /// Held by the thread running this instance's code.
     pub lock: core::sync::atomic::AtomicU64,
     /// Direct calls into this instance in progress; while there are any,

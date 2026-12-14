@@ -17,6 +17,10 @@ impl Ping for Server {
     fn ping(&mut self, x: u64) -> Result<u64, u64> {
         Ok(x.wrapping_add(1))
     }
+
+    fn crash(&mut self) -> Result<u64, u64> {
+        panic!("crashing on request")
+    }
 }
 
 fn main() -> ! {

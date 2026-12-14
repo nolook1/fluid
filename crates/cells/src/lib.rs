@@ -26,12 +26,27 @@ pub fn maybe_crash(point: &str, rate: u64) {
         STATE.store(x, Ordering::Relaxed);
         if x % rate == 0 {
             rt::println!("inject: crashing at {point}");
+            // In an IR cell: a trap, alternating between an out-of-bounds
+            // write and `unreachable` (an abort).
+            #[cfg(target_arch = "x86")]
+            {
+                if x & 0x100 == 0 {
+                    // SAFETY: deliberately out of bounds of the cell's
+                    // memory; the compiled code traps before the store.
+                    unsafe { core::ptr::write_volatile(0xffff_fff0usize as *mut u64, x) };
+                }
+                rt::sys::abort();
+            }
+            #[cfg(not(target_arch = "x86"))]
             if x & 0x100 == 0 {
                 // SAFETY: deliberately raises #UD; nothing after it runs.
                 unsafe { core::arch::asm!("ud2", options(noreturn)) }
             }
             // SAFETY: deliberately faults; no memory is mapped at 8.
-            unsafe { core::ptr::write_volatile(8 as *mut u64, x) };
+            #[cfg(not(target_arch = "x86"))]
+            unsafe {
+                core::ptr::write_volatile(8 as *mut u64, x)
+            };
         }
     }
     #[cfg(not(feature = "inject-faults"))]

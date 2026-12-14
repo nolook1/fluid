@@ -148,10 +148,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .env("FLUID_IR_DIR", &ir_out)
             .env("FLUID_SANDBOX", b.sandbox);
         if pkg == "cells" {
-            let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("cells/")).collect();
-            if !f.is_empty() {
-                cmd.args(["--features", &f.join(",")]);
-            }
+            cmd.args(cells_features(b));
         }
         // Cells are embedded in init, so their debug information would be
         // loaded into memory: strip it.
@@ -200,7 +197,7 @@ fn build(b: &Build) -> Result<PathBuf> {
 }
 
 /// Cells that are also built to IR for the sandbox rung.
-const IR_CELLS: [&str; 3] = ["console", "ping", "pinger"];
+const IR_CELLS: [&str; 5] = ["console", "kv", "ping", "pinger", "shell"];
 
 /// Builds the rustc backend, then the IR cells through it; returns the
 /// directory holding the IR modules. The backend needs its own pinned
@@ -252,6 +249,7 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
         .arg(format!("+{toolchain}"))
         .args(["build", "--release", "--quiet", "--package", "cells"])
         .args(IR_CELLS.iter().flat_map(|c| ["--bin", c]))
+        .args(cells_features(b))
         .args(["-Zbuild-std=core", "-Zjson-target-spec", "--target"])
         .arg(codegen.join("targets/fluid-cell.json"))
         .arg("--target-dir")
@@ -260,6 +258,12 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
     cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
     status(&mut cmd, "build the IR cells")?;
     Ok(ir_dir.join("fluid-cell").join("release"))
+}
+
+/// `--features` for the cells package, from the build's `cells/…` features.
+fn cells_features(b: &Build) -> Vec<String> {
+    let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("cells/")).collect();
+    if f.is_empty() { vec![] } else { vec!["--features".into(), f.join(",")] }
 }
 
 fn cargo() -> Command {
@@ -647,9 +651,14 @@ fn pinger(out: &str) -> Result<(u64, u64)> {
 /// as an IR cell on the sandbox rung (the shell, on its own rung, talks
 /// to it as before), and the crossing cost of each rung is measured.
 fn sandbox_test() -> Result {
-    eprintln!("xtask: sandbox test: console driver, ping and pinger as IR cells in one address space");
-    let mut b = Build::new(true, &["qemu-exit"]);
-    b.sandbox = "console,ping,pinger";
+    eprintln!(
+        "xtask: sandbox test: shell, console driver, key-value store, ping and pinger as IR cells in one address \
+         space, with per-cell recovery"
+    );
+    // Fault injection makes the IR key-value cell crash mid-request (and
+    // the native block driver, as in the undo test).
+    let mut b = Build::new(true, &["qemu-exit", "cells/inject-faults"]);
+    b.sandbox = "console,kv,ping,pinger,shell";
     let esp = build(&b)?;
     let image = root().join("target").join("sandbox-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
@@ -658,31 +667,56 @@ fn sandbox_test() -> Result {
     let (code, out) = shell_session(
         &esp,
         &image,
-        &["ls", "cat readme.txt", "kvtest 50", "bench 10000", "bench crash", "cat readme.txt", "bench 100", "halt"],
+        &[
+            "ls",
+            "cat readme.txt",
+            "kvtest 50",
+            "bench 10000",
+            "bench crash",
+            "cat readme.txt",
+            "bench crash-ping",
+            "bench 100",
+            "halt",
+        ],
         None,
         true,
     )?;
+    let _ = fs::write(root().join("target").join("sandbox-test.log"), &out);
     for w in [
         "supervisor: started cell console (badge 1) in the sandbox",
+        "supervisor: started cell kv (badge 5) in the sandbox",
         "supervisor: started cell pinger (badge 8) in the sandbox",
-        "in the sandbox (console,ping,pinger)",
+        "in the sandbox (console,kv,ping,pinger,shell)",
         "direct calls,",
         "readme.txt  85 bytes",
         "Welcome to fluid.",
         "kvtest: 50 keys stored, updated and checked; all correct",
+        "kv rolled back to its last checkpoint in",
+        "sandbox: kv resumes its server loop",
         "sandbox: cell pinger aborted",
-        "supervisor: cell sandbox crashed",
+        "sandbox: cell ping aborted",
+        "supervisor: started cell shell (badge 9) in the sandbox",
+        "supervisor: cell pinger crashed in the sandbox",
+        "supervisor: pinger restarted from its initial state",
+        "supervisor: pinger recovered in",
         "bench: the pinger cell crashed and was restarted",
+        "supervisor: cell ping crashed in the sandbox",
+        "supervisor: ping restarted from its initial state",
+        "bench: the ping cell crashed in the pinger's call and was restarted",
         "bench: 100 calls to the ping cell",
     ] {
         if !out.contains(w) {
             return Err(format!("sandbox test: expected {w:?} in the output"));
         }
     }
+    if out.contains("supervisor: cell sandbox crashed") {
+        return Err("sandbox test: a crashing IR cell took the whole sandbox down".into());
+    }
     let after = out.rsplit("bench: the pinger cell crashed and was restarted").next().unwrap_or("");
     if !after.contains("Welcome to fluid.") {
-        return Err("sandbox test: the restarted console driver did not serve the shell".into());
+        return Err("sandbox test: the console driver did not serve the shell after the crash".into());
     }
+    let rollbacks = out.matches("kv rolled back to its last checkpoint in").count();
     if code != QEMU_SUCCESS {
         return Err(format!("sandbox test: exited with status {code}"));
     }
@@ -693,8 +727,9 @@ fn sandbox_test() -> Result {
         .and_then(|r| r.split(' ').next()?.parse::<u64>().ok())
         .ok_or("the sandbox host did not report its share of direct calls")?;
     eprintln!(
-        "xtask: sandbox test passed: the shell used the IR console driver, before and after the sandbox was \
-         restarted"
+        "xtask: sandbox test passed: {rollbacks} crashes of the IR key-value cell rolled back to its checkpoint, \
+         a pinger crash and a ping crash inside a direct call each restarted that cell alone; the IR shell and \
+         console driver kept working throughout"
     );
     eprintln!(
         "xtask: crossing cost per call: sandbox rung (direct call through the host) {sandbox} cycles, \

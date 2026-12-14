@@ -21,6 +21,10 @@ impl Ping for Local {
     fn ping(&mut self, x: u64) -> Result<u64, u64> {
         Ok(x.wrapping_add(1))
     }
+
+    fn crash(&mut self) -> Result<u64, u64> {
+        Err(rt::idl::err::INVALID)
+    }
 }
 
 /// Cycles per call of `ping`; an error if an answer was wrong.
@@ -51,6 +55,13 @@ impl Bench for Pinger {
 
     fn crash(&mut self) -> Result<u64, u64> {
         panic!("crashing on request")
+    }
+
+    fn crash_server(&mut self) -> Result<u64, u64> {
+        match PingClient::new(cell::USES).crash() {
+            Ok(_) => Err(rt::idl::err::INVALID),
+            Err(e) => Ok(e),
+        }
     }
 }
 

@@ -27,9 +27,16 @@
 //! released around blocking system calls (unless a direct call into the
 //! cell is in progress, so a request is never interleaved with another).
 //!
-//! A trap in any cell crashes the host on purpose: the supervisor then
-//! restarts the whole sandbox (kernel undo at sandbox granularity; finer
-//! recovery is later work).
+//! Recovery is per cell. A trap ends the cell's code (the compiled
+//! code unwinds to its entry), and the host reports it to the supervisor
+//! (`rt::sandbox::CRASHED`), which rolls that cell alone back and starts
+//! its thread again; the other cells keep running. If the trap was in a
+//! direct call, the caller's call fails with `NoReply`, as if the server
+//! had crashed behind an endpoint, and its stub replays or fails the
+//! request by the operation's IDL marking. Until it is recovered the cell
+//! is marked broken, and calls to it go through its endpoint, where they
+//! wait. A fault in the host's own code (a bug here) still takes the
+//! whole sandbox down, and the supervisor restarts it.
 //!
 //! This is trusted code: it is in the sandbox's address space with every
 //! cell, so its correctness is part of the rung's safety, like the IR
@@ -41,7 +48,7 @@
 use core::sync::atomic::Ordering;
 use rt::abi::{self, IpcBuffer, MAX_CAPS, MAX_WORDS};
 use rt::cell;
-use rt::sandbox::{self, ATTACH_PAGES, ATTACH_SLOTS, Ctx, HOST_TABLE, Instance, NONE, import, trap};
+use rt::sandbox::{self, ATTACH_PAGES, ATTACH_SLOTS, Ctx, HOST_TABLE, Instance, NONE, import, state, trap};
 use rt::sys::{self, Error, perm, sys as nr};
 
 rt::manifest!(b"name=sandbox\n");
@@ -62,6 +69,9 @@ const STATS_EVERY: u64 = 10_000;
 const BAD_POINTER: u64 = 1;
 const ABORTED: u64 = 2;
 const NOT_PROVIDED: u64 = 3;
+/// A cell whose own thread was in a direct call when another thread
+/// found it broken.
+const BROKEN_WHILE_AWAY: u64 = 4;
 
 fn instance(k: u64) -> *mut Instance {
     sandbox::info(k) as *mut Instance
@@ -69,24 +79,56 @@ fn instance(k: u64) -> *mut Instance {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
-extern "sysv64" fn _start(k: u64) -> ! {
+extern "sysv64" fn _start(arg: u64) -> ! {
+    let (k, mode) = (arg & 0xff, arg >> 8);
     let p = instance(k);
+    // Taken first: after a crash in a direct call, the caller may still
+    // hold it while the supervisor restarts this thread.
+    lock(p);
     // SAFETY: the supervisor mapped this instance's record read-write for
-    // the life of the sandbox; this thread is the only one using it yet.
+    // the life of the sandbox, and this thread holds its lock.
     let i = unsafe { &mut *p };
     i.ctx.host = bridge as HostFn as usize as u64;
     i.ctx.stack_limit = sandbox::stack_top(k) - sandbox::STACK_PAGES * 4096 + RESERVE;
+    (i.ctx.saved_rsp, i.ctx.depth, i.ctx.result) = (0, 0, 0);
+    i.nested = 0;
+    if mode == sandbox::START {
+        fresh(i);
+    }
+    i.state.store(0, Ordering::Release);
+    let status = match mode {
+        sandbox::RESUME if i.resume != 0 => {
+            rt::println!("sandbox: {} resumes its server loop", i.name());
+            run(p, i.resume, &[])
+        }
+        _ => run(p, i.start, &[]),
+    };
+    crashed(p, status)
+}
+
+/// Starting (or restarting) a cell from scratch: its attach window gets
+/// its placeholder frames back, and capabilities it received are dropped.
+fn fresh(i: &mut Instance) {
+    let k = i.index;
     for n in 0..ATTACH_PAGES {
         let v = sandbox::memory(k) + i.attach_base + n * 4096;
-        if sys::map(cell::SELF_SPACE, ATTACH_SLOTS + k * ATTACH_PAGES + n, v, perm::READ | perm::WRITE).is_err() {
+        let placeholder = ATTACH_SLOTS + k * ATTACH_PAGES + n;
+        let attached = core::mem::take(&mut i.attached[n as usize]);
+        if attached != 0 {
+            let _ = sys::unmap(attached);
+        }
+        let _ = sys::unmap(placeholder);
+        if sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE).is_err() {
             rt::println!("sandbox: {}: cannot map its attach window", i.name());
             sys::abort();
         }
     }
-    lock(p);
-    let start = i.start;
-    let status = run(p, start, &[]);
-    crashed(p, status)
+    for s in cell::FIRST_FREE..cell::HEAP_FRAMES {
+        if let Some(h) = sandbox::slot(k, s) {
+            let _ = sys::delete(h);
+        }
+    }
+    (i.attach_used, i.serving, i.ipc) = (0, 0, 0);
 }
 
 #[panic_handler]
@@ -107,22 +149,43 @@ fn run(p: *mut Instance, off: u64, args: &[u64]) -> u32 {
     }
 }
 
-fn crashed(p: *mut Instance, status: u32) -> ! {
-    // SAFETY: read-only use of the record.
+/// Says why the cell's code stopped (`why`: its `ctx.result` then).
+fn report(p: *mut Instance, status: u32, why: u64) {
+    // SAFETY: read-only use of the record; `name` never changes.
     let i = unsafe { &*p };
     let what = trap::NAMES.get(status as usize).copied().unwrap_or("?");
     if status == trap::HOST {
-        let why = match i.ctx.result {
+        let why = match why {
             BAD_POINTER => "passed a pointer outside its memory",
             ABORTED => "aborted",
+            BROKEN_WHILE_AWAY => "crashed while its own thread was in a direct call",
             _ => "called an import the host does not provide",
         };
         rt::println!("sandbox: cell {} {why}", i.name());
+    } else if status == 0 {
+        rt::println!("sandbox: cell {} returned from its entry point", i.name());
     } else {
         rt::println!("sandbox: cell {} trapped: {what}", i.name());
     }
-    // The supervisor restarts the sandbox.
-    sys::abort()
+}
+
+/// The cell's code stopped on its own thread: mark it broken, let go of
+/// it, and ask the supervisor to recover it. The supervisor restarts this
+/// thread at `_start`, so this does not return.
+fn crashed(p: *mut Instance, status: u32) -> ! {
+    // SAFETY: this thread holds the lock.
+    report(p, status, unsafe { (*p).ctx.result });
+    // SAFETY: this thread holds the lock; the state is atomic.
+    let k = unsafe {
+        (*p).state.fetch_or(state::BROKEN, Ordering::AcqRel);
+        (*p).index
+    };
+    unlock(p);
+    let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [k, 1, u64::from(status), 0]);
+    // The supervisor gave up on the cell (too many restarts).
+    loop {
+        sys::yield_now();
+    }
 }
 
 fn lock(p: *mut Instance) {
@@ -315,6 +378,7 @@ fn map_attached(p: *mut Instance, a: [u64; 6]) -> Done {
         return Err(e.into());
     }
     i.attach_used |= 1 << n;
+    i.attached[n as usize] = frame;
     Ok(Some((Error::Ok as u64, [at, 0, 0, 0, 0, 0])))
 }
 
@@ -371,12 +435,28 @@ fn direct(p: *mut Instance, a: [u64; 6], ipc: *mut IpcBuffer) -> Result<Option<(
     if caps > 0 && rights & GRANT == 0 {
         return Err(Fail::Refused(Error::InsufficientRights));
     }
+    // While this thread runs the server's code, the caller's own state
+    // says so: if the caller is found broken meanwhile, the supervisor
+    // must leave this thread alone, and it stops the caller on return.
+    // SAFETY: this thread holds the caller's lock.
+    let own = unsafe { (*p).nested } == 0;
+    if own {
+        // SAFETY: as above; the state is atomic.
+        unsafe { (*p).state.fetch_or(state::AWAY, Ordering::AcqRel) };
+    }
     let released = release(p);
     lock(q);
     let reply = serve_directly(p, q, label, a, words, caps, badge, ipc);
     unlock(q);
     if released {
         lock(p);
+    }
+    if own {
+        // SAFETY: as above.
+        let was = unsafe { (*p).state.fetch_and(!state::AWAY, Ordering::AcqRel) };
+        if was & state::BROKEN != 0 {
+            return Err(Fail::Stop(BROKEN_WHILE_AWAY));
+        }
     }
     reply
 }
@@ -396,7 +476,7 @@ fn serve_directly(
     // memory are ours until it is released; the caller's IPC buffer is
     // only read.
     let (qi, from) = unsafe { (&mut *q, &*ipc) };
-    if qi.serving == 0 || qi.dispatch == 0 || qi.ipc == 0 {
+    if qi.serving == 0 || qi.dispatch == 0 || qi.ipc == 0 || qi.state.load(Ordering::Acquire) & state::BROKEN != 0 {
         return Ok(None);
     }
     let to_ptr = native(q, qi.ipc, size_of::<IpcBuffer>() as u64).map_err(Fail::Stop)? as *mut IpcBuffer;
@@ -427,7 +507,15 @@ fn serve_directly(
     let result = qi.ctx.result;
     (qi.ctx.saved_rsp, qi.ctx.depth, qi.ctx.result, qi.ctx.stack_limit) = saved;
     if status != 0 {
-        crashed(q, status);
+        // The server crashed in the caller's request. Recover it unless
+        // its own thread is busy in another cell (it then reports the
+        // crash itself when it gets back), and fail this call.
+        report(q, status, result);
+        let was = qi.state.fetch_or(state::BROKEN, Ordering::AcqRel);
+        if was & state::AWAY == 0 {
+            let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [qi.index, 0, u64::from(status), 0]);
+        }
+        return Err(Fail::Refused(Error::NoReply));
     }
     if result != 0 {
         return Ok(None);

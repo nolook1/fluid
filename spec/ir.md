@@ -184,6 +184,10 @@ stack at `[0, 64 KiB)`, then data, then the heap), assigns table slots
 (slot 0 is the null function pointer), turns undefined functions into
 imports, and validates the result.
 
+If the manifest asks for `heap=N`, the linker reserves N pages after the
+data, 4 KiB-aligned, at the symbol `__fluid_heap`, and records their
+offset in a `fluid.heap` custom section (u32, little-endian).
+
 Statics of the cell's own crate in a `.fluid_*` link section become
 custom sections named `fluid.*` (this is how `rt::manifest!` reaches the
 supervisor). Blocks that are unreachable once constants such as
@@ -233,8 +237,11 @@ The code is large because the compiler does not optimise: about 22 bytes
 of x86-64 per IR instruction, 400–475 KiB per cell (their IR is about
 110–130 KiB, mostly `core::fmt`). The host interface an IR cell imports
 is three functions: `fluid_syscall`, `fluid_rdtsc` and `fluid_abort`;
-a module importing anything else is refused. See `spec/cells.md` §5 for
-the sandbox host and direct calls.
+a module importing anything else is refused. A cell exports `_start`,
+and, through `rt::cell_main!`, `fluid_dispatch` (direct calls) and
+`fluid_resume` (re-entering the server loop after a rollback). See
+`spec/cells.md` §5 for the sandbox host, direct calls and per-cell
+recovery.
 
 ## 10. Prior art
 

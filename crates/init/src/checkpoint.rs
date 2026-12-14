@@ -15,6 +15,13 @@
 //! Cost: one IPC round trip per request for COMMIT, plus one fault round
 //! trip and a 4 KiB copy for each page a request writes (the stack page at
 //! least). Memory: one shadow page per writable page.
+//!
+//! IR cells in the sandbox use the same pages and shadows, without the
+//! registers: an IR cell's whole state is its memory and globals, so a
+//! rollback restores those and the host re-enters the cell's server loop
+//! on a fresh stack. Their shadows start as the cell's initial state
+//! ([`Checkpoint::prime`]), so a cell that never commits is restored to
+//! that, which is a restart from scratch.
 
 use rt::sys::{self, Registers, perm};
 
@@ -36,6 +43,8 @@ pub struct Checkpoint {
     pages: [Page; MAX_PAGES],
     count: usize,
     regs: Option<Registers>,
+    /// A commit happened since `clear` (the shadows hold its state).
+    committed: bool,
     pub rollbacks: u64,
 }
 
@@ -45,6 +54,7 @@ impl Checkpoint {
             pages: [Page { frame: 0, vaddr: 0, view: 0, shadow: 0, dirty: false }; MAX_PAGES],
             count: 0,
             regs: None,
+            committed: false,
             rollbacks: 0,
         }
     }
@@ -53,6 +63,21 @@ impl Checkpoint {
     pub fn clear(&mut self) {
         self.count = 0;
         self.regs = None;
+        self.committed = false;
+    }
+
+    /// The pages hold the cell's initial state: copy it to the shadows,
+    /// and mark every page as needing a restore on rollback.
+    pub fn prime(&mut self) {
+        for p in &mut self.pages[..self.count] {
+            // SAFETY: as in `copy_on_write`; the cell has not started.
+            unsafe { core::ptr::copy_nonoverlapping(p.view as *const u8, p.shadow as *mut u8, 4096) };
+            p.dirty = true;
+        }
+    }
+
+    pub fn committed(&self) -> bool {
+        self.committed
     }
 
     pub fn add(&mut self, frame: u64, vaddr: u64, view: u64, shadow: u64) -> Result<(), &'static str> {
@@ -64,21 +89,27 @@ impl Checkpoint {
 
     /// The cell finished a request: its current state is the checkpoint.
     pub fn commit(&mut self, thread: u64) -> Result<(), sys::Error> {
-        let first = self.regs.is_none();
         self.regs = Some(sys::thread_read_registers(thread)?);
+        self.commit_pages()
+    }
+
+    /// The cell's current memory is the checkpoint (registers aside).
+    pub fn commit_pages(&mut self) -> Result<(), sys::Error> {
+        let first = !self.committed;
         for p in &mut self.pages[..self.count] {
             if first || p.dirty {
                 sys::protect(p.frame, perm::READ)?;
                 p.dirty = false;
             }
         }
+        self.committed = true;
         Ok(())
     }
 
     /// Handles a write fault at `addr` if it is the first write to a
     /// checkpointed page since the last commit.
     pub fn copy_on_write(&mut self, addr: u64) -> bool {
-        if self.regs.is_none() {
+        if !self.committed {
             return false;
         }
         let vaddr = addr & !0xfff;
@@ -100,20 +131,29 @@ impl Checkpoint {
     /// there is no checkpoint yet.
     pub fn rollback(&mut self, thread: u64) -> Option<usize> {
         let mut regs = self.regs?;
+        let restored = self.restore()?;
+        sys::thread_abandon_reply(thread).ok()?;
+        regs[0] = 0; // the COMMIT call returns Ok
+        sys::thread_write_registers(thread, &regs).ok()?;
+        self.rollbacks += 1;
+        Some(restored)
+    }
+
+    /// Copies the shadows back over the pages written since the last
+    /// commit (every page, if there was none). The cell must be stopped.
+    pub fn restore(&mut self) -> Option<usize> {
         let mut restored = 0;
         for p in &mut self.pages[..self.count] {
             if p.dirty {
                 // SAFETY: as in `copy_on_write`.
                 unsafe { core::ptr::copy_nonoverlapping(p.shadow as *const u8, p.view as *mut u8, 4096) };
-                sys::protect(p.frame, perm::READ).ok()?;
-                p.dirty = false;
+                if self.committed {
+                    sys::protect(p.frame, perm::READ).ok()?;
+                    p.dirty = false;
+                }
                 restored += 1;
             }
         }
-        sys::thread_abandon_reply(thread).ok()?;
-        regs[0] = 0; // the COMMIT call returns Ok
-        sys::thread_write_registers(thread, &regs).ok()?;
-        self.rollbacks += 1;
         Some(restored)
     }
 }

@@ -12,6 +12,11 @@
 //! Statics of the cell's own crate placed in a `.fluid_*` link section
 //! (such as `rt::manifest!`'s `.fluid_manifest`) become custom sections
 //! named `fluid.*`, which is where the supervisor reads the manifest.
+//!
+//! If the manifest asks for `heap=N` pages, they are reserved after the
+//! data, 4 KiB-aligned, at the symbol `__fluid_heap` (`rt::cell::heap`),
+//! and their offset is recorded in the custom section `fluid.heap` (u32,
+//! little-endian) so the supervisor can back them with contiguous frames.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -103,7 +108,7 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
                      seen_d: &mut HashSet<(usize, usize)>,
                      work: &mut VecDeque<(bool, usize, usize)>|
      -> Result<(), String> {
-        if name == "__heap_base" {
+        if name == "__heap_base" || name == "__fluid_heap" {
             return Ok(());
         }
         let k = *datas.get(name).ok_or_else(|| format!("undefined data symbol `{name}`"))?;
@@ -160,6 +165,11 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
         addr.insert(d.name.as_str(), at as u32);
         at += d.bytes.len() as u64;
     }
+    let heap_pages = manifest_heap(roots)?;
+    let fluid_heap = at.next_multiple_of(4096);
+    if heap_pages > 0 {
+        at = fluid_heap + heap_pages * 4096;
+    }
     let heap_base = at.next_multiple_of(16);
     if heap_base > u32::MAX as u64 / 2 {
         return Err("data too large".into());
@@ -184,7 +194,11 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
         match kind {
             Kind::Func => table_slot(fn_index(target)) as u64,
             Kind::Addr => {
-                let base = if target == "__heap_base" { heap_base as u32 } else { addr[target] };
+                let base = match target {
+                    "__heap_base" => heap_base as u32,
+                    "__fluid_heap" => fluid_heap as u32,
+                    _ => addr[target],
+                };
                 (base as i64 + addend) as u32 as u64
             }
         }
@@ -242,6 +256,9 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
             m.custom.push(Custom { name, bytes: d.bytes.clone() });
         }
     }
+    if heap_pages > 0 {
+        m.custom.push(Custom { name: b"fluid.heap".to_vec(), bytes: (fluid_heap as u32).to_le_bytes().to_vec() });
+    }
     m.table = table;
     m.globals = vec![Global { ty: Ty::I32, mutable: true, init: STACK as u64 }];
     m.mem_min = (heap_base.div_ceil(cellir::PAGE) as u32).max(1);
@@ -254,4 +271,14 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
         format!("linked module is invalid: {e:?} {name}")
     })?;
     Ok(m)
+}
+
+/// Pages the cell's manifest (`.fluid_manifest`) asks for with `heap=`.
+fn manifest_heap(roots: &[Object]) -> Result<u64, String> {
+    let Some(d) = roots.iter().flat_map(|o| &o.data).find(|d| d.section == ".fluid_manifest") else { return Ok(0) };
+    let text = std::str::from_utf8(&d.bytes).map_err(|_| "the manifest is not UTF-8")?;
+    match text.lines().find_map(|l| l.strip_prefix("heap=")) {
+        Some(n) => n.trim().parse().map_err(|_| format!("bad heap= in the manifest: {n:?}")),
+        None => Ok(0),
+    }
 }

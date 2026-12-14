@@ -91,8 +91,21 @@ pub fn map_attached(slot: u64) -> Result<u64, crate::sys::Error> {
 }
 
 /// Address of heap page `i`.
+#[cfg(not(target_arch = "x86"))]
 pub const fn heap(i: u64) -> u64 {
     HEAP_BASE + i * 4096
+}
+
+/// Address of heap page `i`. In an IR cell the heap is part of its
+/// memory: the IR linker reserves the `heap=` pages, page-aligned, at
+/// the symbol `__fluid_heap`, and the supervisor backs them with
+/// physically contiguous frames (whose copies are at [`HEAP_FRAMES`]).
+#[cfg(target_arch = "x86")]
+pub fn heap(i: u64) -> u64 {
+    unsafe extern "C" {
+        static __fluid_heap: u8;
+    }
+    (&raw const __fluid_heap) as usize as u64 + i * 4096
 }
 
 /// Declares the cell's manifest: a `key=value` text placed in the ELF
@@ -133,6 +146,12 @@ macro_rules! cell_main {
         #[unsafe(no_mangle)]
         extern "C" fn _start() {
             $main()
+        }
+
+        #[cfg(target_arch = "x86")]
+        #[unsafe(no_mangle)]
+        extern "C" fn fluid_resume() {
+            $crate::idl::resume()
         }
 
         #[cfg(target_arch = "x86")]

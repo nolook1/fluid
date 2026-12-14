@@ -9,9 +9,16 @@
 //! gives up its writable capabilities to them. Then it lays out the
 //! cell's memory, its record for the host (`rt::sandbox::Instance`), its
 //! capability window, and a host thread. The layout is in `rt::sandbox`.
+//!
+//! Each cell's memory (heap pages included) and globals also get a
+//! shadow copy in the supervisor ([`Checkpoint`]): its initial state, and
+//! for `checkpoint=yes` cells the state at its last commit, kept
+//! copy-on-write as for native cells. Recovering one cell copies its
+//! shadows back and restarts its thread (`Supervisor::recover_member`).
 
 use crate::Slots;
-use crate::supervisor::{self as sup, PAGE, R, SCRATCH, Service, W};
+use crate::checkpoint::Checkpoint;
+use crate::supervisor::{self as sup, CHECKPOINT_BASE, CHECKPOINT_WINDOW, PAGE, R, SCRATCH, Service, W};
 use alloc::vec;
 use boot_abi::elf::Elf;
 use cellir::{Module, Ty};
@@ -95,19 +102,43 @@ fn fill(f: u64, offset: usize, bytes: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Maps `bytes` (padded to whole pages) at `at` in `space`, from fresh
-/// frames carved from `mem`.
-fn map_bytes(bytes: &[u8], at: u64, space: u64, perms: u64, mem: u64, s: &mut Slots) -> Result<(), &'static str> {
+/// frames carved from `mem`; `each` gets every (frame, address).
+fn map_bytes(
+    bytes: &[u8],
+    at: u64,
+    space: u64,
+    mem: u64,
+    s: &mut Slots,
+    each: &mut dyn FnMut(u64, u64),
+) -> Result<(), &'static str> {
     let e = |_| "out of memory or slots";
     for (i, chunk) in bytes.chunks(PAGE as usize).enumerate() {
         let f = s.take();
+        let v = at + i as u64 * PAGE;
         sys::retype(mem, kind::FRAME, 1, slots::SELF_CAP_TABLE, f).map_err(e)?;
         fill(f, 0, chunk)?;
-        sys::map(space, f, at + i as u64 * PAGE, perms).map_err(e)?;
+        sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        each(f, v);
     }
     Ok(())
 }
 
-/// Starts the sandbox host with `members`; returns its first thread.
+/// What `start` set up, for recovering one cell later.
+#[derive(Clone, Copy, Default)]
+pub struct Started {
+    /// The host's entry point.
+    pub entry: u64,
+    /// Instance `k`'s host thread.
+    pub threads: [u64; sb::MAX_INSTANCES as usize],
+}
+
+/// Most pages of one IR cell that are checkpointed (memory, heap and
+/// globals).
+const MAX_SHADOWED: usize = crate::checkpoint::MAX_PAGES;
+
+/// Starts the sandbox host with `members`. `ckpts` is indexed by cell
+/// id - 1, like the supervisor's own table of cells.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     host: &'static [u8],
     members: &[Member],
@@ -116,7 +147,8 @@ pub fn start(
     fault_ep: u64,
     services: &[Option<Service>],
     s: &mut Slots,
-) -> Result<u64, &'static str> {
+    ckpts: &mut [Checkpoint],
+) -> Result<Started, &'static str> {
     let me = slots::SELF_CAP_TABLE;
     let e = |_| "out of memory or slots";
     if members.len() as u64 > sb::MAX_INSTANCES {
@@ -130,8 +162,6 @@ pub fn start(
     sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
     sys::derive(fault_ep, table, abi::SUPERVISOR, W, host_id).map_err(e)?;
     sys::derive(table, table, sb::HOST_TABLE, R | W, 0).map_err(e)?;
-    let fault = s.take();
-    sys::derive(fault_ep, me, fault, W, host_id).map_err(e)?;
 
     // Parsed once, kept off the heap (see `crate::heap`).
     let mut manifests: [sup::Manifest<'static>; sb::MAX_INSTANCES as usize] = Default::default();
@@ -142,8 +172,8 @@ pub fn start(
     let mut threads = [0u64; sb::MAX_INSTANCES as usize];
     for (k, (member, man)) in members.iter().zip(manifests).enumerate() {
         let k64 = k as u64;
-        if man.pci.is_some() || man.heap > 0 || man.checkpoint {
-            return Err("an IR cell asks for what the sandbox does not offer yet (pci, heap or checkpoint)");
+        if man.pci.is_some() {
+            return Err("an IR cell asks for a PCI device, which the sandbox does not offer yet");
         }
         let module = cellir::decode(member.image).map_err(|_| "not a valid IR module")?;
         cellir::validate(&module).map_err(|_| "IR does not validate")?;
@@ -162,6 +192,16 @@ pub fn start(
         };
         let entry = export(b"_start", &[], None)?.ok_or("IR cell has no _start")?;
         let dispatch = export(b"fluid_dispatch", &[Ty::I64; 7], Some(Ty::I64))?;
+        let resume = export(b"fluid_resume", &[], None)?;
+        // Pages to checkpoint: (frame, address in the host).
+        let mut shadowed = [(0u64, 0u64); MAX_SHADOWED];
+        let mut nshadowed = 0;
+        let mut shadow = |f: u64, v: u64| {
+            if let Some(x) = shadowed.get_mut(nshadowed) {
+                *x = (f, v);
+            }
+            nshadowed += 1;
+        };
 
         // Code: compiled here, vouched for, read+execute in the host.
         let compiled = cellir::x64::compile(&module);
@@ -173,9 +213,17 @@ pub fn start(
             sys::map(space, t, sb::code(k64) + i as u64 * PAGE, perm::READ | perm::EXECUTE).map_err(e)?;
         }
 
-        // Memory: the module's pages with its data, then the attach window
-        // (frames the host maps and swaps itself).
+        // Memory: the module's pages with its data and heap, then the
+        // attach window (frames the host maps and swaps itself).
         let mem_bytes = u64::from(module.mem_min) * cellir::PAGE;
+        let heap_at = match module.custom(b"fluid.heap") {
+            Some(b) if b.len() == 4 => u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            _ if man.heap == 0 => 0,
+            _ => return Err("IR cell asks for heap pages but its module reserves none"),
+        };
+        if heap_at % PAGE != 0 || heap_at + man.heap * PAGE > mem_bytes {
+            return Err("IR cell's heap is not inside its memory");
+        }
         for i in 0..mem_bytes / PAGE {
             let (lo, hi) = (i * PAGE, (i + 1) * PAGE);
             let f = s.take();
@@ -188,6 +236,12 @@ pub fn start(
                 }
             }
             sys::map(space, f, sb::memory(k64) + lo, perm::READ | perm::WRITE).map_err(e)?;
+            if man.heap > 0 && (heap_at..heap_at + man.heap * PAGE).contains(&lo) {
+                // Back to back from the same memory, so contiguous.
+                let window = sb::SLOT_BASE + k64 * sb::WINDOW + abi::HEAP_FRAMES + (lo - heap_at) / PAGE;
+                sys::derive(f, table, window, R | W, 0).map_err(e)?;
+            }
+            shadow(f, sb::memory(k64) + lo);
         }
         for n in 0..ATTACH_PAGES {
             let f = s.take();
@@ -195,8 +249,8 @@ pub fn start(
             sys::derive(f, table, sb::ATTACH_SLOTS + k64 * ATTACH_PAGES + n, R | W, 0).map_err(e)?;
         }
 
-        // The record, then the globals and the table it points at.
-        let globals_at = size_of::<Instance>().next_multiple_of(16);
+        // The record, then (on its own pages) the globals and the table.
+        let globals_at = sb::globals_offset() as usize;
         let table_at = globals_at + 8 * module.globals.len();
         let size = table_at + size_of::<cellir::x64::Entry>() * module.table.len();
         let mut rec = vec![0u64; size.div_ceil(8)];
@@ -227,10 +281,13 @@ pub fn start(
             id: member.id,
             start: u64::from(compiled.funcs[entry as usize]),
             dispatch: dispatch.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
+            resume: resume.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
             imports,
             routes,
             attach_base: mem_bytes,
             attach_used: 0,
+            attached: [0; ATTACH_PAGES as usize],
+            state: Default::default(),
             lock: Default::default(),
             nested: 0,
             ipc: 0,
@@ -254,7 +311,30 @@ pub fn start(
         }
         // SAFETY: as above.
         let rec_bytes = unsafe { core::slice::from_raw_parts(bytes, size) };
-        map_bytes(rec_bytes, info, space, perm::READ | perm::WRITE, mem, s)?;
+        map_bytes(&rec_bytes[..globals_at], info, space, mem, s, &mut |_, _| {})?;
+        map_bytes(&rec_bytes[globals_at..], info + globals_at as u64, space, mem, s, &mut shadow)?;
+        drop(rec);
+
+        // The shadows: the supervisor's view of each page and a copy of it.
+        if nshadowed > MAX_SHADOWED {
+            return Err("IR cell has too many pages to checkpoint");
+        }
+        let ckpt = ckpts.get_mut(member.id as usize - 1).ok_or("bad cell id")?;
+        ckpt.clear();
+        for (n, &(f, v)) in shadowed[..nshadowed].iter().enumerate() {
+            let (view, copy) = (s.take(), s.take());
+            let at = CHECKPOINT_BASE + member.id * CHECKPOINT_WINDOW + n as u64 * 2 * PAGE;
+            sys::derive(f, me, view, R | W, 0).map_err(e)?;
+            sys::map(slots::SELF_SPACE, view, at, perm::READ | perm::WRITE).map_err(e)?;
+            sys::retype(mem, kind::FRAME, 1, me, copy).map_err(e)?;
+            sys::map(slots::SELF_SPACE, copy, at + PAGE, perm::READ | perm::WRITE).map_err(e)?;
+            ckpt.add(f, v, at, at + PAGE)?;
+        }
+        ckpt.prime();
+        if man.checkpoint {
+            sys::derive(fault_ep, table, sb::SLOT_BASE + k64 * sb::WINDOW + abi::CHECKPOINT, W, member.id)
+                .map_err(e)?;
+        }
 
         // Capabilities, in the cell's window of the host's table.
         sup::grant(man, sb::SLOT_BASE + k64 * sb::WINDOW, member.id, table, mem, space, fault_ep, services, s)?;
@@ -271,6 +351,8 @@ pub fn start(
             let v = sb::stack_top(k64) - (sb::STACK_PAGES - i) * PAGE;
             sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
         }
+        let fault = s.take();
+        sys::derive(fault_ep, me, fault, W, sb::fault_badge(host_id, k64)).map_err(e)?;
         sys::thread_configure(thread, space, table, fault, sup::CELL_PRIORITY).map_err(|_| "thread configure")?;
         sys::set_ipc_buffer(thread, ipc).map_err(e)?;
         threads[k] = thread;
@@ -281,7 +363,8 @@ pub fn start(
         );
     }
     for (k, &t) in threads.iter().enumerate().take(members.len()) {
-        sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, k as u64).map_err(|_| "thread start")?;
+        let arg = sb::entry_arg(k as u64, sb::START);
+        sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, arg).map_err(|_| "thread start")?;
     }
-    Ok(threads[0])
+    Ok(Started { entry: elf.entry, threads })
 }

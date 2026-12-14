@@ -155,10 +155,16 @@ memory region, code, record (`rt::sandbox::Instance`), capability window
 and host thread. Layout and slot windows are in `crates/rt/src/sandbox.rs`.
 
 **What an IR cell gets.** The same slots as §2, in a window of the host's
-table, except heap frames and `checkpoint=yes` (refused for now), PCI
-devices (refused for now) and its own address space (the host maps
-attached frames for it, into a 64 KiB attach window at the end of its
-memory). Its memory is fixed at load (no growth yet).
+table, except PCI devices (refused for now) and its own address space
+(the host maps attached frames for it, into a 64 KiB attach window at the
+end of its memory). Its memory is fixed at load (no growth yet). Heap
+pages (`heap=`) are part of its memory: the IR linker reserves them,
+page-aligned, at `__fluid_heap` (which `rt::cell::heap` returns in IR
+mode) and records their offset in the `fluid.heap` custom section; the
+supervisor backs them with consecutive frames and puts copies at slots
+48– as for a native cell, so the cell can attach them to servers. The
+shell runs this way in the sandbox test, with its three heap pages
+attached to the console driver and the file system.
 
 **The host** is trusted code, like the supervisor: it shares the address
 space with every IR cell. It translates each system call: slot numbers
@@ -179,11 +185,46 @@ releases it unless a direct call into that cell is in progress, so one
 request never interleaves with another. Calls from other rungs reach the
 same cell through its endpoint as before.
 
-**Faults.** Any trap in an IR cell (bounds, a bad pointer passed to the
-host, a panic) stops the host on purpose, and the supervisor restarts the
-whole sandbox, recompiling its cells (kernel undo at sandbox granularity).
-Finer recovery, demoting a crashing cell to its own address space, is
-later work.
+**Faults: per-cell recovery.** A trap in an IR cell (bounds, a bad
+pointer passed to the host, a panic) ends that cell's code: the compiled
+code unwinds to its entry. The host marks the cell broken, so no direct
+call enters it, and reports it to the supervisor (`CRASHED`). Two cases:
+
+- *On the cell's own thread* (a request that came through its endpoint):
+  the thread waits for the supervisor.
+- *In a direct call* (on a client's thread): the client's call fails with
+  `NoReply`, exactly as if the server had crashed behind an endpoint, so
+  its stub replays or fails the request by the operation's IDL marking.
+  If the cell's own thread is itself busy in a direct call into another
+  cell, the supervisor must not stop it there; the thread notices the
+  mark when it returns and reports the crash itself.
+
+The supervisor then recovers that cell alone: it stops the cell's thread,
+fails the request the thread was serving (`THREAD_ABANDON_REPLY`), copies
+its memory and globals back from their shadows, and starts the thread
+again at the host's entry. Every IR cell has shadows: they start as its
+initial state, so a cell without checkpoints is restarted from scratch
+(attached frames are unmapped and received capabilities deleted first).
+A `checkpoint=yes` cell commits after each request as in §4, with the
+same copy-on-write page protection; only its pages are kept, not its
+registers, because an IR cell's whole state is its memory and globals.
+Rolling it back restores the pages written since the commit and
+re-enters its server loop on a fresh stack (the `fluid_resume` export,
+`rt::idl::resume`). The other cells of the sandbox keep running
+throughout. A fault in the host's own code (a host bug) still stops the
+whole sandbox, and the supervisor restarts all of it.
+
+Measured in the sandbox test (QEMU TCG): a rollback of the IR key-value
+cell takes 60–110 µs (5–6 pages), about the same as for the native cell;
+restarting `ping` or `pinger` from scratch takes about 1.4 ms from crash
+to ready (33 pages restored).
+
+**Limitations.** Capabilities received and frames attached after the last
+commit survive a rollback (as for native cells). A blocking call inside a
+request releases the cell's lock, so a direct call can run between two
+halves of a request on the cell's own thread; its commit then
+checkpoints that mixed state. Demoting a crashing cell to its own address
+space is Phase 5.
 
 **Measured** under QEMU TCG (one run; cycles are host TSC cycles, so only
 the ratios mean much): a `Ping` call between two native cells over IPC

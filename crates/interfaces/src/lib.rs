@@ -99,6 +99,8 @@ rt::interface! {
     pub trait Ping, client PingClient, serve serve_ping {
         /// Returns `x + 1`.
         1 Idempotent fn ping(x);
+        /// Crashes the ping cell (for kernel-undo tests).
+        2 Irreversible fn crash();
     }
 }
 
@@ -112,5 +114,8 @@ rt::interface! {
         2 Idempotent fn local(calls);
         /// Crashes the measuring cell (for kernel-undo tests).
         3 Irreversible fn crash();
+        /// Asks the ping cell to crash; returns the error the call got
+        /// (`err::RESTARTED` if the ping cell crashed and was recovered).
+        4 Irreversible fn crash_server();
     }
 }

@@ -9,7 +9,7 @@ use std::{env, fs, path::PathBuf};
 const CELLS: [&str; 10] =
     ["console", "virtio-blk", "virtio-net", "framebuffer", "kv", "fs", "ping", "pinger", "shell", "sandbox"];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
-const IR_CELLS: [&str; 3] = ["console", "ping", "pinger"];
+const IR_CELLS: [&str; 5] = ["console", "kv", "ping", "pinger", "shell"];
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();

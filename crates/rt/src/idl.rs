@@ -196,13 +196,46 @@ pub fn serve(
         unsafe { *(&raw mut DIRECT) = Some(core::mem::transmute(h)) };
     }
     let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::cell::READY, [0; 4]);
-    let mut next = ipc::recv(ep, &[slot.get()]);
+    // The loop proper. An IR cell's state is all in its memory, so after
+    // a rollback to its last checkpoint the sandbox host can re-enter
+    // this loop on a fresh stack (`resume`): `handle` and `slot` live in
+    // this frame, which the checkpoint holds.
+    let mut run = || {
+        let mut next = ipc::recv(ep, &[slot.get()]);
+        loop {
+            let (label, value) = match next {
+                Ok(m) => handle(&m),
+                Err(e) => (ERR, e as u64),
+            };
+            next = ipc::reply_recv(ep, label, &[value], &[slot.get()]);
+        }
+    };
+    #[cfg(target_arch = "x86")]
+    {
+        let r: *mut (dyn FnMut() + '_) = &mut run;
+        // SAFETY: as for `DIRECT`.
+        unsafe { *(&raw mut RESUME) = Some(core::mem::transmute(r)) };
+    }
     loop {
-        let (label, value) = match next {
-            Ok(m) => handle(&m),
-            Err(e) => (ERR, e as u64),
-        };
-        next = ipc::reply_recv(ep, label, &[value], &[slot.get()]);
+        run()
+    }
+}
+
+/// The server loop, for [`resume`] (IR cells only).
+#[cfg(target_arch = "x86")]
+static mut RESUME: Option<*mut (dyn FnMut() + 'static)> = None;
+
+/// Re-enters the server loop after the sandbox host rolled the cell back
+/// to its last checkpoint (exported as `fluid_resume`). The request the
+/// cell was serving when it crashed has already failed with `NoReply`.
+/// Returns only if the cell never reached its server loop.
+#[cfg(target_arch = "x86")]
+pub fn resume() {
+    // SAFETY: set once by `serve`, which never returns; the restored
+    // memory holds the frame it points into.
+    if let Some(r) = unsafe { *(&raw const RESUME) } {
+        // SAFETY: as above.
+        unsafe { (*r)() }
     }
 }
 

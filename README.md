@@ -57,10 +57,18 @@ Rust source (and `core`) into IR. At load time the supervisor compiles
 it, vouches for the code with a `CodeSigning` capability (the substrate
 only lets vouched code share an address space), and runs the cells
 together in one sandbox host. Calls between IR cells there become direct
-calls; calls to other cells still use IPC. `cargo xtask sandbox` runs the
-console driver as an IR cell (the shell works through it unchanged,
-before and after a deliberate crash restarts the sandbox) and measures
-what a call costs on each rung. See `spec/cells.md` §5.
+calls; calls to other cells still use IPC. See `spec/cells.md` §5.
+
+**Before Phase 5: per-cell recovery in the sandbox.** A crashing IR cell
+no longer takes the sandbox down: the supervisor rolls that cell alone
+back to its copy-on-write checkpoint (or its initial state) and restarts
+its thread, and a client whose direct call was interrupted replays or
+fails the request as it would over IPC. IR cells can have heap pages.
+`cargo xtask sandbox` runs the shell, console driver, key-value store,
+ping and pinger as IR cells, crashes the key-value store at random
+points during `kvtest`, crashes pinger, and crashes ping inside a direct
+call, then checks the shell kept working and measures the crossing cost
+of each rung.
 
 | Path | What |
 | --- | --- |
@@ -95,7 +103,7 @@ what a call costs on each rung. See `spec/cells.md` §5.
 cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X)
 cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells, sandbox and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
-cargo xtask sandbox       # just the sandbox test: console, ping and pinger as IR cells, crossing costs
+cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recovery, crossing costs
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output

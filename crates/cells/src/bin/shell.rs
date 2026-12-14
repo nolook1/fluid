@@ -278,7 +278,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -339,6 +339,14 @@ impl Shell {
             b"stress" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.stress(n.clamp(1, 60));
+            }
+            b"bench" if rest == b"crash-ping" => {
+                let r = BenchClient::new(USES + 5).crash_server();
+                self.out(if r == Ok(err::RESTARTED) {
+                    b"bench: the ping cell crashed in the pinger's call and was restarted\n"
+                } else {
+                    b"bench: the ping cell did not crash\n"
+                });
             }
             b"bench" if rest == b"crash" => {
                 let r = BenchClient::new(USES + 5).crash();
