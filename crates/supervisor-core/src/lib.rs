@@ -168,6 +168,7 @@ pub fn cell_pages(m: &Manifest, code: u64, data: u64) -> u64 {
 }
 
 /// What the supervisor knows about a pair asked to fuse (`client>server`).
+/// Build it with [`FusePair::new`], which reads the manifests.
 #[derive(Clone, Copy, Debug)]
 pub struct FusePair<'a> {
     pub client: &'a Manifest<'a>,
@@ -177,24 +178,46 @@ pub struct FusePair<'a> {
     pub first_party: (bool, bool),
     /// Both start in the sandbox.
     pub active: (bool, bool),
+    /// The client's manifest lists the server's service in `uses=`.
+    pub client_uses_server: bool,
     /// Cells whose manifests use the server's service.
     pub users: usize,
     /// The server is already fused into a client.
     pub server_fused: bool,
 }
 
+impl<'a> FusePair<'a> {
+    /// The pair, with what its manifests say about who uses whom: `all`
+    /// is every cell's manifest.
+    pub fn new<'m: 'a>(
+        client: &'a Manifest<'m>,
+        server: &'a Manifest<'m>,
+        all: impl Iterator<Item = &'a Manifest<'m>>,
+    ) -> FusePair<'a> {
+        let provides = server.provides.unwrap_or("");
+        FusePair {
+            client,
+            server,
+            first_party: (false, false),
+            active: (false, false),
+            client_uses_server: !provides.is_empty() && client.uses(provides),
+            users: if provides.is_empty() { 0 } else { all.filter(|m| m.uses(provides)).count() },
+            server_fused: false,
+        }
+    }
+}
+
 /// Whether a pair may fuse: share one stack and one recovery unit. Both
 /// must be first-party, keep checkpoints (the group rolls back as one),
 /// hold no secrets, and the server must serve this client alone.
 pub fn may_fuse(p: &FusePair) -> Result<(), &'static str> {
-    let provides = p.server.provides.unwrap_or("");
     if !(p.active.0 && p.active.1) {
         Err("both must start in the sandbox")
     } else if !(p.first_party.0 && p.first_party.1) {
         Err("only first-party cells fuse")
     } else if p.client.secrets || !p.client.checkpoint || p.server.secrets || !p.server.checkpoint {
         Err("both must keep checkpoints and hold no secrets")
-    } else if provides.is_empty() || !p.client.uses(provides) {
+    } else if p.server.provides.is_none() || !p.client_uses_server {
         Err("the client does not use the server")
     } else if p.users != 1 {
         Err("the server has other clients")
@@ -301,14 +324,10 @@ mod tests {
     fn fusing() {
         let client = parse("name=store\nprovides=store\nuses=ramdisk\ncheckpoint=yes\n").unwrap();
         let server = parse("name=ramdisk\nprovides=ramdisk\ncheckpoint=yes\n").unwrap();
-        let pair = FusePair {
-            client: &client,
-            server: &server,
-            first_party: (true, true),
-            active: (true, true),
-            users: 1,
-            server_fused: false,
-        };
+        let all = [client, server];
+        let pair =
+            FusePair { first_party: (true, true), active: (true, true), ..FusePair::new(&client, &server, all.iter()) };
+        assert_eq!((pair.users, pair.client_uses_server), (1, true));
         assert_eq!(may_fuse(&pair), Ok(()));
         assert!(may_fuse(&FusePair { users: 2, ..pair }).is_err());
         assert!(may_fuse(&FusePair { first_party: (true, false), ..pair }).is_err());
@@ -316,7 +335,8 @@ mod tests {
         let secret = Manifest { secrets: true, ..server };
         assert!(may_fuse(&FusePair { server: &secret, ..pair }).is_err());
         let other = parse("name=x\nprovides=x\ncheckpoint=yes\n").unwrap();
-        assert!(may_fuse(&FusePair { server: &other, ..pair }).is_err());
+        assert!(!FusePair::new(&client, &other, all.iter()).client_uses_server);
+        assert!(may_fuse(&FusePair { client_uses_server: false, ..pair }).is_err());
     }
 
     #[test]
@@ -335,8 +355,8 @@ mod tests {
 mod proofs {
     use super::*;
 
-    fn any_manifest(provides: Option<&'static str>, uses: &'static str) -> Manifest<'static> {
-        Manifest { name: "x", provides, uses, checkpoint: kani::any(), secrets: kani::any(), ..Default::default() }
+    fn any_manifest(provides: Option<&'static str>) -> Manifest<'static> {
+        Manifest { name: "x", provides, checkpoint: kani::any(), secrets: kani::any(), ..Default::default() }
     }
 
     /// A fused pair is always two first-party, checkpointed cells without
@@ -344,20 +364,23 @@ mod proofs {
     /// third-party code ever shares a stack, and a rollback covers both.
     #[kani::proof]
     fn fused_pairs_are_safe() {
-        let client = any_manifest(kani::any::<bool>().then_some("c"), if kani::any() { "s" } else { "t,s?" });
-        let server = any_manifest(if kani::any() { Some("s") } else { None }, "");
+        // No strings: `FusePair::new` reads them (unit-tested); the rule
+        // itself is checked here for every combination of facts.
+        let client = any_manifest(None);
+        let server = any_manifest(if kani::any() { Some("s") } else { None });
         let p = FusePair {
             client: &client,
             server: &server,
             first_party: (kani::any(), kani::any()),
             active: (kani::any(), kani::any()),
+            client_uses_server: kani::any(),
             users: kani::any(),
             server_fused: kani::any(),
         };
         if may_fuse(&p).is_ok() {
             assert!(p.first_party.0 && p.first_party.1 && p.active.0 && p.active.1);
             assert!(client.checkpoint && server.checkpoint && !client.secrets && !server.secrets);
-            assert!(p.users == 1 && !p.server_fused && server.provides.is_some());
+            assert!(p.users == 1 && !p.server_fused && server.provides.is_some() && p.client_uses_server);
         }
     }
 

@@ -1029,15 +1029,12 @@ impl Supervisor {
                     let man = |k: usize| manifests[self.members.get()[k].id as usize - 1].as_ref();
                     match (man(c), man(s)) {
                         (Some(mc), Some(ms)) => {
-                            let provides = ms.provides.unwrap_or("");
                             let first = |n: &str| trust_of(n) == placement::trust::FIRST_PARTY;
                             supervisor_core::may_fuse(&supervisor_core::FusePair {
-                                client: mc,
-                                server: ms,
                                 first_party: (first(client), first(server)),
                                 active: (active[c], active[s]),
-                                users: manifests.iter().flatten().filter(|m| m.uses(provides)).count(),
                                 server_fused: self.members.get()[s].fused_into.is_some(),
+                                ..supervisor_core::FusePair::new(mc, ms, manifests.iter().flatten())
                             })
                             .map(|()| (c, s))
                         }
