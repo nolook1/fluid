@@ -63,6 +63,7 @@ extern "sysv64" fn _start(image_first: u64, text_pages: u64, code_base: u64, ro_
         ("notification_signal_and_wait", notification_signal_and_wait),
         ("map_rules", map_rules),
         ("two_processes_talk_through_capabilities", two_processes_talk_through_capabilities),
+        ("shared_memory_ring_with_doorbell", shared_memory_ring_with_doorbell),
         ("timer_preempts_threads", timer_preempts_threads),
         ("untrusted_code_needs_its_own_space", untrusted_code_needs_its_own_space),
         ("revoke_memory_reclaims_everything", revoke_memory_reclaims_everything),
@@ -165,28 +166,14 @@ fn two_processes_talk_through_capabilities(b: &Boot, s: &mut Slots) {
     let table = slots::SELF_CAP_TABLE;
     let ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, table, ep).unwrap();
-    // The child's own objects.
-    let (ct, sp, th, stack) = (s.take(), s.take(), s.take(), s.take());
-    sys::retype(slots::MEMORY, kind::CAP_TABLE, 1, table, ct).unwrap();
-    sys::retype(slots::MEMORY, kind::ADDRESS_SPACE, 16, table, sp).unwrap();
-    sys::retype(slots::MEMORY, kind::THREAD, 1, table, th).unwrap();
-    sys::retype(slots::MEMORY, kind::FRAME, 1, table, stack).unwrap();
+    let c = make_child(b, s);
     // Its only capability: send-only, badge 42.
-    sys::derive(ep, ct, CHILD_ENDPOINT, W, 42).unwrap();
+    sys::derive(ep, c.table, CHILD_ENDPOINT, W, 42).unwrap();
     // Faults come to us with badge 99.
     let fault_ep = s.take();
     sys::derive(ep, table, fault_ep, W, 99).unwrap();
-    // Code and read-only data, shared read+execute (copies of our trusted
-    // image capabilities; one mapping per capability).
-    for i in 0..b.text_pages + b.ro_pages {
-        let copy = s.take();
-        sys::derive(b.image_first + i, table, copy, R | X, 0).unwrap();
-        sys::map(sp, copy, b.code_base + i * 0x1000, perm::READ | perm::EXECUTE).unwrap();
-    }
-    sys::map(sp, stack, CHILD_STACK, perm::READ | perm::WRITE).unwrap();
-    sys::thread_configure(th, sp, ct, fault_ep, 10).unwrap();
     let secret = &SECRET as *const AtomicU64 as u64;
-    sys::thread_start(th, child_main as *const () as u64, CHILD_STACK + 0x1000 - 8, secret).unwrap();
+    start_child(&c, child_main, secret, fault_ep);
 
     // 1. The child's call arrives with the badge we gave it.
     let m = sys::recv(ep).unwrap();
@@ -207,7 +194,79 @@ fn two_processes_talk_through_capabilities(b: &Boot, s: &mut Slots) {
     sys::revoke(ep).unwrap();
     assert_eq!(sys::identify(fault_ep), Err(Error::InvalidCap));
     // Deleting the last capability to the thread destroys it.
-    sys::delete(th).unwrap();
+    sys::delete(c.thread).unwrap();
+}
+
+/// A child process: its own capability table, address space, thread and
+/// stack, sharing init's code read+execute.
+struct Child {
+    table: u64,
+    space: u64,
+    thread: u64,
+}
+
+fn make_child(b: &Boot, s: &mut Slots) -> Child {
+    let table = slots::SELF_CAP_TABLE;
+    let (ct, sp, th, stack) = (s.take(), s.take(), s.take(), s.take());
+    sys::retype(slots::MEMORY, kind::CAP_TABLE, 1, table, ct).unwrap();
+    sys::retype(slots::MEMORY, kind::ADDRESS_SPACE, 16, table, sp).unwrap();
+    sys::retype(slots::MEMORY, kind::THREAD, 1, table, th).unwrap();
+    sys::retype(slots::MEMORY, kind::FRAME, 1, table, stack).unwrap();
+    for i in 0..b.text_pages + b.ro_pages {
+        let copy = s.take();
+        sys::derive(b.image_first + i, table, copy, R | X, 0).unwrap();
+        sys::map(sp, copy, b.code_base + i * 0x1000, perm::READ | perm::EXECUTE).unwrap();
+    }
+    sys::map(sp, stack, CHILD_STACK, perm::READ | perm::WRITE).unwrap();
+    Child { table: ct, space: sp, thread: th }
+}
+
+fn start_child(c: &Child, entry: extern "sysv64" fn(u64) -> !, arg: u64, fault_ep: u64) {
+    sys::thread_configure(c.thread, c.space, c.table, fault_ep, 10).unwrap();
+    sys::thread_start(c.thread, entry as *const () as u64, CHILD_STACK + 0x1000 - 8, arg).unwrap();
+}
+
+const RING: u64 = 0x2000_0000;
+const RING_ITEMS: u64 = 64;
+
+/// Producer: fills a ring in shared memory, then rings the doorbell.
+extern "sysv64" fn producer(_: u64) -> ! {
+    let ring = RING as *mut u64;
+    for i in 0..RING_ITEMS {
+        // SAFETY: the shared frame is mapped read-write at RING.
+        unsafe { ring.add(1 + i as usize).write_volatile(i * i) };
+    }
+    // SAFETY: as above; the count is published last.
+    unsafe { ring.write_volatile(RING_ITEMS) };
+    let _ = sys::signal(1);
+    loop {
+        sys::yield_now();
+    }
+}
+
+fn shared_memory_ring_with_doorbell(b: &Boot, s: &mut Slots) {
+    // The roadmap's second IPC form: frames mapped into both processes plus
+    // a notification as the doorbell. No copying through the substrate.
+    let (frame, copy, bell) = (s.take(), s.take(), s.take());
+    sys::retype(slots::MEMORY, kind::FRAME, 1, slots::SELF_CAP_TABLE, frame).unwrap();
+    sys::derive(frame, slots::SELF_CAP_TABLE, copy, R | W, 0).unwrap();
+    sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, slots::SELF_CAP_TABLE, bell).unwrap();
+    sys::map(slots::SELF_SPACE, frame, RING, perm::READ).unwrap(); // consumer side: read-only
+    let c = make_child(b, s);
+    sys::map(c.space, copy, RING, perm::READ | perm::WRITE).unwrap();
+    sys::derive(bell, c.table, 1, W, 1).unwrap(); // signal-only
+    start_child(&c, producer, 0, 0);
+    assert_eq!(sys::wait(bell), Ok(1));
+    let ring = RING as *const u64;
+    // SAFETY: mapped read-only at RING.
+    unsafe {
+        assert_eq!(ring.read_volatile(), RING_ITEMS);
+        for i in 0..RING_ITEMS {
+            assert_eq!(ring.add(1 + i as usize).read_volatile(), i * i);
+        }
+    }
+    sys::delete(c.thread).unwrap();
+    sys::unmap(frame).unwrap();
 }
 
 extern "sysv64" fn spinner(_: u64) -> ! {

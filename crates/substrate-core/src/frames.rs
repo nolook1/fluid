@@ -258,3 +258,36 @@ mod tests {
         }
     }
 }
+
+/// Bounded model checks (`cargo kani`): for every bitmap of up to 16
+/// frames and every released range, allocation and freeing behave.
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn alloc_free_are_exact() {
+        let mut storage = [0u64; 1];
+        let frames: u64 = kani::any();
+        kani::assume(frames > 0 && frames <= 16);
+        let mut b = FrameBitmap::new(&mut storage, frames);
+        let start: u64 = kani::any();
+        let count: u64 = kani::any();
+        kani::assume(start < 16 && count <= 16);
+        b.release_range(start, count);
+        let before = b.free_count();
+        assert!(before <= frames);
+        match b.alloc() {
+            Some(f) => {
+                assert!(f < frames, "allocated beyond the covered range");
+                assert!(!b.is_free(f));
+                assert!(b.free_count() == before - 1);
+                assert!(b.free(f) == Ok(()));
+                assert!(b.free(f) == Err(FrameError::DoubleFree));
+                assert!(b.free_count() == before);
+            }
+            None => assert!(before == 0, "alloc failed with free frames"),
+        }
+    }
+}

@@ -465,3 +465,75 @@ mod tests {
         }
     }
 }
+
+/// Bounded model checks (`cargo kani`): any sequence of three derive,
+/// delete or revoke operations on four slots keeps the derivation list well
+/// formed, never grows rights, and leaves no descendants after revoke.
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    const N: usize = 4;
+
+    struct Fixed([Slot; N + 1]);
+
+    impl SlotStore for Fixed {
+        fn slot(&self, r: SlotRef) -> &Slot {
+            &self.0[r as usize]
+        }
+        fn slot_mut(&mut self, r: SlotRef) -> &mut Slot {
+            &mut self.0[r as usize]
+        }
+    }
+
+    fn well_formed(a: &Fixed) {
+        for r in 1..=N as u64 {
+            let s = a.slot(r);
+            if s.cap.is_none() {
+                assert!(s.prev == NONE && s.next == NONE);
+                continue;
+            }
+            if s.next != NONE {
+                assert!(a.slot(s.next).prev == r);
+                assert!(a.slot(s.next).depth <= s.depth + 1);
+                // Rights never grow from parent to child.
+                if a.slot(s.next).depth == s.depth + 1 {
+                    assert!(s.cap.unwrap().rights.contains(a.slot(s.next).cap.unwrap().rights));
+                }
+            }
+            if s.prev != NONE {
+                assert!(a.slot(s.prev).next == r);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn operations_keep_tree_sound() {
+        let mut a = Fixed([Slot::EMPTY; N + 1]);
+        insert_root(&mut a, 1, Cap::new(ObjType::Endpoint, 7, Rights(kani::any::<u8>() & 0x1f))).unwrap();
+        for _ in 0..3 {
+            let r: u64 = kani::any();
+            let t: u64 = kani::any();
+            kani::assume(r >= 1 && r <= N as u64 && t >= 1 && t <= N as u64);
+            match kani::any::<u8>() % 3 {
+                0 => {
+                    let rights = Rights(kani::any::<u8>() & 0x1f);
+                    let res = derive(&mut a, r, t, rights, None);
+                    if let Ok(c) = res {
+                        assert!(c.rights == rights);
+                    }
+                }
+                1 => {
+                    let _ = delete(&mut a, r);
+                }
+                _ => {
+                    if revoke(&mut a, r, |_| {}).is_ok() {
+                        assert!(descendants(&a, r).next().is_none());
+                    }
+                }
+            }
+            well_formed(&a);
+        }
+    }
+}

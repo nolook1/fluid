@@ -13,8 +13,10 @@
 //!   suite and the panic-path test in QEMU
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
-//! * `ci`                 everything CI runs: fmt, clippy, test, gdb
-//!   check, repro
+//! * `size`               count substrate code against its budget (spec §11)
+//! * `verify`             run the Kani model checks in `substrate-core`
+//! * `ci`                 everything CI runs: fmt, clippy, size, test, gdb
+//!   check, repro (Kani runs as a separate CI job)
 //!
 //! Environment overrides: `QEMU`, `OVMF_CODE`, `OVMF_VARS`.
 
@@ -46,8 +48,10 @@ fn main() -> ExitCode {
         Some("test") => test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
+        Some("size") => size(),
+        Some("verify") => verify(),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|gdb|test|repro|ci> [--release] [--check]");
+            eprintln!("usage: cargo xtask <build|run|gdb|test|repro|size|verify|ci> [--release] [--check]");
             return ExitCode::from(2);
         }
     };
@@ -415,9 +419,51 @@ fn ci() -> Result {
         cmd.args(["--", "-D", "warnings"]);
         status(&mut cmd, &format!("clippy {pkg}"))?;
     }
+    size()?;
     test()?;
     gdb(false, true)?;
     repro()
+}
+
+/// Lines of privileged code: the substrate, the pure substrate logic and
+/// the shared page-table code, without tests, blank lines or comments.
+const SUBSTRATE_BUDGET: usize = 10_000;
+
+fn size() -> Result {
+    let r = root();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in ["crates/substrate/src", "crates/substrate-core/src"] {
+        for e in fs::read_dir(r.join(dir)).map_err(|e| e.to_string())? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("ktest.rs") {
+                files.push(p);
+            }
+        }
+    }
+    files.push(r.join("crates/boot-abi/src/paging.rs"));
+    files.sort();
+    let mut total = 0;
+    for f in &files {
+        let text = fs::read_to_string(f).map_err(|e| e.to_string())?;
+        let mut n = 0;
+        for line in text.lines() {
+            // Test and model-checking modules sit at the end of each file.
+            if line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(kani)]") {
+                break;
+            }
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with("//") {
+                n += 1;
+            }
+        }
+        total += n;
+    }
+    eprintln!("xtask: substrate size: {total} lines in {} files (budget {SUBSTRATE_BUDGET})", files.len());
+    if total > SUBSTRATE_BUDGET { Err("substrate is over its size budget".into()) } else { Ok(()) }
+}
+
+fn verify() -> Result {
+    status(cargo().current_dir(root().join("crates/substrate-core")).arg("kani"), "cargo kani")
 }
 
 /// SHA-256 (FIPS 180-4), only for printing artifact digests.
