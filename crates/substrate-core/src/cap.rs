@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Capabilities and the capability derivation tree (CDT).
+//!
+//! Every capability lives in a [`Slot`]. Slots are linked into one list in
+//! depth-first order of the derivation tree, each with its depth, so the
+//! descendants of a slot are exactly the nodes that follow it with greater
+//! depth. This gives O(1) derive and O(descendants) revoke without any
+//! allocation. (seL4's "mapping database" solves the same problem; this
+//! depth-annotated list is our own, simpler encoding of it.)
+//!
+//! Invariants, checked by the tests (spec §6, I3):
+//! * the list is well formed (`prev`/`next` agree);
+//! * a node's depth is at most one more than its predecessor's;
+//! * rights never grow from a node to any of its descendants;
+//! * after `revoke(s)`, `s` has no descendants.
+//!
+//! Slots are addressed by opaque, non-zero [`SlotRef`]s; the substrate
+//! uses the slot's physical address. Storage is abstracted by [`SlotStore`].
+
+/// Opaque, non-zero slot address. 0 means "none".
+pub type SlotRef = u64;
+pub const NONE: SlotRef = 0;
+
+/// Access rights carried by a capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct Rights(pub u8);
+
+impl Rights {
+    pub const READ: Rights = Rights(1 << 0);
+    pub const WRITE: Rights = Rights(1 << 1);
+    pub const EXECUTE: Rights = Rights(1 << 2);
+    pub const GRANT: Rights = Rights(1 << 3);
+    pub const REVOKE: Rights = Rights(1 << 4);
+    pub const ALL: Rights = Rights(0x1f);
+    pub const NONE: Rights = Rights(0);
+
+    pub const fn contains(self, other: Rights) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub const fn union(self, other: Rights) -> Rights {
+        Rights(self.0 | other.0)
+    }
+    pub const fn intersect(self, other: Rights) -> Rights {
+        Rights(self.0 & other.0)
+    }
+}
+
+/// Kernel object types (spec §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjType {
+    Memory = 1,
+    Frame = 2,
+    AddressSpace = 3,
+    CapTable = 4,
+    Thread = 5,
+    Endpoint = 6,
+    Notification = 7,
+    Interrupt = 8,
+    InterruptControl = 9,
+}
+
+/// A capability: which object, with which rights, with which badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cap {
+    pub kind: ObjType,
+    pub rights: Rights,
+    /// Object identity; the substrate uses the object's physical address.
+    pub object: u64,
+    /// Delivered to receivers (endpoints, notifications); 0 = unbadged.
+    pub badge: u64,
+    /// Type-specific data (for `Memory`: size in bytes; for `Frame`: the
+    /// `TRUSTED` flag of spec I7).
+    pub extra: u64,
+}
+
+/// `Frame` caps: code in this frame has been vouched for (spec I7, O1).
+pub const FRAME_TRUSTED: u64 = 1;
+
+/// One capability slot and its place in the derivation list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Slot {
+    pub cap: Option<Cap>,
+    prev: SlotRef,
+    next: SlotRef,
+    depth: u32,
+}
+
+impl Slot {
+    pub const EMPTY: Slot = Slot { cap: None, prev: NONE, next: NONE, depth: 0 };
+}
+
+/// Where slots live. Implementations must return the same slot for the
+/// same reference every time.
+pub trait SlotStore {
+    fn slot(&self, r: SlotRef) -> &Slot;
+    fn slot_mut(&mut self, r: SlotRef) -> &mut Slot;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapError {
+    EmptySlot,
+    SlotOccupied,
+    InsufficientRights,
+    /// Badges can only be set when deriving from an unbadged endpoint or
+    /// notification capability.
+    InvalidBadge,
+}
+
+/// Places `cap` in an empty slot as a new root of the derivation tree
+/// (used for capabilities created at boot and by retype's caller).
+pub fn insert_root<S: SlotStore>(s: &mut S, at: SlotRef, cap: Cap) -> Result<(), CapError> {
+    if s.slot(at).cap.is_some() {
+        return Err(CapError::SlotOccupied);
+    }
+    *s.slot_mut(at) = Slot { cap: Some(cap), prev: NONE, next: NONE, depth: 0 };
+    Ok(())
+}
+
+/// Places `cap` in empty slot `child` as a new child of `parent`, without
+/// rights checks (for retype, where the child is a new object).
+pub fn insert_child<S: SlotStore>(s: &mut S, parent: SlotRef, child: SlotRef, cap: Cap) -> Result<(), CapError> {
+    let p = *s.slot(parent);
+    if p.cap.is_none() {
+        return Err(CapError::EmptySlot);
+    }
+    if s.slot(child).cap.is_some() {
+        return Err(CapError::SlotOccupied);
+    }
+    // Insert directly after the parent: every older descendant keeps a
+    // depth greater than the parent's, and the new child's own subtree is
+    // empty, so both subtrees stay contiguous.
+    *s.slot_mut(child) = Slot { cap: Some(cap), prev: parent, next: p.next, depth: p.depth + 1 };
+    if p.next != NONE {
+        s.slot_mut(p.next).prev = child;
+    }
+    s.slot_mut(parent).next = child;
+    Ok(())
+}
+
+/// Copies the capability in `src` into empty slot `dest` with `rights`
+/// (which must not exceed the source's) and an optional badge.
+pub fn derive<S: SlotStore>(
+    s: &mut S,
+    src: SlotRef,
+    dest: SlotRef,
+    rights: Rights,
+    badge: Option<u64>,
+) -> Result<Cap, CapError> {
+    let mut cap = s.slot(src).cap.ok_or(CapError::EmptySlot)?;
+    if !cap.rights.contains(rights) {
+        return Err(CapError::InsufficientRights);
+    }
+    cap.rights = rights;
+    if let Some(b) = badge {
+        let badgeable = matches!(cap.kind, ObjType::Endpoint | ObjType::Notification);
+        if !badgeable || cap.badge != 0 || b == 0 {
+            return Err(CapError::InvalidBadge);
+        }
+        cap.badge = b;
+    }
+    insert_child(s, src, dest, cap)?;
+    Ok(cap)
+}
+
+/// Empties a slot and returns the capability it held. Its children, if any,
+/// move up to its parent.
+pub fn delete<S: SlotStore>(s: &mut S, at: SlotRef) -> Result<Cap, CapError> {
+    let node = *s.slot(at);
+    let cap = node.cap.ok_or(CapError::EmptySlot)?;
+    // Lift the subtree one level so it attaches to our parent.
+    let mut n = node.next;
+    while n != NONE && s.slot(n).depth > node.depth {
+        s.slot_mut(n).depth -= 1;
+        n = s.slot(n).next;
+    }
+    if node.prev != NONE {
+        s.slot_mut(node.prev).next = node.next;
+    }
+    if node.next != NONE {
+        s.slot_mut(node.next).prev = node.prev;
+    }
+    *s.slot_mut(at) = Slot::EMPTY;
+    Ok(cap)
+}
+
+/// Deletes every descendant of `at` (the slot itself stays), calling
+/// `deleted` with each removed capability, deepest-last-first order not
+/// guaranteed. Returns how many were deleted.
+pub fn revoke<S: SlotStore>(s: &mut S, at: SlotRef, mut deleted: impl FnMut(Cap)) -> Result<usize, CapError> {
+    let node = *s.slot(at);
+    if node.cap.is_none() {
+        return Err(CapError::EmptySlot);
+    }
+    let mut count = 0;
+    loop {
+        let next = s.slot(at).next;
+        if next == NONE || s.slot(next).depth <= node.depth {
+            break;
+        }
+        deleted(delete(s, next)?);
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Iterates over the descendants of `at`.
+pub fn descendants<S: SlotStore>(s: &S, at: SlotRef) -> impl Iterator<Item = SlotRef> + '_ {
+    let depth = s.slot(at).depth;
+    let mut n = s.slot(at).next;
+    core::iter::from_fn(move || {
+        if n == NONE || s.slot(n).depth <= depth {
+            return None;
+        }
+        let r = n;
+        n = s.slot(n).next;
+        Some(r)
+    })
+}
+
+/// Moves a capability between slots, keeping its place in the tree.
+pub fn move_cap<S: SlotStore>(s: &mut S, from: SlotRef, to: SlotRef) -> Result<(), CapError> {
+    let node = *s.slot(from);
+    if node.cap.is_none() {
+        return Err(CapError::EmptySlot);
+    }
+    if s.slot(to).cap.is_some() {
+        return Err(CapError::SlotOccupied);
+    }
+    *s.slot_mut(to) = node;
+    if node.prev != NONE {
+        s.slot_mut(node.prev).next = to;
+    }
+    if node.next != NONE {
+        s.slot_mut(node.next).prev = to;
+    }
+    *s.slot_mut(from) = Slot::EMPTY;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    struct Arena(Vec<Slot>);
+
+    impl Arena {
+        fn new(n: usize) -> Arena {
+            Arena(std::vec![Slot::EMPTY; n + 1])
+        }
+    }
+
+    impl SlotStore for Arena {
+        fn slot(&self, r: SlotRef) -> &Slot {
+            &self.0[r as usize]
+        }
+        fn slot_mut(&mut self, r: SlotRef) -> &mut Slot {
+            &mut self.0[r as usize]
+        }
+    }
+
+    fn ep(obj: u64) -> Cap {
+        Cap { kind: ObjType::Endpoint, rights: Rights::ALL, object: obj, badge: 0, extra: 0 }
+    }
+
+    /// Checks the structural invariants over every slot.
+    fn check(a: &Arena) {
+        for r in 1..a.0.len() as u64 {
+            let s = a.slot(r);
+            if s.cap.is_none() {
+                assert_eq!((s.prev, s.next), (NONE, NONE), "empty slot {r} still linked");
+                continue;
+            }
+            if s.next != NONE {
+                assert_eq!(a.slot(s.next).prev, r, "next/prev disagree at {r}");
+                assert!(a.slot(s.next).depth <= s.depth + 1, "depth jump after {r}");
+            }
+            if s.prev != NONE {
+                assert_eq!(a.slot(s.prev).next, r);
+            } else {
+                assert_eq!(s.depth, 0, "head of a list must be a root");
+            }
+            for d in descendants(a, r) {
+                let (pr, dr) = (s.cap.unwrap().rights, a.slot(d).cap.unwrap().rights);
+                assert!(pr.contains(dr), "rights grew from {r} to {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn derive_and_revoke() {
+        let mut a = Arena::new(10);
+        insert_root(&mut a, 1, ep(100)).unwrap();
+        derive(&mut a, 1, 2, Rights::READ.union(Rights::WRITE), None).unwrap();
+        derive(&mut a, 2, 3, Rights::READ, Some(7)).unwrap();
+        derive(&mut a, 1, 4, Rights::READ, None).unwrap();
+        check(&a);
+        assert_eq!(descendants(&a, 1).count(), 3);
+        assert_eq!(descendants(&a, 2).collect::<Vec<_>>(), [3]);
+        let mut gone = Vec::new();
+        assert_eq!(revoke(&mut a, 2, |c| gone.push(c.badge)).unwrap(), 1);
+        assert_eq!(gone, [7]);
+        assert!(a.slot(3).cap.is_none());
+        assert_eq!(descendants(&a, 1).count(), 2);
+        assert_eq!(revoke(&mut a, 1, |_| {}).unwrap(), 2);
+        assert_eq!(descendants(&a, 1).count(), 0);
+        check(&a);
+    }
+
+    #[test]
+    fn rights_and_badges() {
+        let mut a = Arena::new(6);
+        insert_root(&mut a, 1, ep(1)).unwrap();
+        derive(&mut a, 1, 2, Rights::READ, None).unwrap();
+        assert_eq!(derive(&mut a, 2, 3, Rights::WRITE, None), Err(CapError::InsufficientRights));
+        derive(&mut a, 1, 3, Rights::ALL, Some(5)).unwrap();
+        assert_eq!(derive(&mut a, 3, 4, Rights::ALL, Some(6)), Err(CapError::InvalidBadge), "re-badging");
+        assert_eq!(derive(&mut a, 1, 2, Rights::READ, None), Err(CapError::SlotOccupied));
+        let mem = Cap { kind: ObjType::Memory, rights: Rights::ALL, object: 9, badge: 0, extra: 4096 };
+        insert_root(&mut a, 5, mem).unwrap();
+        assert_eq!(derive(&mut a, 5, 6, Rights::ALL, Some(1)), Err(CapError::InvalidBadge));
+        check(&a);
+    }
+
+    #[test]
+    fn delete_reparents_children() {
+        // P -> q, P -> s -> c ; deleting s must make c P's child, not q's.
+        let mut a = Arena::new(6);
+        insert_root(&mut a, 1, ep(1)).unwrap();
+        derive(&mut a, 1, 2, Rights::ALL, None).unwrap(); // s
+        derive(&mut a, 2, 3, Rights::ALL, None).unwrap(); // c
+        derive(&mut a, 1, 4, Rights::ALL, None).unwrap(); // q (inserted right after P)
+        delete(&mut a, 2).unwrap();
+        check(&a);
+        assert_eq!(descendants(&a, 4).count(), 0, "c must not become q's child");
+        assert_eq!(descendants(&a, 1).collect::<Vec<_>>(), [4, 3]);
+    }
+
+    #[test]
+    fn move_keeps_tree() {
+        let mut a = Arena::new(6);
+        insert_root(&mut a, 1, ep(1)).unwrap();
+        derive(&mut a, 1, 2, Rights::ALL, None).unwrap();
+        derive(&mut a, 2, 3, Rights::READ, None).unwrap();
+        move_cap(&mut a, 2, 5).unwrap();
+        check(&a);
+        assert_eq!(descendants(&a, 5).collect::<Vec<_>>(), [3]);
+        assert_eq!(revoke(&mut a, 1, |_| {}).unwrap(), 2);
+        check(&a);
+    }
+
+    #[test]
+    fn random_operations_keep_invariants() {
+        // Random derive/delete/revoke/move against a reference model of
+        // parent links, checking structure and the revoke guarantee.
+        const N: usize = 40;
+        let mut a = Arena::new(N);
+        let mut parent: [Option<u64>; N + 1] = [None; N + 1];
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        insert_root(&mut a, 1, ep(1)).unwrap();
+        for _ in 0..30_000 {
+            let r = rnd(N as u64) + 1;
+            let t = rnd(N as u64) + 1;
+            match rnd(5) {
+                0 | 1 => {
+                    if a.slot(r).cap.is_some() && a.slot(t).cap.is_none() {
+                        let rights = Rights(a.slot(r).cap.unwrap().rights.0 & rnd(32) as u8);
+                        derive(&mut a, r, t, rights, None).unwrap();
+                        parent[t as usize] = Some(r);
+                    }
+                }
+                2 => {
+                    if r != 1 && a.slot(r).cap.is_some() {
+                        delete(&mut a, r).unwrap();
+                        let gp = parent[r as usize];
+                        for p in parent.iter_mut() {
+                            if *p == Some(r) {
+                                *p = gp;
+                            }
+                        }
+                        parent[r as usize] = None;
+                    }
+                }
+                3 => {
+                    if a.slot(r).cap.is_some() {
+                        revoke(&mut a, r, |_| {}).unwrap();
+                        assert_eq!(descendants(&a, r).count(), 0);
+                        // Model: remove every slot whose ancestor chain hits r.
+                        for i in 1..=N {
+                            let mut p = parent[i];
+                            let mut hit = false;
+                            while let Some(q) = p {
+                                if q == r {
+                                    hit = true;
+                                    break;
+                                }
+                                p = parent[q as usize];
+                            }
+                            if hit {
+                                assert!(a.slot(i as u64).cap.is_none(), "revoke missed {i}");
+                            }
+                        }
+                        for i in 1..=N {
+                            if a.slot(i as u64).cap.is_none() {
+                                parent[i] = None;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if r != 1 && a.slot(r).cap.is_some() && a.slot(t).cap.is_none() {
+                        move_cap(&mut a, r, t).unwrap();
+                        parent[t as usize] = parent[r as usize];
+                        parent[r as usize] = None;
+                        for p in parent.iter_mut() {
+                            if *p == Some(r) {
+                                *p = Some(t);
+                            }
+                        }
+                    }
+                }
+            }
+            check(&a);
+            // The tree in the list must match the model's parent links.
+            for i in 1..=N as u64 {
+                if a.slot(i).cap.is_some() {
+                    for d in descendants(&a, i) {
+                        let mut p = parent[d as usize];
+                        let mut found = false;
+                        while let Some(q) = p {
+                            if q == i {
+                                found = true;
+                                break;
+                            }
+                            p = parent[q as usize];
+                        }
+                        assert!(found, "{d} listed under {i} but is not its descendant");
+                    }
+                }
+            }
+        }
+    }
+}

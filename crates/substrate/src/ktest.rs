@@ -25,6 +25,8 @@ const TESTS: &[Test] = &[
     ("breakpoint_returns", breakpoint_returns),
     ("own_gdt_and_tss_loaded", own_gdt_and_tss_loaded),
     ("frames_are_unique_usable_and_reusable", frames_are_unique_usable_and_reusable),
+    ("own_page_tables_without_identity_map", own_page_tables_without_identity_map),
+    ("timer_interrupts_arrive", timer_interrupts_arrive),
 ];
 
 pub fn run(info: &BootInfo) -> ! {
@@ -49,7 +51,6 @@ fn boot_info_is_valid(info: &BootInfo) {
     assert!(info.direct_map_size >= 4 << 30);
     assert_eq!(info.kernel_virt_base, mm::image::start());
     assert_eq!(info.kernel_size, mm::image::end() - mm::image::start());
-    assert_eq!(info.page_table_root, arch::read_cr3());
     assert!(info.memory_map_len > 0);
     assert_ne!(info.acpi_rsdp, 0, "OVMF always provides ACPI tables");
 }
@@ -194,4 +195,27 @@ fn frames_are_unique_usable_and_reusable(info: &BootInfo) {
     }
     assert_eq!(mm::frames::free(got[0]), Err(FrameError::DoubleFree));
     assert_eq!(mm::frames::free_count(), before);
+}
+
+fn own_page_tables_without_identity_map(info: &BootInfo) {
+    let root = arch::read_cr3();
+    assert_ne!(root, info.page_table_root, "still on the loader's tables");
+    assert_eq!(root, mm::kernel_space::root());
+    let pml4 = mm::phys_to_virt(info, root).unwrap() as *const u64;
+    for i in 0..256 {
+        // SAFETY: the root table is a live, direct-mapped frame.
+        assert_eq!(unsafe { pml4.add(i).read() }, 0, "lower-half entry {i} present");
+    }
+    // Kernel mappings are global.
+    assert_ne!(mm::translate(mm::image::start()).unwrap().1 & boot_abi::paging::flags::GLOBAL, 0);
+}
+
+fn timer_interrupts_arrive(_: &BootInfo) {
+    let start = crate::timer::ticks();
+    // Wait for three ticks (30 ms) with interrupts on, then mask again.
+    while crate::timer::ticks() < start + 3 {
+        arch::wait_for_interrupt();
+    }
+    arch::interrupts_disable();
+    assert!(crate::apic::ticks_per_ms() > 0);
 }

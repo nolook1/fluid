@@ -13,6 +13,7 @@
 // Inspection helpers are only used by the in-kernel tests in Phase 0.
 #![cfg_attr(not(feature = "ktest"), allow(dead_code))]
 
+mod apic;
 mod arch;
 mod cpu;
 #[cfg(feature = "ktest")]
@@ -22,6 +23,7 @@ mod mm;
 mod qemu;
 mod serial;
 mod sync;
+mod timer;
 
 use boot_abi::{BootInfo, RegionKind};
 
@@ -49,7 +51,15 @@ fn kmain(info: &BootInfo) -> ! {
     kprintln!("fluid substrate {} (phase 1)", env!("CARGO_PKG_VERSION"));
     print_memory_summary(info);
     mm::frames::init(info);
-    kprintln!("frames: {} free", mm::frames::free_count());
+    mm::kernel_space::init(info, apic::phys_base());
+    apic::init();
+    apic::start_timer(timer::PERIOD_MS);
+    kprintln!(
+        "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms",
+        mm::frames::free_count(),
+        mm::kernel_space::root(),
+        apic::ticks_per_ms()
+    );
 
     #[cfg(feature = "ktest")]
     ktest::run(info);

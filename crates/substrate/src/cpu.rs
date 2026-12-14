@@ -182,10 +182,24 @@ macro_rules! stubs {
 stubs!(
     0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 1, 9 0, 10 1, 11 1, 12 1, 13 1, 14 1, 15 0,
     16 0, 17 1, 18 0, 19 0, 20 0, 21 1, 22 0, 23 0, 24 0, 25 0, 26 0, 27 0, 28 0, 29 1, 30 1, 31 0,
+    32 0, 255 0,
 );
 
+/// Vectors with an entry stub, in the order of `exception_stub_table`.
+const STUB_VECTORS: [usize; 34] = {
+    let mut v = [0usize; 34];
+    let mut i = 0;
+    while i < 32 {
+        v[i] = i;
+        i += 1;
+    }
+    v[32] = crate::apic::TIMER_VECTOR as usize;
+    v[33] = crate::apic::SPURIOUS_VECTOR as usize;
+    v
+};
+
 unsafe extern "C" {
-    static exception_stub_table: [u64; 32];
+    static exception_stub_table: [u64; 34];
 }
 
 const NAMES: [&str; 32] = [
@@ -229,6 +243,14 @@ pub static BREAKPOINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 
 extern "sysv64" fn exception_handler(frame: &mut Frame) {
     let v = frame.vector as usize;
+    if v == crate::apic::TIMER_VECTOR as usize {
+        crate::apic::eoi();
+        crate::timer::tick();
+        return;
+    }
+    if v == crate::apic::SPURIOUS_VECTOR as usize {
+        return; // spurious interrupts take no EOI
+    }
     if v == 3 {
         BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
@@ -285,13 +307,13 @@ pub fn init() {
     }
 
     let mut idt = IDT.lock();
-    for (v, gate) in idt.iter_mut().take(32).enumerate() {
+    for (i, &v) in STUB_VECTORS.iter().enumerate() {
         // SAFETY: the table is defined in the global_asm block above.
-        let stub = unsafe { exception_stub_table[v] };
-        *gate = Gate::interrupt(stub, if v == 8 { DOUBLE_FAULT_IST } else { 0 });
+        let stub = unsafe { exception_stub_table[i] };
+        idt[v] = Gate::interrupt(stub, if v == 8 { DOUBLE_FAULT_IST } else { 0 });
     }
     let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };
     // SAFETY: the IDT lives in a static and every installed gate points at
-    // a valid stub; gates 32..256 are not present.
+    // a valid stub; vectors without a stub are not present.
     unsafe { asm!("lidt [{}]", in(reg) &ptr, options(nostack, readonly)) };
 }

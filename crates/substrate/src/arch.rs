@@ -84,3 +84,64 @@ pub fn read_cr2() -> u64 {
     unsafe { core::arch::asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
 }
+
+/// Switches to another top-level page table.
+///
+/// # Safety
+/// `root` must be a valid PML4 that maps the currently executing code,
+/// the current stack and everything the caller touches afterwards.
+pub unsafe fn write_cr3(root: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+pub fn read_cr4() -> u64 {
+    let v: u64;
+    // SAFETY: reading CR4 has no side effects.
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// # Safety
+/// Changing CR4 changes paging and feature behaviour; the caller must know
+/// every bit it sets is supported and consistent with the current state.
+pub unsafe fn write_cr4(v: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { core::arch::asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
+}
+
+/// Writes a model-specific register.
+///
+/// # Safety
+/// MSRs control core CPU behaviour; the caller must own the setting.
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags))
+    };
+}
+
+/// Invalidates the TLB entry for one page.
+pub fn invlpg(virt: u64) {
+    // SAFETY: dropping a TLB entry never breaks memory safety; at worst the
+    // CPU walks the page tables again.
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
+}
+
+pub fn interrupts_enable() {
+    // SAFETY: the IDT is installed before anything calls this.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+}
+
+pub fn interrupts_disable() {
+    // SAFETY: masking interrupts is always safe.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+}
+
+/// Waits for the next interrupt with interrupts enabled.
+pub fn wait_for_interrupt() {
+    // SAFETY: `sti; hlt` is the standard idle sequence; `sti` takes effect
+    // after `hlt` begins, so no wake-up is lost.
+    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+}
