@@ -75,6 +75,9 @@ pub mod frames {
 
     static FRAMES: SpinLock<Option<FrameBitmap<'static>>> = SpinLock::new(None);
 
+    /// Free frames right after `init`: the usable RAM.
+    static USABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
     /// Covers every `Usable` region. Boot-reclaimable memory joins later,
     /// once the substrate no longer depends on it.
     pub fn init(info: &BootInfo) {
@@ -98,6 +101,7 @@ pub mod frames {
         // Frame 0 is never handed out, so a physical address of 0 can mean "none".
         bitmap.reserve_range(0, 1);
         bitmap.reserve_range(home.base / PAGE_SIZE, bytes / PAGE_SIZE);
+        USABLE.store(bitmap.free_count(), core::sync::atomic::Ordering::Relaxed);
         *FRAMES.lock() = Some(bitmap);
     }
 
@@ -116,6 +120,17 @@ pub mod frames {
     /// Returns a frame allocated by [`alloc`].
     pub fn free(phys: u64) -> Result<(), FrameError> {
         FRAMES.lock().as_mut().ok_or(FrameError::OutOfRange)?.free(phys / PAGE_SIZE)
+    }
+
+    /// The longest run of free frames.
+    pub fn largest_run() -> u64 {
+        FRAMES.lock().as_ref().map_or(0, |b| b.largest_run())
+    }
+
+    /// Usable RAM in frames: what the firmware called usable, less the
+    /// allocator's own bitmap (holes and firmware memory excluded).
+    pub fn total() -> u64 {
+        USABLE.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn free_count() -> u64 {

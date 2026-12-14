@@ -110,10 +110,11 @@ fn pick() -> u64 {
         if t == 0 {
             continue;
         }
-        // Earliest deadline; the first in the queue among equals.
+        // Spent budgets last, then the earliest deadline; the first in
+        // the queue among equals.
         let (mut best, mut n) = (t, tcb(t).next);
         while n != 0 {
-            if substrate_core::passport::earlier(tcb(n).passport.deadline_ns, tcb(best).passport.deadline_ns) {
+            if substrate_core::passport::runs_before(&tcb(n).passport, &tcb(best).passport) {
                 best = n;
             }
             n = tcb(n).next;
@@ -135,10 +136,24 @@ pub fn save_current(frame: &Frame) {
     let t = current();
     if t != 0 {
         tcb(t).regs.copy_from(frame);
+        charge(t);
         if crate::arch::pku() {
             tcb(t).pkru = u64::from(crate::arch::rdpkru());
         }
     }
+}
+
+/// Charges thread `t`'s time in user mode since it last entered it to
+/// its passport's energy budget, in nanoseconds of CPU time.
+fn charge(t: u64) {
+    let since = core::mem::take(&mut tcb(t).ran_since);
+    if since == 0 || tcb(t).passport.energy_budget == 0 {
+        return;
+    }
+    let cycles = crate::arch::rdtsc().saturating_sub(since);
+    let khz = crate::apic::tsc_khz().max(1);
+    let ns = cycles / khz * 1_000_000 + cycles % khz * 1_000_000 / khz;
+    substrate_core::passport::charge(&mut tcb(t).passport, ns);
 }
 
 // ------------------------------------------------------------ idle
@@ -181,6 +196,7 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
         if t == 0 {
             t = pick();
             if t == 0 {
+                crate::timer::needed(false);
                 if !from_idle {
                     idle_frame(frame);
                 }
@@ -194,6 +210,8 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
             block(t, ThreadState::Inactive);
             continue;
         };
+        crate::timer::needed(true);
+        tcb(t).ran_since = crate::arch::rdtsc();
         frame.copy_from(&tcb(t).regs);
         if crate::arch::pku() {
             crate::arch::wrpkru(tcb(t).pkru as u32);

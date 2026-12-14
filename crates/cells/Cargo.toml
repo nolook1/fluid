@@ -25,8 +25,8 @@ test = false
 bench = false
 
 [[bin]]
-name = "framebuffer"
-path = "src/bin/framebuffer.rs"
+name = "compositor"
+path = "src/bin/compositor.rs"
 test = false
 bench = false
 
@@ -93,6 +93,30 @@ bench = false
 [[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "virtio-keyboard"
+path = "src/bin/virtio_keyboard.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "virtio-tablet"
+path = "src/bin/virtio_tablet.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "notes"
+path = "src/bin/notes.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "monitor"
+path = "src/bin/monitor.rs"
 test = false
 bench = false
 

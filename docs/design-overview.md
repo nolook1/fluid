@@ -62,7 +62,7 @@ Every cell runs on the same substrate; only the rung between cells changes, movi
 - **Threat context:** an unknown USB device or untrusted network pushes exposed cells to stronger isolation.
 - **Secrets:** cells holding keys stay isolated with cache flushes, to resist Spectre-style side channels.
 
-Policy (where to place cells) is separate from mechanism (enforcing it). Two invariants hold whatever the policy does: code that may be hostile is always behind a hardware boundary, and secret-holding cells never share an address space with other cells. Within those limits, the fused and sandbox rungs are performance features for trusted code. Their safety assumes the IR compiler is correct, which makes that compiler the most scrutinised component of the project. Since Phase 9 that means its back end only: the rustc frontend and the IR optimiser produce IR that is validated again, so a bug in them gives wrong answers inside a cell but cannot reach outside it. The trusted part is the validator, the register-allocation checker and instruction selection.
+Policy (where to place cells) is separate from mechanism (enforcing it). Two invariants hold whatever the policy does: code that may be hostile is always behind a hardware boundary, and secret-holding cells never share an address space with other cells. Within those limits, the fused and sandbox rungs are performance features for trusted code. Large data moves between cells by handing over the frame that holds it (the sender's capability moves to the receiver, as in Singularity's exchange heap) rather than by copying it or by sharing a writable page, which would invite time-of-check-to-time-of-use bugs and make rollback harder (decided 2026-12-14). Their safety assumes the IR compiler is correct, which makes that compiler the most scrutinised component of the project. Since Phase 9 that means its back end only: the rustc frontend and the IR optimiser produce IR that is validated again, so a bug in them gives wrong answers inside a cell but cannot reach outside it. The trusted part is the validator, the register-allocation checker and instruction selection. Checks in compiled code are never relaxed because a cell is trusted: placement may only change speed, so a bounds check is dropped only where the compiler proves it cannot fail (decided 2026-12-14).
 
 **Measured so far (Phase 4, QEMU TCG, so only the ratios matter).** A call between two native cells over IPC costs 30,000–49,000 cycles. A call between two IR cells on the sandbox rung costs 52,000–60,000 cycles today, because each sandboxed instance still blocks on its own substrate thread and the host's direct-call path is only about 3,000 of those cycles. The same call inside one IR cell costs 1,100–1,600 cycles, and inside one native cell about 10. So the "few ns" sandbox figure in the table is the target for a sandbox call that does not leave the host thread; it is not yet met, and the measured gap is mostly the unoptimised IR code (about 24,000 cycles for the server's handler).
 
@@ -75,6 +75,8 @@ A crashing component usually causes a hiccup of milliseconds, not a system crash
 - **External effects wait in an outbox.** Packets, DMA transfers and disk flushes are released only when a request commits, so replay happens before anything leaves the machine.
 - **Replayability is declared in the interface.** Each operation is marked replayable, idempotent (safe to repeat) or irreversible. Cells with irreversible operations never fuse; if one crashes mid-request, that request fails with an error instead of being replayed.
 - After recovery, the cell or group is demoted one rung.
+- **A request that keeps crashing is quarantined, not replayed until it gives up.** Replays are capped, and a request that crashes the same cell deterministically is refused from then on, with the cell demoted (decided 2026-12-14). Since Phase 10 the stub replays at most three times and then quarantines the request in that client; quarantine across clients and demotion for it are not built.
+- **Checkpoints copy only what changed.** A commit or rollback touches only pages dirtied since the last checkpoint, not the cell's whole state (decided 2026-12-14). This waits on the mixed-state fix: a blocked request can let a direct call run between its two halves, and a checkpoint taken then saves a mixture of both.
 
 The same per-cell state model allows live updates: a driver or file system can be replaced without rebooting.
 
@@ -88,6 +90,8 @@ The OS installs only what the machine needs, without becoming a unique, untestab
 - **Status after Phase 4.** Cells are written in ordinary Rust and lowered to the IR by our own rustc code-generation backend. The supervisor compiles IR to x86-64 at load time, then asks the substrate to mark the code executable (the VOUCH call, which only the holder of the code-signing capability can make). Console, ping and pinger already run either as native cells or as IR cells on the sandbox rung, chosen by a build switch, with no source changes. Compiled code is about 400–475 KiB per IR cell, because the compiler does no optimisation yet. Optimisation is deferred on purpose until placement, heaps and checkpoints work; each pass will arrive with its own translation validation.
 - **One shared IR, compiled locally.** Everyone receives the same tested IR, so testing and security updates stay universal. The OS lowers only the needed cells to native code tuned for the exact CPU. Re-optimisation from usage profiles happens at defined, versioned points, and the unprofiled build is always available.
 - **Status after Phase 9.** The compiler optimises: the rustc backend keeps scalars out of the shadow stack, an IR optimiser inlines, folds and removes dead code, and a register allocator (checked on every function) keeps locals in registers. Code shrank from 400–880 KiB to 155–223 KiB per cell, and the storage path runs in 44% fewer instructions in one cell. Lowering uses the CPU's own extensions (`popcnt`, `lzcnt`, `bmi1`) unless a build pins a profile. Compiled code is cached, each entry signed with an HMAC key held in the TPM.
+- **Planned compiler work (decided 2026-12-14).** (1) A fused group is lowered as one unit, so calls between its cells become direct calls or inlined code, with the transaction boundary only at the group's entry; when placement splits or re-forms the group, it is lowered again. (2) Bounds checks are hoisted out of loops or removed where range analysis proves the access in bounds. Guard pages that make checks unnecessary only work where a cell has an address space to itself, so they apply to the address-space rung, not the sandbox. (3) Capabilities and machine traits are resolved once at load, not in inner loops.
+- **One machine profile, probed at boot.** CPU extensions, protection keys and the IOMMU are probed once; lowering uses the CPU profile (Phase 9) and rungs the hardware lacks are left out of placement, so hot paths never branch on missing features. Real-hardware measurements are still missing; every number so far comes from QEMU.
 - **Reproducible.** Lowering is deterministic. A bug report carries the tuple (IR hash, compiler digest, CPU profile, optimisation profile), which reproduces exactly on another machine: built with the same compiler and pinned to the tuple, it produces byte-identical code (tested across two QEMU CPU models in Phase 9).
 - **Legacy drivers.** Closed-source or existing Linux drivers run in a driver VM on the most isolated rung, behind the IOMMU. They work but cannot weaken the system, which gives vendors an incentive to ship verified cells.
 
@@ -102,8 +106,11 @@ Work is scheduled by the deadline of the user action that caused it, and idle co
 - A click's 8 ms frame deadline follows the work to the GPU, and every cell schedules by it.
 - Background indexing carries a low-energy, no-deadline passport and runs only on efficiency cores when the system is idle.
 - End-to-end tracing comes for free: a slow click shows exactly where its time went.
+- Placement changes that are not urgent (moving or re-fusing cells, re-lowering code) wait until no frame or input deadline is close, so they never land inside a latency-critical window (decided 2026-12-14). Since Phase 10 input defers moves for 500 ms; frame deadlines do not yet, because nothing draws on a deadline.
 
 **Idle means near zero.** Cells are event-driven, not threads: an idle cell has no stack and no running thread. Its code pages can be dropped (reloadable from the native-code cache) and its state compressed. Services start on demand, and the UI uses a native toolkit rather than embedded web engines. The target is a graphical desktop idling in roughly 200–400 MB.
+
+Status after Phase 10: the substrate's timer runs only while a thread runs (tickless idle), and nothing in the desktop polls, so an untouched desktop in QEMU took one wakeup and no timer ticks in 10 seconds. Apps start on demand from the launcher. Energy budgets are CPU time charged across cells; a request that spends its budget becomes background work. Dropping idle cells' code pages and compressing their state are not built (measured: native code is about 0.5 MiB in all).
 
 ## Policy layer: ECS
 
@@ -127,7 +134,7 @@ The ECS model also gives:
 - **Automatic parallelism:** systems declare which components they read and write, so non-conflicting policy work runs across cores without hand-written locks (as Bevy does).
 - **Hot-swappable policy:** a reclaim or scheduler system can be replaced at runtime.
 
-ECS is kept out of single-object hot paths (syscall entry, interrupts, page faults, context switches) and out of the verified substrate, where its indirection and dynamic structure would cost speed and verifiability.
+ECS is kept out of single-object hot paths (syscall entry, interrupts, page faults, context switches) and out of the verified substrate, where its indirection and dynamic structure would cost speed and verifiability. Its systems should stay on bulk, uniform collections and avoid full scans as resident sets grow; they run serially until the substrate supports more than one CPU.
 
 ## Extensions
 
@@ -315,10 +322,10 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 
 **Kernel undo and recovery (Phases 3–5)**
 - The outbox is only the fused rung's strict "no effects inside a fused call" rule. There is no general outbox that holds a request's external effects until commit, so irreversible operations still fail with `RESTARTED` instead of replaying.
-- Mixed-state checkpoints: a blocking call inside a request releases the cell's lock, so a direct call can run between the two halves of a request, and the next commit checkpoints that mixed state.
+- Mixed-state checkpoints: a blocking call inside a request releases the cell's lock, so a direct call can run between the two halves of a request, and the next commit checkpoints that mixed state. This blocks dirty-only checkpoints.
 - Capabilities received and frames attached after the last commit survive a rollback.
 - A cell restarted from scratch (not resumed) attaches its shared frames to its servers again, and the servers refuse because the old mappings are still there. Found in Phase 8: a crash of the shell loops for this reason. Servers that crash in their first request now resume instead, but the re-attach problem itself is open.
-- No demotion or quarantine of a cell that keeps crashing on the same request (the stub gives up after 16 replays). Phase 9 made this concrete: a request that crashes a cell deterministically is replayed 16 times and crashes it 17 times, which is why the bug-report test's operation is marked irreversible.
+- Quarantine is per client since Phase 10: after a crash and three replays the stub fails the request with `QUARANTINED` and refuses to send it again (the bug-report test's request now crashes ping four times instead of 17). Another client can still send the same request, and a quarantine does not demote the server.
 - No checkpoints of device state.
 - Paged cells trust their pager with their whole address space, and their crashes stop at the pager instead of going to kernel undo.
 - A fault in the sandbox host's own code still restarts the whole sandbox.
@@ -338,8 +345,8 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 
 **Compiler and performance (after Phase 9)**
 - Translation validation covers register allocation only. Instruction selection and the other lowering steps rely on differential testing; the optimiser and the rustc frontend are outside the trusted base because their output is validated again, which bounds their bugs to wrong answers inside a cell.
-- Fused calls are still 1.43× one cell, not "close to monolithic". What remains is plumbing: the fused call goes through a function pointer (so it cannot be inlined), the message is built in memory, and the server's dispatcher is large. Devirtualising and inlining across the fused pair is the next step.
-- IR code is still about 10× slower than native in cycles on the storage path (QEMU TCG). Bounds checks on every access remain (no guard regions).
+- Fused calls are still 1.43× one cell, not "close to monolithic". What remains is plumbing: the fused call goes through a function pointer (so it cannot be inlined), the message is built in memory, and the server's dispatcher is large. Lowering the fused group as one unit is planned **(P10)**.
+- IR code is still about 10× slower than native in cycles on the storage path (QEMU TCG). Bounds checks on every access remain; removing the ones the compiler can prove is planned **(P10)**. Trust never relaxes them.
 - Usage profiles: the profile format has a hot-function list, but nothing collects one.
 - The native-code cache lives in init's memory. Storing it on disk needs a file system that holds files of a few hundred KiB (FLUIDFS0 stops at 64 KiB and moves 3,840 bytes per call) and the disk stack started before the sandbox **(P10)**. Until then the TPM signature protects nothing that init's memory does not.
 - The TPM driver lives in init (about 250 lines of trusted code). The key is symmetric (HMAC), which suits a per-machine cache but cannot prove anything to another machine. Without a TPM the key is per boot, from `rdrand` or, without that, the time stamp counter.
@@ -350,8 +357,8 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 
 **Substrate and verification**
 - One CPU only (O4). The ECS batch plan is proved but runs serially.
-- Interrupt remapping is off, MSI is not implemented, and AMD-Vi is missing.
-- init does not yet receive all free memory and the ACPI tables. The `Secret` mark (I7) is not implemented.
+- Interrupt remapping is off and AMD-Vi is missing. MSI works since Phase 10 (16 vectors, MSI-X entry 0 per device), but without remapping a device can send any vector it is programmed with.
+- init receives the largest free run of RAM since Phase 10, but not other runs or the ACPI tables, and the 52 MiB of boot memory (QEMU) is never reclaimed. The `Secret` mark (I7) is not implemented.
 - Full proofs of the substrate have not started (Kani harnesses only), and the IR semantics are not mechanised.
 
 ### Phase 9: Optimising compiler and per-machine builds
@@ -377,8 +384,19 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 - Compositor cell, native UI toolkit, input stack, audio.
 - Event-driven idle, dropping code pages of idle cells, on-demand services.
 - Energy budgets in passports.
+- From the optimisation review (2026-12-14), in this order: placement changes deferred away from frame and input deadlines; quarantine of requests that crash a cell deterministically, with capped replays; frames handed over between cells instead of copied (compositor buffers first, then the file system, block and pager paths); lowering a fused group as one unit; bounds checks removed where proven. Dirty-only checkpoints follow once the mixed-state checkpoint bug is fixed.
 
 **Done when:** a graphical desktop idles below 400 MB of RAM.
+
+**Status: done-when met (2026-12-14), in QEMU (TCG) only; the rest of the phase is in progress.**
+
+- **Desktop.** A compositor cell owns the display and draws windows with title bars, a pointer and a top bar with a launcher; windows are raised by clicking and moved by dragging. Two input driver cells (virtio keyboard and tablet, behind the IOMMU) use MSI-X, which the substrate now supports. Two apps, Notes (a text area) and Monitor (RAM in use and cells running), are cells that start on demand when their launcher button is clicked (about 0.6 ms each to start under QEMU). An app's window is its own heap pages, attached to the compositor; the compositor signals the app's notification when it has an event, so an idle app sleeps. The toolkit is about 230 lines: surfaces, a 5×7 font scaled by two, buttons and a text area.
+- **Idle.** The substrate's timer runs only while a thread runs. Test (`cargo xtask desktop`): the launcher is clicked through QMP, text typed with the virtio keyboard and checked, both apps open, then nothing for 10 seconds: 1 wakeup from idle and 0 timer ticks (the wakeup is the serial line delivering the next shell command).
+- **Memory.** With the desktop and both apps open, 22 MiB of usable RAM is in use (33 MiB before the two fixes below). Counting the substrate's image (7 MiB) and boot memory the substrate never reclaims (52 MiB), 81 MiB. `mem` in the shell prints where init's memory went, cell by cell. Two fixes came out of it: each cell's memory block is now sized to what it is given (it was a fixed 768 KiB, of which cells used about a third), and init's compiler heap grows on demand instead of taking 8 MiB up front. What is left: 15 MiB in cells' blocks (an 8 MiB block for the sandbox host and its IR cells, half of it used; 200–500 KiB per native cell, mostly its 64 KiB stack and 96 KiB of page tables) and about 5 MiB in init's heap. This is far below the 400 MB target, but the comparison is not like-for-like: there is no font rendering beyond a bitmap font, no images, no GPU, no audio and two tiny apps, and five IR cells sit compiled and dormant in the sandbox. Init now gets the largest free run of RAM (159 MiB of a 256 MiB guest) instead of a fixed 32 MiB.
+- **From the review, done:** placement changes wait for input to settle (the compositor reports input; a move asked for within 500 ms of it is deferred, and the test sees kv's promotion deferred during input and done afterwards), and capped replays with per-client quarantine (above, under kernel undo).
+- **Energy budgets.** A passport's energy budget is CPU time in nanoseconds, a stand-in until the substrate reads energy counters (RAPL on Intel). The substrate charges each thread's time in user mode to its current passport, and a reply hands what is left back to the caller, so one budget covers a request across cells. A request that has spent its budget is marked exhausted and keeps running, but only when nothing of its priority with budget left is ready. Test (`energy MS` in the shell, in the cells test): the same ping benchmark spent 17 ms of a 10 s budget, and ran out of a 1 ms budget and finished as background work. The thread that starts a budgeted request is not charged itself, because its current passport is the one it received, not the one it sends.
+- **Dropping idle code pages: measured, not built.** Native cells' code is 10–40 KiB each, about 0.5 MiB for all of them, so dropping it would save little. The memory that matters for idle cells is IR code compiled for cells that may move into the sandbox (about 1 MiB here) and each cell's 64 KiB stack. Compiling on demand from the cache, and stacks that grow on demand, are the better fixes.
+- **Not done yet in this phase:** audio; the remaining review items (frame handover, lowering a fused group as one unit, proven bounds-check removal). The desktop runs only in QEMU: the MacBook Pro needs the parked USB HID work first.
 
 ### Phase 11: Security hardening
 
@@ -397,6 +415,7 @@ In order of value and dependency: transactional system state, shadow policies, p
 - **Verification:** model-check substrate invariants from Phase 1; start full proofs once the substrate interface stops changing (after Phase 5); verify the IR semantics alongside Phase 4 onward.
 - **Testing:** fuzzers generated from the IDL, fault injection and differential testing in CI throughout.
 - **Security:** threat modelling at every phase, not only in Phase 11.
+- **Real hardware:** measure on real machines alongside QEMU as soon as the drivers allow, so optimisation targets real bottlenecks.
 - **Documentation:** keep this doc and the substrate specification current at the end of each phase.
 
 ## Risks and open problems
@@ -411,7 +430,9 @@ In order of value and dependency: transactional system state, shadow policies, p
 - **The ECS gives no parallelism yet.** The batch plan is proved, but every cell has one thread, so systems run one after another. Multicore (O4) comes first.
 - **Memory keys stop data accesses, not control-flow hijacks.** The memory-key rung assumes the compiled code's control flow is intact; a miscompile that corrupts a cell's own context, table or stack could still reach a `wrpkru`. ERIM-style gates and byte-sequence scanning are needed before the rung is relied on against hostile code, and there are only 15 keys.
 - **Fused cells share fate and an unoptimised call path.** A trap in a fused server rolls back its client's whole request, and debug output from a rolled-back request is not withdrawn. After the Phase 9 optimiser a fused call still costs about 3,800 instructions of plumbing, so the fused rung is about 1.4× one cell, not "close to monolithic".
-- **Splitting fused cells live** requires strict per-cell heaps and no cross-cell pointers. Theseus shows parts of this work; it is the riskiest runtime feature.
+- **Splitting fused cells live** requires strict per-cell heaps and no cross-cell pointers. Theseus shows parts of this work; it is the riskiest runtime feature. Lowering a fused group as one unit makes it harder: code inlined across the cells must be de-optimised (as HotSpot does) before the group can split, and a split in the middle of a request needs a safe point.
+- **The compositor sees every window.** It reads every app's surface and decides what is on screen, so it is trusted with what the user sees and types; a compromised compositor can spoof any window. Keeping it small, and a trusted path for prompts that does not go through it (Phase 11), are the mitigations.
+- **Handing frames over instead of copying** needs every interface that moves bulk data to transfer ownership, and kernel undo must know who owns a frame at each checkpoint.
 - **Irreversible side effects limit undo.** The outbox defers most of them, but some operations can only fail cleanly, not be replayed.
 - **Timing nondeterminism:** moving boundaries changes timing and can expose races. Request logs and deterministic replay mitigate this.
 - **Verification effort:** the substrate must stay tiny, and full proofs should start only once its interface is stable. seL4's proofs took on the order of 20 person-years.
@@ -442,6 +463,8 @@ The individual ingredients exist; their combination, centred on runtime-chosen b
 | Hardware capability pointers | CHERI, ARM Morello |
 | Verified compilation | CompCert, translation validation |
 | Checked register allocation | CompCert's validated register allocation (Rideau and Leroy), Cranelift's regalloc2 checker |
+| Ownership transfer instead of copying between isolated components | Singularity's exchange heap, seL4 and L4 grant/map |
+| De-optimising inlined code | HotSpot, V8 |
 | Per-machine native-code caches | Android ART ahead-of-time compilation on the device, .NET NGen |
 | Many isolated modules in one address space | Software fault isolation (Wahbe et al.), Native Client, WebAssembly runtimes such as Wasmtime and Lucet, RLBox |
 

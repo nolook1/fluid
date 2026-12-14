@@ -83,7 +83,7 @@ fn main() -> ! {
                 rt::println!("placement: {} crashed {} times in the sandbox: demoting it", e.name(), want.count);
             }
             match sys::call(cell::SUPERVISOR, placement::MOVE, [want.index as u64, want.to, 0, 0]) {
-                Ok(m) if m.words[0] == 0 => {}
+                Ok(m) if m.words[0] == 0 || m.words[0] == placement::refused::DEFERRED => {}
                 Ok(m) => rt::println!("placement: the supervisor refused to move {} (reason {})", e.name(), m.words[0]),
                 Err(err) => rt::println!("placement: move request failed: {err:?}"),
             }

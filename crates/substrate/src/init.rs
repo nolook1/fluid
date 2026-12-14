@@ -13,8 +13,9 @@ use substrate_core::cap::{self, Cap, FRAME_TRUSTED, ObjType, Rights};
 /// (see build.rs).
 const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 
-/// Untyped memory given to init (v0: one contiguous block).
-const INIT_MEMORY_PAGES: u64 = 8192; // 32 MiB
+/// Frames the substrate keeps for itself when it gives init the rest of
+/// memory (Phase 10; before, init got a fixed 32 MiB).
+const SUBSTRATE_RESERVE_PAGES: u64 = 1024; // 4 MiB
 const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts.
 const INIT_TABLE_PAGES: u64 = 128;
@@ -45,7 +46,10 @@ pub fn create() {
     put(t, init_slots::SELF_THREAD, thread);
     put(t, init_slots::SELF_SPACE, space);
     put(t, init_slots::SELF_CAP_TABLE, table);
-    put(t, init_slots::MEMORY, alloc(ObjType::Memory, INIT_MEMORY_PAGES));
+    // Untyped memory: the longest free run, less a reserve (a Memory
+    // object is one contiguous block).
+    let init_pages = mm::frames::largest_run().saturating_sub(SUBSTRATE_RESERVE_PAGES);
+    put(t, init_slots::MEMORY, alloc(ObjType::Memory, init_pages));
     put(t, init_slots::IO_PORTS, Cap { extra: 0x1_0000, ..Cap::new(ObjType::IoPorts, 0, Rights::ALL) });
     put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
     put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 46, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
@@ -132,7 +136,7 @@ pub fn create() {
     kprintln!(
         "init: {} image pages, {} MiB of memory, {} free slots from {}",
         slot - init_slots::IMAGE_FRAMES - INIT_STACK_PAGES - 1,
-        (INIT_MEMORY_PAGES * PAGE_SIZE) >> 20,
+        (init_pages * PAGE_SIZE) >> 20,
         object::table_slots(t) - slot + 1,
         slot
     );

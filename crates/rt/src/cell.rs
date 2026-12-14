@@ -16,6 +16,12 @@ pub const MAX_USES: u64 = 8;
 /// request, which is how the supervisor times recovery.
 pub const SUPERVISOR: u64 = 15;
 pub const READY: u64 = 0x2ead;
+/// To the supervisor, from a `launcher=yes` cell: start the
+/// `start=demand` cell named in `words[0]` (Phase 10).
+pub const LAUNCH: u64 = 0x1a0c;
+/// To the supervisor: memory use (`words[0]`: 0 RAM in use, 1 total RAM,
+/// 2 cells running).
+pub const MEMINFO: u64 = 0x3e3f;
 /// Present only in cells whose manifest says `checkpoint=yes`: the server
 /// loop calls [`COMMIT`] on it after each request, before replying. The
 /// supervisor then makes the cell's current memory and registers its

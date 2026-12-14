@@ -103,6 +103,20 @@ impl<'a> FrameBitmap<'a> {
         None
     }
 
+    /// Length of the longest run of free frames.
+    pub fn largest_run(&self) -> u64 {
+        let (mut best, mut run) = (0, 0);
+        for f in 0..self.frames {
+            if self.is_free(f) {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        best
+    }
+
     /// Takes `count` consecutive free frames, lowest address first.
     pub fn alloc_range(&mut self, count: u64) -> Option<FrameNumber> {
         if count == 0 || count > self.free {

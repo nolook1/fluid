@@ -231,6 +231,27 @@ pub fn irq_create(ctl: u64, line: u64, isa: bool, table: u64, index: u64) -> Res
     check(raw(sys::IRQ_CREATE, [ctl, line, isa as u64, table, index, 0]).0)
 }
 
+/// A message-signalled interrupt (MSI / MSI-X). The driver programs its
+/// device with [`msi_target`].
+pub fn irq_create_msi(ctl: u64, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::IRQ_CREATE, [ctl, 0, 2, table, index, 0]).0)
+}
+
+/// The MSI address and data for an MSI interrupt capability.
+pub fn msi_target(irq: u64) -> Result<(u64, u64), Error> {
+    let (rax, r) = raw(sys::IDENTIFY, [irq, 0, 0, 0, 0, 0]);
+    check(rax)?;
+    if r[3] == 0 { Err(Error::InvalidArgument) } else { Ok((r[3], r[4])) }
+}
+
+/// RAM use, from a `Memory` capability: (its size in bytes, bytes carved
+/// out of it, frames the substrate manages, frames still free there).
+pub fn memory_usage(mem: u64) -> Result<(u64, u64, u64, u64), Error> {
+    let (rax, r) = raw(sys::IDENTIFY, [mem, 0, 0, 0, 0, 0]);
+    check(rax)?;
+    Ok((r[3], r[4], r[5] >> 32, r[5] & 0xffff_ffff))
+}
+
 pub fn irq_bind(irq: u64, notification: u64) -> Result<(), Error> {
     check(raw(sys::IRQ_BIND, [irq, notification, 0, 0, 0, 0]).0)
 }
@@ -282,6 +303,19 @@ pub fn thread_write_registers(t: u64, r: &Registers) -> Result<(), Error> {
 /// stub then replays or fails it).
 pub fn thread_abandon_reply(t: u64) -> Result<(), Error> {
     check(raw(sys::THREAD_ABANDON_REPLY, [t, 0, 0, 0, 0, 0]).0)
+}
+
+/// `(timer ticks, wakeups from idle)` since boot.
+pub fn idle_counters() -> (u64, u64) {
+    let r = raw(sys::TSC_KHZ, [1, 0, 0, 0, 0, 0]).1;
+    (r[0], r[1])
+}
+
+/// `(energy budget left, flags)` of the request the last reply to this
+/// thread answered (Phase 10; see `substrate_core::passport`).
+pub fn last_reply_budget() -> (u64, u64) {
+    let r = raw(sys::TSC_KHZ, [2, 0, 0, 0, 0, 0]).1;
+    (r[0], r[1])
 }
 
 /// Time-stamp counter frequency in kHz, as the substrate calibrated it.

@@ -84,6 +84,9 @@ pub mod err {
     pub const EXISTS: u64 = 0x106;
     /// The server restarted while handling an irreversible request.
     pub const RESTARTED: u64 = 0x107;
+    /// The request crashed its server on every try and is no longer sent
+    /// (Phase 10, quarantine).
+    pub const QUARANTINED: u64 = 0x108;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);
@@ -94,8 +97,34 @@ pub fn replayed() -> u64 {
     REPLAYED.load(Ordering::Relaxed)
 }
 
-/// How often one request is re-sent before giving up.
-const MAX_REPLAYS: u32 = 16;
+/// How often one request is re-sent before giving up. A request that
+/// crashes its server on the first try and on every replay is treated as
+/// the cause, not a victim: it is quarantined.
+const MAX_REPLAYS: u32 = 3;
+
+/// Requests quarantined by this cell, as hashes of (endpoint, label,
+/// arguments): the most recent [`QUARANTINE_SLOTS`], 0 for none.
+const QUARANTINE_SLOTS: usize = 8;
+static QUARANTINE: [AtomicU64; QUARANTINE_SLOTS] = [const { AtomicU64::new(0) }; QUARANTINE_SLOTS];
+static QUARANTINED: AtomicU64 = AtomicU64::new(0);
+
+/// FNV-1a over the request, never 0.
+fn request_hash(ep: u64, label: u64, args: &[u64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in [ep, label].iter().chain(args) {
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | 1
+}
+
+fn quarantined(h: u64) -> bool {
+    QUARANTINE.iter().any(|q| q.load(Ordering::Relaxed) == h)
+}
+
+fn quarantine(h: u64) {
+    let n = QUARANTINED.fetch_add(1, Ordering::Relaxed) as usize;
+    QUARANTINE[n % QUARANTINE_SLOTS].store(h, Ordering::Relaxed);
+}
 
 /// The badge of the client whose request is being served.
 pub fn badge() -> u64 {
@@ -134,11 +163,18 @@ fn fused_call(ep: u64, label: u64, args: &[u64]) -> Option<Result<u64, u64>> {
 
 #[inline(never)]
 fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
+    let hash = request_hash(ep, label, args);
+    if quarantined(hash) {
+        return Err(err::QUARANTINED);
+    }
     let mut tries = 0;
+    // Server restarts during this request, in a row.
+    let mut crashes = 0;
     loop {
         match ipc::call(ep, label, args, &[]) {
             Err(Error::NoReply) if replay != Replay::Irreversible && tries < MAX_REPLAYS => {
                 tries += 1;
+                crashes += 1;
                 REPLAYED.fetch_add(1, Ordering::Relaxed);
                 if attached != 0 {
                     let _ = attach(ep, attached);
@@ -148,7 +184,15 @@ fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay
                 if attached != 0 {
                     let _ = attach(ep, attached);
                 }
-                return Err(err::RESTARTED);
+                if replay == Replay::Irreversible {
+                    return Err(err::RESTARTED);
+                }
+                quarantine(hash);
+                crate::println!(
+                    "rt: request {label:#x} crashed its server {} times in a row; quarantined",
+                    crashes + 1
+                );
+                return Err(err::QUARANTINED);
             }
             r => match reply(r) {
                 // The server was restarted between requests and lost the

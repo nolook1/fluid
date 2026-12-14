@@ -204,6 +204,12 @@ pub struct Tcb {
     /// The passport of the request this thread is working on (see
     /// `substrate_core::passport`); zero when none.
     pub passport: substrate_core::abi::Passport,
+    /// TSC when the thread last entered user mode, for charging its
+    /// running time to its passport's energy budget (Phase 10).
+    pub ran_since: u64,
+    /// The energy budget left and the flags of the request the last reply
+    /// to this thread answered (Phase 10; `TSC_KHZ` with 2 reads them).
+    pub last_reply: (u64, u64),
 }
 
 /// Slot reference of a thread's embedded IPC-buffer slot.

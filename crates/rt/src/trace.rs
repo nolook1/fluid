@@ -19,7 +19,7 @@ use crate::abi::Passport;
 use crate::{ipc, sys};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub use substrate_core::passport::TRACE;
+pub use substrate_core::passport::{EXHAUSTED, TRACE};
 
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
 

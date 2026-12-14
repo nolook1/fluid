@@ -18,13 +18,17 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use rt::sys::{self, init_slots as slots, kind, perm};
 
 const BASE: u64 = 0x2000_0000;
-/// 8 MiB: compiling one cell peaks at about 2.5 MiB (measured on the
-/// Phase 4 cells), and a bump allocator wastes some of what it frees.
+/// At most 8 MiB: compiling one cell peaks at about 2.5 MiB (measured on
+/// the Phase 4 cells), and a bump allocator wastes some of what it frees.
+/// Pages are mapped as the carved top first reaches them (Phase 10), so
+/// init holds its high-water mark, not the maximum.
 pub const PAGES: u64 = 2048;
 
 struct Bump {
     /// End of the mapped heap (0 until `init`).
     end: AtomicU64,
+    /// Slot of the frame for heap page 0; page `i` is in slot `first + i`.
+    first: AtomicU64,
     /// Top of the carved part of the heap.
     next: AtomicU64,
     live: AtomicU64,
@@ -55,6 +59,7 @@ fn large_size(l: Layout) -> u64 {
 #[global_allocator]
 static HEAP: Bump = Bump {
     end: AtomicU64::new(0),
+    first: AtomicU64::new(0),
     next: AtomicU64::new(BASE),
     live: AtomicU64::new(0),
     free: [const { AtomicU64::new(0) }; CLASSES],
@@ -66,14 +71,16 @@ pub fn init(s: &mut Slots) -> Result<(), &'static str> {
     if HEAP.end.load(Relaxed) != 0 {
         return Ok(());
     }
-    for i in 0..PAGES {
-        let f = s.take();
-        sys::retype(slots::MEMORY, kind::FRAME, 1, slots::SELF_CAP_TABLE, f)
-            .map_err(|_| "out of memory for the heap")?;
-        sys::map(slots::SELF_SPACE, f, BASE + i * 4096, perm::READ | perm::WRITE).map_err(|_| "cannot map the heap")?;
-    }
-    HEAP.end.store(BASE + PAGES * 4096, Relaxed);
-    Ok(())
+    // Slots for every page, filled as the heap grows.
+    HEAP.first.store(s.0, Relaxed);
+    s.0 += PAGES;
+    HEAP.end.store(BASE, Relaxed);
+    if HEAP.grow(BASE + 4096) { Ok(()) } else { Err("out of memory for the heap") }
+}
+
+/// Bytes of heap mapped so far (its high-water mark).
+pub fn mapped() -> u64 {
+    HEAP.end.load(Relaxed).saturating_sub(BASE)
 }
 
 /// The two words of a free large block.
@@ -86,10 +93,29 @@ unsafe fn node(at: u64) -> &'static mut [u64; 2] {
 }
 
 impl Bump {
+    /// Maps heap pages until the heap reaches `to`; false if it cannot.
+    fn grow(&self, to: u64) -> bool {
+        while self.end.load(Relaxed) < to {
+            let end = self.end.load(Relaxed);
+            let i = (end - BASE) / 4096;
+            if i >= PAGES {
+                return false;
+            }
+            let f = self.first.load(Relaxed) + i;
+            if sys::retype(slots::MEMORY, kind::FRAME, 1, slots::SELF_CAP_TABLE, f).is_err()
+                || sys::map(slots::SELF_SPACE, f, end, perm::READ | perm::WRITE).is_err()
+            {
+                return false;
+            }
+            self.end.store(end + 4096, Relaxed);
+        }
+        true
+    }
+
     fn carve(&self, size: u64, align: u64) -> *mut u8 {
         let at = self.next.load(Relaxed).next_multiple_of(align);
         let end = at + size;
-        if end > self.end.load(Relaxed) {
+        if end > self.end.load(Relaxed) && !self.grow(end) {
             return core::ptr::null_mut();
         }
         if at > self.next.load(Relaxed) {
@@ -251,7 +277,7 @@ unsafe impl GlobalAlloc for Bump {
                 return ptr;
             }
             // At the top of the carved heap: grow in place.
-            if at + old == self.next.load(Relaxed) && at + new <= self.end.load(Relaxed) {
+            if at + old == self.next.load(Relaxed) && (at + new <= self.end.load(Relaxed) || self.grow(at + new)) {
                 self.next.store(at + new, Relaxed);
                 return ptr;
             }

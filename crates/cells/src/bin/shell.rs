@@ -6,8 +6,9 @@
 
 use cells::Shared;
 use interfaces::{
-    Bench, BenchClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient,
-    Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient, pager,
+    Bench, BenchClient, Compositor, CompositorClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA,
+    FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient,
+    pager,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
@@ -130,6 +131,57 @@ impl Shell {
         self.out(b" display\n");
     }
 
+    /// Timer ticks and wakeups from idle since boot, with the time, so
+    /// two readings give the idle wakeup rate.
+    fn wakeups(&mut self) {
+        let (ticks, woke) = rt::sys::idle_counters();
+        let ms = rt::sys::rdtsc() / rt::sys::tsc_khz().max(1);
+        self.out(b"wakeups: ");
+        self.number(ticks);
+        self.out(b" timer ticks, ");
+        self.number(woke);
+        self.out(b" wakeups from idle, at ");
+        self.number(ms);
+        self.out(b" ms\n");
+    }
+
+    /// Runs a ping benchmark (through pinger and ping) as a request with
+    /// an energy budget of `ms` milliseconds of CPU time, and reports what
+    /// the request spent across both cells (Phase 10).
+    fn energy(&mut self, ms: u64) {
+        let budget = ms * 1_000_000;
+        rt::ipc::set_passport(rt::abi::Passport { energy_budget: budget, ..Default::default() });
+        let t0 = rt::sys::rdtsc();
+        let r = BenchClient::new(USES + 5).remote(2000);
+        let wall_us = (rt::sys::rdtsc() - t0) * 1000 / rt::sys::tsc_khz().max(1);
+        rt::ipc::set_passport(rt::abi::Passport::default());
+        let (left, flags) = rt::sys::last_reply_budget();
+        if r.is_err() {
+            self.out(b"energy: the benchmark failed\n");
+            return;
+        }
+        self.out(b"energy: budget ");
+        self.number(ms * 1000);
+        self.out(b" us; ");
+        if flags & rt::trace::EXHAUSTED != 0 {
+            self.out(b"spent, the rest ran as background work; ");
+        } else {
+            self.number((budget - left) / 1000);
+            self.out(b" us spent; ");
+        }
+        self.number(wall_us);
+        self.out(b" us wall-clock\n");
+    }
+
+    /// Starts the graphical desktop, if the display is a compositor.
+    fn desktop(&mut self) {
+        let mut c = CompositorClient::new(self.display.ep);
+        match c.desktop() {
+            Ok(_) => self.out(b"desktop: started; the launcher is on the top bar\n"),
+            Err(_) => self.out(b"desktop: the display has no desktop\n"),
+        }
+    }
+
     /// Writes `n` files of different sizes, reads each back and checks it,
     /// then removes them. Any failure the file system reports, or any
     /// wrong byte, is printed; a clean run prints one summary line.
@@ -248,7 +300,11 @@ impl Shell {
                 Err(e) => {
                     self.out(b"bench check: the ping cell failed on ");
                     self.number(x);
-                    self.out(if e == err::RESTARTED { b" and was restarted\n" } else { b"\n" });
+                    self.out(match e {
+                        err::RESTARTED => b" and was restarted\n",
+                        err::QUARANTINED => b" on every try; the request is quarantined\n",
+                        _ => b"\n",
+                    });
                     return;
                 }
             }
@@ -371,7 +427,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -425,6 +481,15 @@ impl Shell {
             }
             b"net" => self.arp(),
             b"fb" => self.fb(),
+            b"desktop" => self.desktop(),
+            b"wakeups" => self.wakeups(),
+            b"energy" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.energy(n.clamp(1, 60_000));
+            }
+            b"mem" => {
+                let _ = rt::sys::call(rt::cell::SUPERVISOR, rt::cell::MEMINFO, [4, 0, 0, 0]);
+            }
             b"kvtest" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.kvtest(n.clamp(1, 200));

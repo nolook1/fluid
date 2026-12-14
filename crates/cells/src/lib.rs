@@ -3,7 +3,10 @@
 
 #![no_std]
 
+pub mod input;
+pub mod ui;
 pub mod virtio;
+pub mod window;
 
 /// Fault injection for kernel-undo tests: with the `inject-faults`
 /// feature, crashes the cell at `point` with probability 1 in `rate`,
