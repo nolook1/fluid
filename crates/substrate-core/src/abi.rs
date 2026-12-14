@@ -155,6 +155,16 @@ pub mod perm {
     pub const READ: u64 = 1;
     pub const WRITE: u64 = 2;
     pub const EXECUTE: u64 = 4;
+    /// Bits 8..=11: the page's protection key (memory-key rung). Key 0 is
+    /// every page's default; a nonzero key needs protection keys on the
+    /// CPU (`NotSupported` otherwise). User code sees whether they are on
+    /// in CPUID leaf 7, ECX bit 4 (OSPKE), and sets which keys it may use
+    /// with `wrpkru`; the substrate keeps each thread's PKRU.
+    pub const KEY_SHIFT: u64 = 8;
+    pub const KEY_MASK: u64 = 0xf << KEY_SHIFT;
+    pub const fn key(k: u64) -> u64 {
+        (k & 0xf) << KEY_SHIFT
+    }
 }
 
 /// Object kinds for `RETYPE` (values of `cap::ObjType`).

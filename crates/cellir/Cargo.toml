@@ -9,6 +9,13 @@ publish.workspace = true
 [lib]
 bench = false
 
+[features]
+# Test builds only: a planted compiler bug. The import `fluid_poke(addr,
+# value)` compiles to a store at `addr` with no bounds check, which is
+# what a miscompiled access looks like. The memory-key test uses it to
+# show the protection keys stopping a store the compiler let through.
+planted-bug = []
+
 [dev-dependencies]
 # Only for checking that the sandbox host's copy of the context layout
 # matches the compiler's.

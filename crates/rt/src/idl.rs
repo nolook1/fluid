@@ -322,6 +322,10 @@ pub fn serve(
             unsafe {
                 if (&raw const RESUME_SP).read() == 0 {
                     (&raw mut RESUME_SP).write(at & !15);
+                    // Into the checkpoint now: a crash in the very first
+                    // request must find the loop resumable, not start the
+                    // cell from scratch (which attaches its frames again).
+                    commit();
                 }
             }
         }

@@ -473,6 +473,7 @@ impl Shell {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.reclaim(if n == 0 { 200 } else { n.min(10_000) });
             }
+            b"keytest" => keytest(self, trim(rest)),
             b"halt" => {
                 self.out(b"halting\n");
                 return false;
@@ -480,6 +481,31 @@ impl Shell {
             _ => self.outs(&[cmd, b": unknown command (try help)\n"]),
         }
         true
+    }
+}
+
+/// `keytest host` has the store cell make a stray store into the sandbox
+/// host's part of a cell record; `keytest cells` into the memory of each
+/// cell in the sandbox in turn (its own included, which is allowed). With
+/// memory keys each stray store faults; the store cell alone is stopped and
+/// rolled back, and the call fails. Without keys (or without the planted
+/// bug) the stores are not stopped (or not made).
+fn keytest(sh: &mut Shell, what: &[u8]) {
+    use rt::sandbox;
+    let mut st = StoreClient::new(USES + 7);
+    let targets: &[u64] = if what == b"host" {
+        &[sandbox::info(0) + 4096]
+    } else {
+        &[sandbox::memory(0) + 16, sandbox::memory(1) + 16, sandbox::memory(2) + 16, sandbox::memory(3) + 16]
+    };
+    for &t in targets {
+        sh.out(b"keytest: stray store at ");
+        sh.number(t);
+        sh.out(match st.stray(t) {
+            Ok(_) => b": went through\n",
+            Err(e) if e == rt::idl::err::UNSUPPORTED => b": no planted bug in this build\n",
+            Err(_) => b": stopped, the store cell was recovered\n",
+        });
     }
 }
 

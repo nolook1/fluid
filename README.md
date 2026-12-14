@@ -97,14 +97,17 @@ write-backs, no page contents lost. The placement policy is now ECS
 systems too, and replays its own journal to check its decisions are
 deterministic. See `spec/cells.md` §7.
 
-**Phase 8 (fused and memory-key rungs): in progress.** The fused rung
-works: two IR cells in the sandbox (`store` over `ramdisk`) are compiled
-so the client calls the server directly, and they commit and roll back
-as one. `cargo xtask fused` measures the storage path on each rung (fused
-is 1.63× one cell in instructions, 3.5× faster than the sandbox rung; the
-rest waits on the Phase 9 optimiser) and crashes the ramdisk inside fused
-calls (every crash rolls back the group, no key is lost). See
-`spec/cells.md` §8. The memory-key rung is next.
+**Phase 8 (fused and memory-key rungs): done.** The fused rung: two IR
+cells in the sandbox (`store` over `ramdisk`) are compiled so the client
+calls the server directly, and they commit and roll back as one. `cargo
+xtask fused` measures the storage path on each rung (fused is 1.63× one
+cell in instructions, 3.5× faster than the sandbox rung; the rest waits on
+the Phase 9 optimiser) and crashes the ramdisk inside fused calls (every
+crash rolls back the group, no key is lost). The memory-key rung: on CPUs
+with protection keys each sandboxed cell gets its own key, and `cargo
+xtask keys` shows a planted compiler bug's stray stores into the host and
+other cells being stopped, with only the offending cell rolled back (11%
+more instructions on the sandbox path). See `spec/cells.md` §8 and §9.
 
 | Path | What |
 | --- | --- |

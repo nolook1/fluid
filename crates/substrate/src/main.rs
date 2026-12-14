@@ -85,6 +85,7 @@ fn kmain(info: &BootInfo) -> ! {
     irq::init(info);
     iommu::init(dmar);
     apic::start_timer(timer::PERIOD_MS);
+    kprintln!("pku: {}", if arch::enable_pku() { "protection keys on" } else { "absent (no memory-key rung)" });
     kprintln!(
         "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms; TSC {} MHz ({})",
         mm::frames::free_count(),

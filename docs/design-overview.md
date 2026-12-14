@@ -1,0 +1,435 @@
+<!-- A copy of the project's design document ("Fluid-boundary kernel design overview"), kept with the code; the project file is the source of truth. -->
+# Fluid-boundary kernel: design overview
+
+Dec 14, 2026 · @Sebastian
+
+## Summary
+
+The fluid-boundary kernel treats the isolation boundary between OS components as a runtime decision, not a fixed architecture. Monolithic, hybrid and microkernel designs each pick one boundary setting at design time; this design picks it per component, and changes it while the system runs, based on trust, traffic and behaviour.
+
+The result aims to run like a monolithic kernel on hot paths, isolate like a microkernel wherever trust is low, recover from component crashes without a reboot, and idle at a few hundred MB of RAM. It is written in Rust on a tiny verified core, compiles itself to each machine from one shared intermediate representation, and structures its policy code as an entity-component system (ECS).
+
+## The problem
+
+Every mainstream kernel trades speed against isolation once, for everything.
+
+| Design | Examples | Strength | Weakness |
+| --- | --- | --- | --- |
+| Monolithic | Linux | Fast: components call each other directly | One buggy driver can crash or compromise the whole system |
+| Hybrid | Windows NT, macOS XNU | Some isolation (user-mode drivers, DriverKit, VBS) | In practice mostly monolithic; isolation was traded away for speed |
+| Microkernel | seL4, QNX, MINIX 3, Zircon | Crashing drivers restart; tiny verifiable core | Every request crosses process boundaries, which costs performance |
+
+On top of the kernel, desktop OSes idle at roughly 2–4 GB of RAM. Much of that is cache (harmless), but much is always-on services, telemetry, web-engine UI and assistant features that run whether or not they are used. Install sizes are also inflated by drivers for hardware the machine will never have.
+
+## Language: Rust, with minimal assembly
+
+The OS is written in Rust, with a few hundred lines of assembly for boot entry, interrupt stubs and context switching.
+
+- **No runtime or garbage collector.** Code compiles to bare metal with predictable memory use, like C.
+- **Memory safety at compile time.** Memory-safety bugs make up roughly 70% of serious security flaws in large C/C++ codebases (Microsoft, Google Chrome). Rust's ownership model eliminates most of them at no runtime cost.
+- **Explicit `unsafe`.** Page tables, MMIO and hardware access are fenced into small auditable blocks.
+- **Not a security boundary on its own.** rustc has had soundness bugs, and Spectre ignores type safety. Rust makes trusted code reliable; isolation from code that may be hostile always comes from the sandbox IR or from hardware.
+
+C was the alternative: simpler and more portable, but it offers no help with the bug class that matters most in a kernel.
+
+## Kernel structure: substrate, cells and the isolation ladder
+
+A tiny verified substrate enforces boundaries; everything else is a cell whose boundary is chosen at runtime.
+
+&#91;embedded content: isolation ladder · 5 rungs over one verified substrate\]
+
+Every cell runs on the same substrate; only the rung between cells changes, moving left as trust and traffic grow and right after faults or threats.
+
+**Substrate.** The only privileged code: memory, capabilities, interrupts, boundary enforcement and fault recovery. Kept small enough (seL4 is about 10,000 lines) to be formally verified. It holds no drivers, file system or scheduling policy.
+
+**Cells.** Every driver, file system, network stack, compositor and policy module is a cell: safe Rust shipped as a verified intermediate representation (IR), with a manifest of the capabilities it needs. Cells talk through typed interfaces, and their code does not know whether a call becomes a direct function call or a cross-boundary message.
+
+**The isolation ladder.** For each pair of communicating cells the substrate picks a rung:
+
+| Rung | Mechanism | Relative cost per call | Who gets it |
+| --- | --- | --- | --- |
+| Fused | Compiled and inlined together; recovered as one group | \~0, monolithic speed | Trusted, replayable, secret-free cells on hot paths |
+| Sandbox | Shared address space; isolation enforced by the cell IR (bounds-checked, memory-safe by construction) | A few ns | First-party, audited, secret-free cells |
+| Memory-key isolated | Hardware protection keys (Intel PKS, ARM POE) | Tens of cycles | Cells with some unsafe code; the minimum for third-party code |
+| Address-space isolated | Separate process + IOMMU | Hundreds of cycles | Unverified, faulting or secret-holding cells |
+| VM isolated | Tiny VM, possibly its own core | Highest | Closed-source vendor and legacy drivers |
+
+**Why runtime placement.** The right boundary depends on facts only known at runtime:
+
+- **Trust:** verified cells may fuse; unverified binaries never go above the address-space rung.
+- **Traffic:** hot paths between trusted cells (NVMe → block layer → file system) are fused.
+- **Faults:** a cell that crashes or misbehaves is demoted to stronger isolation.
+- **Threat context:** an unknown USB device or untrusted network pushes exposed cells to stronger isolation.
+- **Secrets:** cells holding keys stay isolated with cache flushes, to resist Spectre-style side channels.
+
+Policy (where to place cells) is separate from mechanism (enforcing it). Two invariants hold whatever the policy does: code that may be hostile is always behind a hardware boundary, and secret-holding cells never share an address space with other cells. Within those limits, the fused and sandbox rungs are performance features for trusted code. Their safety assumes the IR compiler is correct, which makes that compiler the most scrutinised component of the project.
+
+**Measured so far (Phase 4, QEMU TCG, so only the ratios matter).** A call between two native cells over IPC costs 30,000–49,000 cycles. A call between two IR cells on the sandbox rung costs 52,000–60,000 cycles today, because each sandboxed instance still blocks on its own substrate thread and the host's direct-call path is only about 3,000 of those cycles. The same call inside one IR cell costs 1,100–1,600 cycles, and inside one native cell about 10. So the "few ns" sandbox figure in the table is the target for a sandbox call that does not leave the host thread; it is not yet met, and the measured gap is mostly the unoptimised IR code (about 24,000 cycles for the server's handler).
+
+## Reliability: kernel undo
+
+A crashing component usually causes a hiccup of milliseconds, not a system crash. Recovery is invisible to applications for cells whose requests are replayable.
+
+- Each cell keeps its state in its own heap, with cheap copy-on-write checkpoints and a log of in-flight requests.
+- **The recovery unit is the fused group.** A panic inside fused code can leave the caller's state half-updated, so the whole group is rolled back together, from a transaction boundary at the group's entry.
+- **External effects wait in an outbox.** Packets, DMA transfers and disk flushes are released only when a request commits, so replay happens before anything leaves the machine.
+- **Replayability is declared in the interface.** Each operation is marked replayable, idempotent (safe to repeat) or irreversible. Cells with irreversible operations never fuse; if one crashes mid-request, that request fails with an error instead of being replayed.
+- After recovery, the cell or group is demoted one rung.
+
+The same per-cell state model allows live updates: a driver or file system can be replaced without rebooting.
+
+## Drivers and per-machine compilation
+
+The OS installs only what the machine needs, without becoming a unique, untestable build.
+
+- **Hardware-aware install.** The installer detects the hardware and installs only the matching driver cells, plus a small always-present fallback set: UEFI framebuffer display, NVMe/AHCI storage, USB HID input, USB/Bluetooth audio and USB networking.
+- **Live detection.** Hardware changes are detected live, not only at reboot, covering docks, dongles, USB Wi-Fi and eGPUs. Generic class drivers keep a new device working immediately; the user is asked whether to download its vendor driver.
+- **An in-house cell IR.** A small typed IR with formal semantics, memory-safe by construction. Its compiler starts non-optimising and gains each optimisation only together with translation validation for that pass.
+- **Status after Phase 4.** Cells are written in ordinary Rust and lowered to the IR by our own rustc code-generation backend. The supervisor compiles IR to x86-64 at load time, then asks the substrate to mark the code executable (the VOUCH call, which only the holder of the code-signing capability can make). Console, ping and pinger already run either as native cells or as IR cells on the sandbox rung, chosen by a build switch, with no source changes. Compiled code is about 400–475 KiB per IR cell, because the compiler does no optimisation yet. Optimisation is deferred on purpose until placement, heaps and checkpoints work; each pass will arrive with its own translation validation.
+- **One shared IR, compiled locally.** Everyone receives the same tested IR, so testing and security updates stay universal. The OS lowers only the needed cells to native code tuned for the exact CPU. Re-optimisation from usage profiles happens at defined, versioned points, and the unprofiled build is always available.
+- **Reproducible.** Lowering is deterministic. A bug report carries (IR version, compiler version, hardware profile, optimisation-profile hash), which reproduces exactly on a developer's machine.
+- **Legacy drivers.** Closed-source or existing Linux drivers run in a driver VM on the most isolated rung, behind the IOMMU. They work but cannot weaken the system, which gives vendors an incentive to ship verified cells.
+
+This reduces install size and attack surface. It does not reduce RAM, since modern kernels already load only drivers for present hardware.
+
+## Scheduling and idle cost
+
+Work is scheduled by the deadline of the user action that caused it, and idle components cost almost nothing.
+
+**Request passports.** Every request carries a passport: deadline, energy budget, capabilities and trace ID. It travels across every cell the work touches.
+
+- A click's 8 ms frame deadline follows the work to the GPU, and every cell schedules by it.
+- Background indexing carries a low-energy, no-deadline passport and runs only on efficiency cores when the system is idle.
+- End-to-end tracing comes for free: a slow click shows exactly where its time went.
+
+**Idle means near zero.** Cells are event-driven, not threads: an idle cell has no stack and no running thread. Its code pages can be dropped (reloadable from the native-code cache) and its state compressed. Services start on demand, and the UI uses a native toolkit rather than embedded web engines. The target is a graphical desktop idling in roughly 200–400 MB.
+
+## Policy layer: ECS
+
+Everything above the substrate is structured as an entity-component system, giving one uniform model for OS policy and real speedups where the OS manages millions of similar objects.
+
+Entities include cells, tasks, physical pages, connections, files, devices and windows. Components hold their data in packed arrays; systems are policy functions that query and update them.
+
+| Area | Entities → components | Benefit |
+| --- | --- | --- |
+| Memory management | Pages → access bits, age, dirty, refcount | Faster reclaim sweeps over millions of pages; less stutter under memory pressure |
+| Networking | Packets, connections → headers, timers, congestion state | Batch processing per stage, as in FD.io VPP |
+| File system | Files → type, tags, owner, hash, last opened | Built-in instant queries; no separate indexing service |
+| Compositor | Windows, layers → transform, opacity, damage | Cache-friendly layout and hit-testing; smoother frames under load |
+| Cell placement | Cells → rung, trust, traffic, fault history | Placement policy is one query-driven system |
+| Scheduling, devices, power | Tasks, devices → passport, power state, IOMMU mappings | Uniform, extensible policy code |
+
+The ECS model also gives:
+
+- **Cheap snapshots** of packed component tables, powering kernel undo, fast hibernate and process migration.
+- **Deterministic replay** of policy systems for debugging.
+- **Automatic parallelism:** systems declare which components they read and write, so non-conflicting policy work runs across cores without hand-written locks (as Bevy does).
+- **Hot-swappable policy:** a reclaim or scheduler system can be replaced at runtime.
+
+ECS is kept out of single-object hot paths (syscall entry, interrupts, page faults, context switches) and out of the verified substrate, where its indirection and dynamic structure would cost speed and verifiability.
+
+## Extensions
+
+Eight additions reuse the core mechanisms (checkpoints, ECS, typed cells, passports, replay); none needs a new core mechanism.
+
+| Extension | What it does | Builds on |
+| --- | --- | --- |
+| Transactional system | Installs, driver changes, settings and updates are atomic transactions, rolled back instantly while running | Cell checkpoints, ECS snapshots |
+| Persistent resume | The OS snapshots itself to disk in the background; power-on restores the last snapshot in about a second, and power loss costs seconds of work | Snapshots, per-machine native-code cache |
+| Accelerator and remote placement | The same IR is lowered to SmartNIC/DPU, GPU or NPU; a remote rung lets running apps migrate between devices or borrow a remote GPU | Fluid boundary, location-independent typed interfaces |
+| Shadow policies | New scheduling or reclaim policies are replayed against recorded traces of the user's real workload and adopted only if they measurably win | Deterministic replay, hot-swappable ECS systems |
+| No ambient authority | Apps start with zero access; permissions are expiring, revocable capabilities granted by user actions (a file picker grants one file) | Capabilities as ECS components, threat-context placement |
+| Real-time partitions | Guaranteed CPU time and memory bandwidth for audio, VR, input or control loops, unaffected by background load | Passport deadlines, verified substrate |
+| Energy budgets | Each app and service has a visible, cappable battery budget; placement prefers efficiency cores or offload on battery | Passport energy budgets, ECS accounting |
+| Queryable system | One query language answers questions such as which cell used most energy today, or what made a click slow | ECS tables, passport trace IDs |
+
+The three with the largest effect are the transactional system (instant rollback), shadow policies (tuning proven on the user's own workload, never unsafe) and no ambient authority (minimal, honest app permissions).
+
+## Security
+
+Security is layered so that each layer assumes the one above it has already failed: a bug in any single component should never become a full-system compromise.
+
+| Layer | Measures | What it stops |
+| --- | --- | --- |
+| Hardware root of trust | Measured and verified boot from TPM / Pluton / Secure Enclave; total memory encryption; DMA ports disabled while locked | Boot-time rootkits, cold-boot and DMA attacks |
+| Substrate | Formally verified for functional correctness, integrity and confidentiality (seL4-level proofs); syscall surface reduced to capability invocation and IPC | Kernel exploits, privilege escalation |
+| Code and compilation | Rust everywhere; CHERI hardware capabilities where available as a second net under `unsafe`; a verified IR-to-native compiler (translation validation), with the native cache signed by a TPM-held device key | Memory corruption, tampered local binaries |
+| Isolation | Fluid boundary with IOMMU on every device; untrusted and vendor code never above the address-space rung; USB and Thunderbolt devices untrusted until accepted | Driver exploits, BadUSB, malicious peripherals |
+| Side channels | Secret-holding cells isolated with cache flushes; no SMT sharing across trust domains (core scheduling); cache partitioning; constant-time crypto cells | Spectre-class leaks between components |
+| Authority | No ambient authority; expiring, revocable capabilities; user-action grants; per-app default-deny network | Overprivileged apps, lateral movement |
+| Data | Full-disk encryption by default; per-app encrypted storage; information-flow labels (an ECS component) so data from Documents cannot leave over the network without a visible grant | Data theft and silent exfiltration |
+| Secrets | Keys live only in isolated cells or the hardware enclave, never in general memory; evicted on lock | Credential theft after a compromise |
+| Supply chain | Reproducible builds; every IR release and update in a public transparency log (as in Certificate Transparency / Sigstore); threshold signing so no single key can push an update | Compromised build servers or vendor keys |
+| Detection and response | Per-cell behaviour baselines from ECS telemetry; anomalies demote cells and revoke capabilities automatically; transactions roll back post-compromise changes; hash-chained, append-only audit log from the replay record | Persistence, undetected intrusions, tampered logs |
+| Patching | Live cell updates apply fixes without reboot | Long exposure windows between patch and reboot |
+| Human interface | Trusted path: permission and password prompts drawn by the compositor in a region apps cannot draw over or imitate | Phishing prompts, UI spoofing |
+| Remote rung | Mutual attestation of both devices before any cell migrates; end-to-end encryption | Rogue devices, interception |
+
+Three design choices do most of the work:
+
+1. **A verified, tiny substrate.** Everything else can fail without taking the whole system with it.
+2. **Capabilities instead of ambient authority.** A compromised component can only reach what it was explicitly given.
+3. **Recoverability.** Transactions, rollback and tamper-evident logs mean an attack that succeeds can be seen and undone.
+
+**Status after Phase 8.** On CPUs with protection keys, sandboxed IR cells sit behind a hardware key as well as the compiler's checks: a miscompiled data access into another cell or into the host faults and rolls back only the offending cell. Control-flow hijacks are not yet covered (see *Still to fix after Phase 8*). Hostile code is still never placed on the sandbox rung.
+
+**Status after Phase 4.** Only the supervisor holds the code-signing capability, so no cell can make memory executable on its own: the substrate's VOUCH call copies a read-only, executable frame into a trusted one, and refuses writable frames. IR cells on the sandbox rung run inside one host cell, which translates their capability slots, addresses and IPC buffers. That host is currently a fully trusted, unverified component (see Risks). Hostile code is still never placed on the sandbox rung.
+
+Shadow policies and placement are limited to performance: they can never grant capabilities or lower a cell's isolation below what its trust level requires.
+
+No system is perfectly secure. Hardware flaws, social engineering and bugs in the unverified policy layer remain; the goal is that each one stays contained, visible and reversible.
+
+## Roadmap
+
+Everything is built from scratch, starting from a booting kernel and adding one idea at a time. Phases 0–5 are the MVP: a working OS that already proves the core idea, a cell that changes rung at runtime and recovers from crashes. Each phase ends with a test that shows it works.
+
+### Phase 0: Foundations
+
+- Rust `no_std` toolchain, one target: x86-64 in QEMU.
+- UEFI boot, serial output, panic handler, GDB debugging.
+- Reproducible builds and CI that boots the OS in QEMU and runs tests on every change.
+- A written specification of the substrate's interface, kept in a form that can later be verified.
+
+**Done when:** the kernel boots in QEMU, prints to serial, and the CI test suite passes.
+
+### Phase 1: Minimal substrate
+
+- Physical memory allocator, page tables, virtual address spaces.
+- Interrupts, exceptions, timer.
+- Capabilities: kernel objects (address space, thread, endpoint, memory region, interrupt), capability tables, grant and revoke.
+- IPC: synchronous calls plus shared-memory ring buffers.
+- A simple round-robin scheduler (mechanism only) and the first user-mode process.
+- Code-size budget for the substrate, and key invariants checked with Rust verification tools (Kani, Verus or Prusti) from the start.
+
+**Done when:** two user processes exchange messages through capabilities, and tests show a process cannot touch memory it holds no capability for.
+
+### Phase 2: Cells and the address-space rung
+
+- Cell format v0: native code plus a manifest of required capabilities.
+- Interface definition language (IDL) and a generator for placement-agnostic call stubs, with each operation marked replayable, idempotent or irreversible.
+- Cell supervisor (user space) that loads and starts cells.
+- IOMMU setup, then the first driver cells: virtio console, block, network and framebuffer.
+- A simple file-system cell and a minimal shell.
+
+**Done when:** the OS boots to a shell and reads and writes files through a file-system cell and a block-driver cell, each in its own address space.
+
+### Phase 3: Kernel undo v1
+
+- Per-cell heaps with copy-on-write checkpoints.
+- Request log in the IPC layer, and the outbox for external effects.
+- Supervisor restores, replays or cleanly fails requests according to the IDL markings.
+- Fault-injection tests that crash cells at random points.
+
+**Done when:** the block driver can be crashed during file I/O with no application-visible failure, and recovery time is measured.
+
+### Phase 4: Cell IR and the sandbox rung
+
+- Design the IR: small, typed, memory-safe by construction, with a written formal semantics.
+- A reference interpreter that serves as the executable specification.
+- Rust-to-IR frontend through a custom rustc code-generation backend.
+- A simple non-optimising IR-to-x86-64 compiler, checked against the interpreter with differential testing.
+- Sandbox rung: IR cells sharing an address space, with the same IDL stubs becoming direct calls.
+
+**Done when:** the same driver cell runs on the sandbox or address-space rung without code changes, and the crossing cost of each rung is benchmarked.
+
+**Status: done.** The console driver, ping and pinger run on either rung without code changes, and the crossing costs are in *Kernel structure*. Follow-up work done before Phase 5: a crashing IR cell is now recovered on its own while the rest of the sandbox keeps running (rolled back to its copy-on-write checkpoint in 60–110 µs under QEMU, or restarted from its initial state in about 1.4 ms), and IR cells have heap pages and checkpoints, which live migration needs. A fault in the sandbox host itself still restarts the whole sandbox. Compiler optimisation is deferred.
+
+### Phase 5: Dynamic placement v1 (MVP complete)
+
+- Placement policy in user space with trust levels: first-party audited, third-party, untrusted.
+- Demote on fault; promote trusted cells on traffic; enforce both invariants (hostile code behind hardware, secrets never shared).
+- Live migration of a cell between the two rungs.
+- Request passports v1: deadline and trace ID, used by the scheduler.
+
+**Done when:** the system moves a cell between rungs under load without errors, and a trace shows one request across every cell it touched.
+
+**Status: done.** A placement policy cell (an ordinary user-space cell) reads a board the supervisor keeps (each cell's rung, trust, secrets, load and crashes) and asks for moves; the supervisor checks every move against both invariants, so a bad policy costs speed, never safety. Trust comes from the build, never from a cell's own manifest; a manifest can only add `secrets=yes`. Policy v1 promotes a first-party cell to the sandbox after 100 requests without a crash and demotes it after 2 crashes there. Live migration: the cell's server loop saves its state into a page between two requests, the supervisor tears down the old placement and starts the new one with that state, and requests that arrive meanwhile wait on the cell's endpoint. This state transfer is close to MINIX 3's live update (Giuffrida et al.), applied to a change of isolation boundary rather than of code. In the Phase 5 test (QEMU TCG) the key-value cell moves to the sandbox in the middle of a load test of about 380 requests in 1.5–2.5 ms and back after two crashes in 30–35 ms, every request succeeds, and its table arrives intact both ways; a cell built as third-party is refused a place in the sandbox. Passports v1 carry a deadline and a trace ID; the scheduler runs the earliest deadline first within a priority, and the shell's `trace` prints one line for every cell a request touched. Limits: state is one hand-serialised page, capabilities do not move with a cell, one move at a time, and every IR cell that may move is compiled at boot and kept dormant in the sandbox, which costs memory.
+
+### Phase 6: Real hardware and the driver model
+
+- One real x86-64 machine with an IOMMU.
+- Drivers: NVMe, AHCI, xHCI USB with HID class, one wired NIC, UEFI framebuffer.
+- Hardware-aware install, the generic fallback set, live hotplug.
+
+**Done when:** the OS installs only the drivers its machine needs and runs on real hardware, including hot-plugging a USB device.
+
+**Revised for the first target machine (decided 2026-12-14).** The first real machine is a 2017 MacBook Pro (Intel Kaby Lake, no T2 chip), which already boots macOS and Arch Linux through UEFI. Its hardware changes the driver list:
+
+- **Storage: NVMe only.** The internal SSD is Apple's own NVMe controller (PCI vendor 0x106b). Linux treats it as standard NVMe with quirks; the confirmed one for these models is that it works with a single interrupt vector. fluid's NVMe driver starts read-only and never writes this disk, because it holds macOS and Arch. AHCI stays in the generic fallback set but is tested only in QEMU, since the Mac has no SATA.
+- **USB: xHCI behind Thunderbolt 3.** The USB-C ports are served by xHCI controllers inside the Thunderbolt 3 controllers. Apple's firmware powers those down when nothing is plugged in, so devices plugged in at boot are the first target, and hotplug through a sleeping controller comes after.
+- **Input: external first.** On the 2016–17 models the built-in keyboard and trackpad are on SPI, not USB, so USB HID covers only external devices. An SPI driver for the built-in ones (Intel LPSS SPI plus Apple's protocol) is optional for this phase.
+- **Network: a USB Ethernet adapter.** There is no wired NIC. A USB class driver (CDC-ECM/NCM) replaces "one wired NIC". The built-in Broadcom Wi-Fi needs a closed firmware blob and a large driver, so it waits for driver VMs.
+- **Display: the UEFI framebuffer (GOP)**, which also becomes the boot console. A laptop has no serial port, so today's serial-only boot log would show nothing.
+- **Timer calibration without the PIT.** The substrate calibrates against the legacy PIT, which a modern laptop may not provide or may gate. The TSC frequency comes from CPUID (leaves 0x15/0x16) instead, with the PIT as a fallback that gives up after a timeout.
+- **IOMMU.** Kaby Lake has VT-d, and Macs of this era normally publish a DMAR table. This is to be confirmed from Arch: `/sys/firmware/acpi/tables/DMAR` and the kernel log. Without a DMAR table, DMA cannot be confined. fluid then boots in a degraded mode that it reports loudly: only first-party drivers may use DMA, and nothing third-party that does DMA is loaded, because the invariant that hostile code stays behind a hardware boundary cannot hold for DMA.
+- **Install target: the USB stick, not the internal disk.** "Installs only the drivers its machine needs" is shown by installing to the stick fluid boots from.
+
+Order of work: shrink the trusted sandbox host first (as agreed in Risks), then the framebuffer console, CPUID timing and a hardware report (boot from USB, print the PCI devices and ACPI tables on screen, halt), then xHCI and USB HID, then NVMe (read-only), then USB Ethernet and hotplug. Progress: the sandbox host's rules are now proven (see Risks); the substrate draws its boot log on the UEFI framebuffer with its own font, takes the TSC frequency from CPUID before trying the PIT, and the boot log lists the ACPI tables, the VT-d unit (including firmware-reserved regions, which are not yet honoured) and every PCI function. The loader switches Apple's console to text mode. All of this is tested in QEMU only so far; the first real boot is next.
+
+**Revised done when:** fluid boots from a USB stick on the 2017 MacBook Pro and shows its log on the built-in display. It confines DMA with VT-d (or reports clearly that it cannot), takes input from a USB keyboard, reads the internal NVMe read-only, reaches the network through a USB Ethernet adapter, and detects a USB device plugged in while it runs. Its USB install holds only the drivers this machine needs plus the fallback set.
+
+**Status (2026-12-14): parked, not done.** fluid boots from the USB stick on the MacBook Pro and shows its boot log on the built-in display. Phase 7 started next at Sebastian's request; these remain open and come back after it: xHCI with USB HID keyboards (devices plugged in at boot first), NVMe read-only (single interrupt vector for Apple's controller), USB Ethernet (CDC-ECM/NCM), hotplug through the sleeping Thunderbolt xHCI, honouring the DMAR's reserved regions (RMRRs), the optional SPI keyboard and trackpad, and the install to the stick with only the needed drivers. Confirming DMAR/VT-d from Arch (`/sys/firmware/acpi/tables/DMAR`, the kernel log) is also still open.
+
+### Phase 7: ECS policy layer
+
+- ECS runtime in user space.
+- First system: page reclaim, using page metadata exposed through a capability; compared against a simple baseline.
+- Then cell placement and device management as ECS systems, with deterministic replay.
+
+**Done when:** ECS-based reclaim measurably reduces stalls under memory pressure compared with the baseline.
+
+**Status: done (2026-12-14).** What was built, and what it showed:
+
+- **ECS runtime** (`crates/ecs`, no allocation, usable in any cell): entities with generations, one packed sparse-set column per component kind (the layout EnTT and Bevy use), systems that declare what they read and write, and a batch plan that never puts two conflicting systems in one batch and keeps conflicting systems in their declared order. Kani proves both properties for every input. Each cell still has one thread, so batches run one after another; the plan is what lets them spread over cores later. Digests of component state and a replay function provide deterministic replay.
+- **Page metadata through a capability.** A new substrate call, `page_bits`, reads the accessed and dirty bits of up to 64 mappings and clears the accessed bits, addressed by the frame capabilities the caller holds. There is no global page table to read, so a pager sees only pages it backs (about 40 lines in the substrate).
+- **Reclaim.** A pager cell (`memory=` gives it untyped memory and its own table) handles a client cell's page faults (`pager=` in the client's manifest), with 32 resident frames for a 128-page window and a store in memory. The ECS policy has one entity per resident page and three systems (sample the bits with one call, age, pick the oldest and clean ones first) and writes back only dirty pages; the baseline is FIFO, which looks at nothing and writes every evicted page back. A fixed workload (a hot set plus a cyclic scan, 21,600 touches, every page's contents checked) gives in QEMU: FIFO 6,279 faults and 6,247 write-backs, ECS 4,062 faults (35% fewer) and 1,156 write-backs (81% fewer); time stalled fell 30–55% across runs (TCG timing is noisy, the counts are exact). The store is memory, so each stall is a fault round trip and a page copy; with a disk the gap would be wider. Aging is the classic approximation of LRU (Tanenbaum's textbooks; Linux's MGLRU is a modern refinement), and user-level pagers go back to Mach and L4: the policy is not new; running it as ECS systems in a cell, fed through capabilities, is the point.
+- **Placement as ECS systems, with replay.** The placement policy's rules (unchanged from Phase 5) are now three systems over one entity per cell. Each step is a pure function of the policy's state and a copy of the board, so the placement cell journals every board with the digest after it and replays each 16 steps from a snapshot, live; the placement test fails if a replay diverges.
+- **Not done:** device management as ECS systems waits for the parked Phase 6 drivers and hotplug. Snapshots of component tables are plain copies, but kernel undo does not use them yet.
+
+### Phase 8: Memory-key and fused rungs
+
+- Memory-key rung using PKS/MPK.
+- Fused rung: cross-cell inlining in the IR compiler, group-level transactions, outbox enforcement.
+- Only trusted, replayable, secret-free cells may fuse.
+
+**Done when:** a fused storage path runs close to monolithic speed, and fault injection shows fused groups recover correctly.
+
+**Status: done (2026-12-14).** Both rungs work; "close to monolithic" is deferred to Phase 9 by decision.
+
+- **Fused rung.** A `store` cell over a `ramdisk` cell, both IR in the sandbox, can be fused: the client's calls become direct calls in compiled code that switch to the server's context on the same stack, and the two commit and roll back as one recovery unit. Only first-party, secret-free, checkpointed cells may fuse, and only when the server has exactly one user. The outbox rule is strict: inside a fused call the server may make no system call except debug output, so every external effect goes through the group's entry under the normal replay rules. Measured on the storage path: fused costs 1.63× the same code in one cell (exact instruction counts under emulation) and is 3.5–5× faster than the sandbox rung (cycles). Fault injection: 8–20 crashes per run (13 in the final CI run) halfway through ramdisk writes inside fused calls each rolled back the whole group, and all 300 keys were correct. "Close to monolithic" is not met: the switch is a few dozen instructions, but an empty fused call costs about 6,000, spread over ten layers of unoptimised Rust (client stub, dispatch, `RefCell`, `Result`). Sebastian accepted this on 2026-12-14 as a Phase 9 item, together with the cross-cell inlining this phase listed.
+- **Memory-key rung.** On CPUs with protection keys (QEMU `+pku` here; the MacBook Pro has none, so this rung is absent there), each sandboxed cell's memory and context get their own key and each host thread's stack another, and PKRU is switched on every entry to and exit from compiled code. The host's trusted part of each cell record moved to key-0 pages, and the host no longer takes addresses from anything a cell can write. A key fault in a cell's code is turned into a trap of that cell, so kernel undo rolls back that cell alone. Test: a planted compiler bug made four stray stores (host data, three other cells); all four were stopped, only the offending cell was rolled back, and the rest kept working. Cost: 11% more instructions on the sandbox path; cycles on real hardware are unmeasured. Not covered yet: control-flow hijacks through the cell's own writable context, table or stack, and native cells (see the list below).
+
+### Still to fix after Phase 8 (2026-12-14)
+
+Everything known to be open from Phases 3–8, in one place. Items marked **(P9)** or **(P10)** belong to those phases; the rest need a home.
+
+**Parked hardware work (Phase 6)**
+- xHCI with USB HID keyboards (boot-time devices first), then hotplug through the sleeping Thunderbolt xHCI.
+- NVMe, read-only (single interrupt vector for Apple's controller). The internal disk must never be written.
+- USB Ethernet (CDC-ECM/NCM), the optional SPI keyboard and trackpad, and installing to the stick with only the needed drivers.
+- Honour the DMAR's reserved regions (RMRRs), and confirm DMAR/VT-d from Arch on the MacBook Pro.
+- Device management as ECS systems (Phase 7) waits for these drivers and hotplug.
+
+**Kernel undo and recovery (Phases 3–5)**
+- The outbox is only the fused rung's strict "no effects inside a fused call" rule. There is no general outbox that holds a request's external effects until commit, so irreversible operations still fail with `RESTARTED` instead of replaying.
+- Mixed-state checkpoints: a blocking call inside a request releases the cell's lock, so a direct call can run between the two halves of a request, and the next commit checkpoints that mixed state.
+- Capabilities received and frames attached after the last commit survive a rollback.
+- A cell restarted from scratch (not resumed) attaches its shared frames to its servers again, and the servers refuse because the old mappings are still there. Found in Phase 8: a crash of the shell loops for this reason. Servers that crash in their first request now resume instead, but the re-attach problem itself is open.
+- No demotion or quarantine of a cell that keeps crashing on the same request (the stub gives up after 16 replays).
+- No checkpoints of device state.
+- Paged cells trust their pager with their whole address space, and their crashes stop at the pager instead of going to kernel undo.
+- A fault in the sandbox host's own code still restarts the whole sandbox.
+
+**Placement and migration (Phase 5)**
+- Migration state is one hand-written page per interface. Capabilities do not move, one move happens at a time, and drivers and cells without an endpoint cannot move.
+- Every IR cell that may move is compiled at boot and kept dormant (about half a MiB of code each). Compile on demand and cache **(P10)**.
+- Splitting fused cells while they run is not built.
+
+**Sandbox host and trusted computing base (Phases 4, 8)**
+- The sandbox host (about 600 lines) is trusted and unverified. The planned cut is to have the substrate enforce each cell's slot window, so the host stops translating slots.
+- The supervisor is trusted and should shrink and be tested like the host.
+- Memory-key rung gaps: control-flow integrity of compiled code is still assumed. A miscompile that corrupts the cell's own context (host-call pointer, table pointer), its table or its stack could jump to a `wrpkru`. The fixes are ERIM-style gates (check after every opening `wrpkru`, fixed entries, thread identity from a trusted source), scanning compiled code and the host for `wrpkru`/`xrstor` byte sequences, and putting the context's pointers on a read-only key.
+- The memory-key rung covers IR cells only. Native cells cannot share an address space yet (relocatable native cells and call gates), and Intel PKS for kernel-mode use is not used.
+- Only 7 sandboxed cells fit in the 15 keys.
+- `wrpkru` cost on real hardware is unmeasured (no PKU machine at hand).
+
+**Compiler and performance (Phase 9)**
+- **(P9)** An optimising IR compiler with translation validation. Code is 10–100× slower than native and about 0.5–0.8 MiB per cell. The rustc backend keeps every value in memory (shadow stack), so each Rust layer costs hundreds of instructions.
+- **(P9)** A fused call's cost: the fused rung is 1.63× one cell, not "close to monolithic". Cross-cell inlining is not done.
+- **(P9)** Benchmark noise: cycle counts under QEMU TCG vary up to 2× with host load. Instruction counts (`-icount`) are exact but ignore kernel-transition costs, so rung comparisons use both. Real-hardware numbers are still missing.
+- Fixed at the end of Phase 8, but worth watching: a rare boot-time panic (the shell's first `attach` to the console failing with `InvalidCap`) came from the sandbox host allowing direct calls into a cell as soon as it reported ready, before its server loop had named the slots for received capabilities. Direct calls now start at the cell's first receive.
+
+**Substrate and verification**
+- One CPU only (O4). The ECS batch plan is proved but runs serially.
+- Interrupt remapping is off, MSI is not implemented, and AMD-Vi is missing.
+- init does not yet receive all free memory and the ACPI tables. The `Secret` mark (I7) is not implemented.
+- Full proofs of the substrate have not started (Kani harnesses only), and the IR semantics are not mechanised.
+
+### Phase 9: Optimising compiler and per-machine builds
+
+- Optimisation passes added one at a time, each with translation validation.
+- Deterministic per-CPU lowering, versioned optimisation profiles, the full bug-report tuple.
+- Native-code cache signed with a TPM-held device key.
+
+**Done when:** a bug captured on one machine reproduces exactly on another from its report tuple.
+
+### Phase 10: Desktop and idle efficiency
+
+- Compositor cell, native UI toolkit, input stack, audio.
+- Event-driven idle, dropping code pages of idle cells, on-demand services.
+- Energy budgets in passports.
+
+**Done when:** a graphical desktop idles below 400 MB of RAM.
+
+### Phase 11: Security hardening
+
+- Measured boot, full-disk encryption, trusted path for prompts.
+- App capabilities granted by user actions (file picker), default-deny networking, information-flow labels.
+- Side-channel policies, transparency log and threshold signing for updates, hash-chained audit log.
+
+**Done when:** an external security review and red-team exercise find no path from an untrusted cell to the substrate or to another cell's secrets.
+
+### Phase 12: Extensions
+
+In order of value and dependency: transactional system state, shadow policies, persistent resume, real-time partitions, queryable system, then accelerator and remote placement.
+
+### Parallel tracks
+
+- **Verification:** model-check substrate invariants from Phase 1; start full proofs once the substrate interface stops changing (after Phase 5); verify the IR semantics alongside Phase 4 onward.
+- **Testing:** fuzzers generated from the IDL, fault injection and differential testing in CI throughout.
+- **Security:** threat modelling at every phase, not only in Phase 11.
+- **Documentation:** keep this doc and the substrate specification current at the end of each phase.
+
+## Risks and open problems
+
+- **The IR compiler is the trusted core of the fast rungs.** A bug in it weakens the fused and sandbox rungs, and translation validation for an optimising compiler is still research.
+- **The sandbox host is trusted and unverified.** It translates slots, addresses and IPC buffers for every IR cell on the sandbox rung, so a bug in it breaks isolation between those cells. It must be shrunk (ideally moving slot and address translation into the IR compiler's generated code or the substrate) and covered by tests and proofs before Phase 6 puts real drivers on it. Done at the start of Phase 6: every decision the host makes (which system calls a cell may make, how its slots and pointers are confined, which message words are copied) is now a pure function in a small crate, with Kani proofs that only listed calls pass, slot windows never overlap, accepted pointers lie inside the cell's memory and copies stay inside the IPC buffer. The host itself is still about 570 lines of trusted mechanism (copying, locks, direct calls), so its size did not really shrink. The bigger cut, having the substrate enforce each cell's slot window so the host no longer translates slots at all, is a substrate change and is left for when a driver first runs on this rung.
+- **The unoptimised compiler is slow and large.** Code is 10–100× slower than native Rust and about 510–570 KiB per cell. Adding optimisations raises the verification burden of the previous point.
+- **Migration state is written by hand.** Each interface serialises its own state (one page at most) for a move, and a mistake there silently loses state. Capabilities a cell holds do not move yet. A generated serialiser, or moving the cell's whole heap, is needed before the fused rung.
+- **The supervisor is the placement mechanism and is trusted.** It enforces the invariants, so a bug in it (or in the mover thread) can put hostile code next to trusted code. It should shrink and be tested like the sandbox host.
+- **Dormant sandbox instances cost memory.** Every cell that may move into the sandbox is compiled at boot and kept ready; with the unoptimised compiler that is about half a MiB of code per cell. Compiling on demand (and caching) is the fix, at the price of a slower first move.
+- **Paged cells trust their pager, and lose kernel undo.** A cell with a pager hands it its whole address space (as an L4 task trusts its pager), and its crashes go to the pager, which reports them and leaves the cell stopped. A capability to only the paged window, and passing crashes back to the supervisor, are needed before ordinary cells are paged.
+- **The ECS gives no parallelism yet.** The batch plan is proved, but every cell has one thread, so systems run one after another. Multicore (O4) comes first.
+- **Memory keys stop data accesses, not control-flow hijacks.** The memory-key rung assumes the compiled code's control flow is intact; a miscompile that corrupts a cell's own context, table or stack could still reach a `wrpkru`. ERIM-style gates and byte-sequence scanning are needed before the rung is relied on against hostile code, and there are only 15 keys.
+- **Fused cells share fate and an unoptimised call path.** A trap in a fused server rolls back its client's whole request, and debug output from a rolled-back request is not withdrawn. Until the Phase 9 optimiser exists, a fused call costs thousands of instructions of Rust plumbing, so the fused rung is about 1.6× one cell, not "close to monolithic".
+- **Splitting fused cells live** requires strict per-cell heaps and no cross-cell pointers. Theseus shows parts of this work; it is the riskiest runtime feature.
+- **Irreversible side effects limit undo.** The outbox defers most of them, but some operations can only fail cleanly, not be replayed.
+- **Timing nondeterminism:** moving boundaries changes timing and can expose races. Request logs and deterministic replay mitigate this.
+- **Verification effort:** the substrate must stay tiny, and full proofs should start only once its interface is stable. seL4's proofs took on the order of 20 person-years.
+- **Uneven hardware:** memory-protection keys and IOMMU quality vary across CPUs, so some rungs will be missing on some machines.
+- **Debugging on real hardware is blind at first.** The first target (a 2017 MacBook Pro) has no serial port, so a crash before the framebuffer console is up shows nothing. Mitigations: bring up the framebuffer console first, test every step in QEMU with the same firmware path, and later add a debug channel (USB debug or a log kept in memory and read after reboot).
+- **Chicken-and-egg hardware swaps:** replacing a boot-critical component depends on the generic fallback drivers being good enough to boot and fetch the right driver.
+- **Scope:** building the substrate, IR and drivers from scratch is a multi-year effort. The roadmap keeps every phase small, testable and usable on its own.
+- **Ecosystem:** drivers and applications are the real cost of any new OS. Driver VMs and a narrow initial hardware target are the practical path.
+
+## Prior art and what is new
+
+The individual ingredients exist; their combination, centred on runtime-chosen boundaries, does not as far as we know.
+
+| Idea | Existing work |
+| --- | --- |
+| Isolation by language safety | Singularity (Microsoft Research), Theseus |
+| Verified microkernel | seL4 |
+| Driver crash recovery | Nooks / shadow drivers, MINIX 3 |
+| Hardware protection-key isolation | Intel PKS / MPK; ERIM, Hodor, libmpk; Wasmtime's MPK-packed instances |
+| User-space drivers | Windows UMDF, macOS DriverKit, Fuchsia, Redox |
+| Profile-guided recompilation | Android ART |
+| Batch packet processing | FD.io VPP |
+| Queryable file metadata | BeOS BFS |
+| Transactional system state | NixOS, OSTree (on disk only) |
+| Persistent single-level store | EROS, KeyKOS |
+| Location-transparent resources | Plan 9 |
+| Information-flow control | HiStar, Flume, Asbestos |
+| Hardware capability pointers | CHERI, ARM Morello |
+| Verified compilation | CompCert, translation validation |
+| Many isolated modules in one address space | Software fault isolation (Wahbe et al.), Native Client, WebAssembly runtimes such as Wasmtime and Lucet, RLBox |
+
+New in this design:
+
+1. The protection boundary itself as an optimisation target, chosen per component pair and changed while running.
+2. Crash rollback and replay that works even for fused components.
+3. Per-machine native compilation from one universally tested IR.
+4. Deadline and energy passports that follow requests across every component.
+5. A uniform ECS policy layer spanning pages, connections, files, cells and windows.
+
+The extensions add three more firsts: live, running-state transactions for the whole system; policies proven on the user's own recorded workload before adoption; and one placement mechanism spanning isolation, accelerators and other devices.

@@ -135,7 +135,7 @@ pub mod import {
 /// Trap codes the compiled code returns. Must match
 /// `cellir::x64::code` (checked in `crates/cellir/tests/x64.rs`).
 pub mod trap {
-    pub const NAMES: [&str; 9] = [
+    pub const NAMES: [&str; 10] = [
         "none",
         "unreachable",
         "out-of-bounds memory access",
@@ -145,18 +145,65 @@ pub mod trap {
         "signature mismatch",
         "stack exhausted",
         "host",
+        "blocked by its memory key",
     ];
     pub const HOST: u32 = 8;
+    /// A protection key stopped an access (the memory-key rung); the
+    /// supervisor makes the code take its trap exit with this code.
+    pub const MEMORY_KEY: u32 = 9;
+}
+
+/// Padding that puts the host's fields of [`Instance`] on its second page.
+pub const CTX_PAD: usize = 4096 - size_of::<Ctx>();
+
+/// The memory-key rung (Phase 8). With protection keys on the CPU, each
+/// instance's memory, record and globals get key [`memory_key`], and each
+/// host thread's stack key [`stack_key`]. While compiled code runs, the
+/// thread's PKRU allows only its own memory key, those of cells fused into
+/// it, and the stack key of the thread it runs on; the host (key 0) and
+/// every other cell are out of reach, whatever the compiled code computes.
+/// Keys 1..=15 cover [`KEYED`] instances.
+pub const KEYED: u64 = 7;
+pub const fn memory_key(k: u64) -> u64 {
+    if k < KEYED { k + 1 } else { 0 }
+}
+pub const fn stack_key(k: u64) -> u64 {
+    if k < KEYED { k + 1 + KEYED } else { 0 }
+}
+
+/// PKRU allowing only the keys in the mask `keys` (bit `n` = key `n`).
+pub const fn pkru_only(keys: u32) -> u32 {
+    let mut v = 0;
+    let mut key = 0;
+    while key < 16 {
+        if keys & 1 << key == 0 {
+            v |= 3 << (2 * key); // access and write disabled
+        }
+        key += 1;
+    }
+    v
+}
+
+/// Whether the substrate turned protection keys on (CPUID leaf 7, ECX
+/// bit 4, OSPKE).
+#[cfg(target_arch = "x86_64")]
+pub fn keys_on() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    __cpuid_count(0, 0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 4 != 0
 }
 
 /// No instance (in `Instance::routes`).
 pub const NONE: u8 = 0xff;
 
 /// One IR cell in the sandbox. The supervisor fills it in; the host owns
-/// it afterwards.
+/// it afterwards. The context is alone on the record's first page, which
+/// carries the cell's memory key: the compiled code writes its context.
+/// Everything after it, which the host trusts, is on pages with key 0,
+/// out of the compiled code's reach on the memory-key rung.
 #[repr(C)]
 pub struct Instance {
     pub ctx: Ctx,
+    pub _pad: [u8; CTX_PAD],
     /// This instance's number in the sandbox.
     pub index: u64,
     /// Where its code is mapped.

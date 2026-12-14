@@ -442,3 +442,65 @@ crates in one address space), and Wasm component linking. What is
 specific here is that fusion is a runtime placement decision over the
 same verified IR, and that the fused group shares kernel undo.
 
+
+## 9. The memory-key rung (Phase 8)
+
+On a CPU with protection keys (Intel from Skylake-SP servers and Tiger Lake
+clients; QEMU's `+pku`), the sandbox rung gets a second, hardware boundary
+under the compiler's bounds checks. Without keys (the first real target, a
+Kaby Lake MacBook Pro) everything below is skipped and the sandbox is as in §5.
+
+* **Keys.** Each cell's memory, attach window, context page and globals
+  carry key `memory_key(k) = k + 1`; each host thread's stack carries
+  `stack_key(t) = t + 8`. The host's code, data and the trusted part of each
+  record keep key 0. Seven instances fit in the 15 keys; the supervisor
+  refuses more.
+* **PKRU.** While a cell's compiled code runs, its thread's PKRU allows only
+  its own memory key, the keys of cells fused into it (one recovery unit, so
+  no boundary between them), and the stack key of the thread it runs on (a
+  direct call runs the server on the caller's thread). `run` sets it before
+  entering the code and opens every key when the code returns. The code's
+  imports go through a gate (`fluid_bridge_gate`) that opens every key,
+  runs the host's handler and restores the running cell's PKRU, kept per
+  thread in host memory.
+* **The record split.** The compiled code writes its context, so the context
+  is alone on the record's first page (with the cell's key) and the fields
+  the host trusts (index, bounds, routes, imports, attachments, lock) are on
+  the next page, key 0. The host takes a cell's memory bounds from there,
+  never from the context, and only believes a `fused_in` pointer that names
+  an instance's context.
+* **A stray access** faults with the protection-key bit set. If it was in a
+  cell's compiled code, the supervisor sends that code to its trap exit with
+  trap `memory key` (`cellir::x64::Compiled::exit`), so the host recovers that
+  cell alone, exactly as for a trap; a fault anywhere else is the host's own
+  bug and restarts the whole sandbox, as before.
+
+**Tested** (`cargo xtask keys`, QEMU with `+pku`): a planted compiler bug
+(cellir's `planted-bug` feature compiles the import `fluid_poke` to an
+unchecked store) lets the store cell's `stray` operation store anywhere. Each
+of four stray stores (into the host's part of a record and into three other
+cells' memory) was stopped by its key; the store cell alone was rolled back
+and resumed, and `store test 50` afterwards was correct. Its store into its
+own memory went through, as it should. **Cost**: the sandbox rung's storage
+path takes 11% more instructions with keys (91.7k against 82.3k per
+operation), for the two `wrpkru` and the gate on every host call. Cycle cost
+on real hardware is not measured: the only machine at hand has no PKU.
+
+**What keys do not stop yet.** They stop a miscompiled *data access* from
+reaching another cell or the host. They do not stop a miscompile that hijacks
+the cell's own control flow: its context (host-call pointer, table pointer),
+its table and the return addresses on its stack are on pages it may write,
+and code that jumps to an arbitrary place could reach a `wrpkru`. Closing that
+needs ERIM-style gates (every `wrpkru` that opens followed by a check and a
+fixed entry; thread identity from a trusted source), a scan of the compiled
+code and the host for stray `wrpkru`/`xrstor` byte sequences, and the
+context's pointers on a read-only key. Native cells do not use this rung yet:
+it needs native code that can run in a shared address space.
+
+Prior art: ERIM (Vahldiek-Oberwagner et al., 2019) and Hodor (Hedayati et al.,
+2019) isolate components in one process with Intel MPK and binary scanning for
+`wrpkru`; libmpk (Park et al., 2019) virtualises keys beyond 16; WebAssembly
+runtimes such as Wasmtime use MPK to pack more instances into one address
+space. What is specific here is that the key boundary is one rung of the
+isolation ladder, under a verified IR's own checks, and that a key fault
+recovers only the offending cell through kernel undo.

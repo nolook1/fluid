@@ -277,6 +277,8 @@ fn thread_start(t: u64, thread: u64, rip: u64, rsp: u64, arg: u64) -> Result<(),
     }
     let r = regs(th.object);
     *r = crate::cpu::Frame::zeroed();
+    // SAFETY: a live thread (looked up above).
+    unsafe { object::get::<Tcb>(th.object).pkru = 0 }; // a fresh start: every key allowed
     r.rip = rip;
     r.rsp = rsp;
     r.rdi = arg;

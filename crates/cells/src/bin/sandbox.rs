@@ -38,6 +38,18 @@
 //! wait. A fault in the host's own code (a bug here) still takes the
 //! whole sandbox down, and the supervisor restarts it.
 //!
+//! **Memory keys** (Phase 8). When the CPU has protection keys, each cell's
+//! memory and context, and each host thread's stack, carry their own key
+//! (`rt::sandbox::memory_key`, `stack_key`), and the host's own pages key
+//! 0. The host switches PKRU around the cell's code: [`run`] allows only
+//! the running cell's key, those of cells fused into it and the thread's
+//! stack; the gate the code calls for an import opens every key and
+//! restores the cell's set on return. A miscompiled access outside the
+//! cell then faults instead of reaching the host or another cell, and
+//! the supervisor stops that cell as if it had trapped. The host trusts
+//! nothing on the cell's pages for addresses: a cell's memory bounds come
+//! from the host's part of its record, which is on key 0.
+//!
 //! This is trusted code: it is in the sandbox's address space with every
 //! cell, so its correctness is part of the rung's safety, like the IR
 //! compiler's. Its decisions (which calls a cell may make, how slots and
@@ -47,7 +59,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rt::abi::{self, IpcBuffer, MAX_CAPS, sys as nr};
 use rt::cell;
 use rt::sandbox::{self, ATTACH_PAGES, ATTACH_SLOTS, Ctx, HOST_TABLE, Instance, NONE, import, state, trap};
@@ -78,6 +90,88 @@ const BROKEN_WHILE_AWAY: u64 = 4;
 /// A fused callee made a system call other than printing.
 const FUSED_SYSCALL: u64 = 5;
 
+/// Whether the memory-key rung is on (the CPU has protection keys).
+static KEYS: AtomicBool = AtomicBool::new(false);
+
+/// The PKRU the cell code running on each host thread uses, by thread;
+/// the import gate restores it. Host memory (key 0), so no cell reaches it.
+static mut CURRENT: [u32; sandbox::MAX_INSTANCES as usize] = [0; sandbox::MAX_INSTANCES as usize];
+
+fn wrpkru(v: u32) {
+    // SAFETY: only called with keys on (CR4.PKE); PKRU only limits data
+    // accesses to user pages, and the caller picks what it allows.
+    unsafe { core::arch::asm!("wrpkru", in("eax") v, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
+}
+
+/// The keys instance `p`'s code may use on thread `t`: its own, those of
+/// cells fused into it (one recovery unit, so no boundary between them)
+/// and the stack it runs on.
+fn allowed(p: *mut Instance, t: u64) -> u32 {
+    // SAFETY: the host's part of the record (key 0); `index` and `fused`
+    // never change.
+    let (k, fused) = unsafe { ((*p).index, (*p).fused) };
+    let mut keys = 1 << sandbox::memory_key(k) | 1 << sandbox::stack_key(t);
+    for j in fused.into_iter().filter(|&j| j != NONE) {
+        keys |= 1 << sandbox::memory_key(u64::from(j));
+    }
+    sandbox::pkru_only(keys)
+}
+
+// The import gate for the memory-key rung: open every key (eax = ecx =
+// edx = 0), run the host's import handler, then restore the PKRU the
+// handler returns in the high half of rax (the running cell's), and
+// return its status. The arguments in rdx and rcx survive the wrpkru in
+// r9 and r8; rbx is pushed only to keep the stack aligned.
+core::arch::global_asm!(
+    ".global fluid_bridge_gate",
+    "fluid_bridge_gate:",
+    "    push rbx",
+    "    mov r8, rcx",
+    "    mov r9, rdx",
+    "    xor eax, eax",
+    "    xor ecx, ecx",
+    "    xor edx, edx",
+    "    wrpkru",
+    "    mov rdx, r9",
+    "    mov rcx, r8",
+    "    call {inner}",
+    "    mov r8, rax",
+    "    shr rax, 32",
+    "    xor ecx, ecx",
+    "    xor edx, edx",
+    "    wrpkru",
+    "    mov eax, r8d",
+    "    pop rbx",
+    "    ret",
+    inner = sym bridge_keyed,
+);
+
+unsafe extern "sysv64" {
+    fn fluid_bridge_gate(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> u32;
+}
+
+/// [`bridge`] behind the gate: the status, and above it the PKRU to go
+/// back to.
+extern "sysv64" fn bridge_keyed(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> u64 {
+    let status = bridge(ctx, imp, args, n);
+    // SAFETY: host memory; this thread's entry, set by `run`.
+    let current = &raw const CURRENT;
+    let back = unsafe { (*current)[thread_index() as usize] };
+    u64::from(status) | u64::from(back) << 32
+}
+
+/// Instance `p`'s memory: its base and size, from the host's part of its
+/// record (never from its context, which its code can write).
+fn memory(p: *mut Instance) -> (u64, u64) {
+    // SAFETY: the host's part of the record; these never change.
+    unsafe { (sandbox::memory((*p).index), (*p).attach_base + ATTACH_PAGES * 4096) }
+}
+
+/// Map permissions for a page of instance `k`'s memory.
+fn keyed(k: u64, perms: u64) -> u64 {
+    if KEYS.load(Ordering::Relaxed) { perms | perm::key(sandbox::memory_key(k)) } else { perms }
+}
+
 fn instance(k: u64) -> *mut Instance {
     sandbox::info(k) as *mut Instance
 }
@@ -93,7 +187,11 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     // SAFETY: the supervisor mapped this instance's record read-write for
     // the life of the sandbox, and this thread holds its lock.
     let i = unsafe { &mut *p };
-    i.ctx.host = bridge as HostFn as usize as u64;
+    KEYS.store(sandbox::keys_on(), Ordering::Relaxed);
+    // What compiled code calls for its imports.
+    let host =
+        if KEYS.load(Ordering::Relaxed) { fluid_bridge_gate as *const () as usize } else { bridge as HostFn as usize };
+    i.ctx.host = host as u64;
     i.ctx.stack_limit = sandbox::stack_top(k) - sandbox::STACK_PAGES * 4096 + RESERVE;
     (i.ctx.saved_rsp, i.ctx.depth, i.ctx.result, i.ctx.fused_in) = (0, 0, 0, 0);
     i.nested = 0;
@@ -108,11 +206,12 @@ extern "sysv64" fn _start(arg: u64) -> ! {
             // The loop's stack starts where it first did: the frames below
             // belong to what the rollback abandoned.
             match run(p, i.resume_sp, &[]) {
-                0 if i.ctx.result != 0 && i.ctx.result < i.ctx.mem_size => {
+                0 if i.ctx.result != 0 && i.ctx.result < memory(p).1 => {
                     // SAFETY: global 0 (the stack pointer) is the first u64
-                    // at `globals`, which the supervisor mapped for this
-                    // instance; this thread holds its lock.
-                    unsafe { (i.ctx.globals as *mut u64).write(i.ctx.result) };
+                    // of the globals, which the supervisor mapped for this
+                    // instance after its record; this thread holds its lock.
+                    let globals = sandbox::info(k) + sandbox::globals_offset();
+                    unsafe { (globals as *mut u64).write(i.ctx.result) };
                     run(p, i.resume, &[])
                 }
                 0 => run(p, i.start, &[]),
@@ -136,7 +235,7 @@ fn fresh(i: &mut Instance) {
             let _ = sys::unmap(attached);
         }
         let _ = sys::unmap(placeholder);
-        if sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE).is_err() {
+        if sys::map(cell::SELF_SPACE, placeholder, v, keyed(k, perm::READ | perm::WRITE)).is_err() {
             rt::println!("sandbox: {}: cannot map its attach window", i.name());
             sys::abort();
         }
@@ -156,14 +255,31 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 /// Runs the compiled function at offset `off` of the instance's code.
+/// With memory keys, only the keys [`allowed`] are open while it runs.
 fn run(p: *mut Instance, off: u64, args: &[u64]) -> u32 {
+    let t = thread_index() as usize;
+    let keys = KEYS.load(Ordering::Relaxed);
+    let pkru = if keys { allowed(p, t as u64) } else { 0 };
     // SAFETY: the code at `code` was compiled for this instance by the
     // supervisor, with the entry trampoline at offset 0; the context
-    // points at the instance's memory, globals and table.
+    // points at the instance's memory, globals and table. `CURRENT` is
+    // this thread's entry (host memory).
     unsafe {
         let code = (*p).code;
         let entry: Entry = core::mem::transmute(code as *const ());
-        entry(&raw mut (*p).ctx, args.as_ptr(), args.len() as u64, code + off)
+        let ctx = &raw mut (*p).ctx;
+        let current = &raw mut CURRENT;
+        let outer = (*current)[t];
+        (*current)[t] = pkru;
+        if keys {
+            wrpkru(pkru);
+        }
+        let status = entry(ctx, args.as_ptr(), args.len() as u64, code + off);
+        if keys {
+            wrpkru(0);
+        }
+        (*current)[t] = outer;
+        status
     }
 }
 
@@ -293,8 +409,11 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
             }
             Err(why) => {
                 (*p).ctx.result = why;
-                if fused_in != 0 {
-                    // The trap unwinds the caller's request: it reports it.
+                // The trap unwinds the caller's request: it reports it.
+                // `fused_in` is on the callee's page, so only an
+                // instance's context is believed.
+                let k = fused_in.wrapping_sub(sandbox::info(0)) / (sandbox::info(1) - sandbox::info(0));
+                if fused_in != 0 && k < sandbox::MAX_INSTANCES && fused_in == sandbox::info(k) {
                     (*(fused_in as *mut Ctx)).result = why;
                 }
                 trap::HOST
@@ -305,8 +424,7 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
 
 /// The native address of `len` bytes at `addr` in the instance's memory.
 fn native(p: *mut Instance, addr: u64, len: u64) -> Result<u64, u64> {
-    // SAFETY: this thread holds the instance's lock.
-    let (base, size) = unsafe { ((*p).ctx.mem_base, (*p).ctx.mem_size) };
+    let (base, size) = memory(p);
     in_memory(addr, len, size).map(|off| base + off).ok_or(BAD_POINTER)
 }
 
@@ -409,8 +527,8 @@ fn map_attached(p: *mut Instance, a: [u64; 6]) -> Done {
     let at = i.attach_base + n * 4096;
     let v = sandbox::memory(i.index) + at;
     sys::unmap(placeholder)?;
-    if let Err(e) = sys::map(cell::SELF_SPACE, frame, v, a[3]) {
-        let _ = sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE);
+    if let Err(e) = sys::map(cell::SELF_SPACE, frame, v, keyed(i.index, a[3])) {
+        let _ = sys::map(cell::SELF_SPACE, placeholder, v, keyed(i.index, perm::READ | perm::WRITE));
         return Err(e.into());
     }
     i.attach_used |= 1 << n;
@@ -427,7 +545,7 @@ fn unmap_attached(p: *mut Instance, h: u64) -> Done {
     sys::unmap(h)?;
     let v = sandbox::memory(i.index) + i.attach_base + n * 4096;
     let placeholder = ATTACH_SLOTS + i.index * ATTACH_PAGES + n;
-    if sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE).is_err() {
+    if sys::map(cell::SELF_SPACE, placeholder, v, keyed(i.index, perm::READ | perm::WRITE)).is_err() {
         return Err(Fail::Stop(BAD_POINTER));
     }
     i.attached[n as usize] = 0;
@@ -455,9 +573,11 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
     for c in 0..MAX_CAPS as usize {
         real.recv_slots[c] = opt_slot(p, cell_buf.recv_slots[c])?;
     }
-    if n == nr::SEND && a[0] == cell::SUPERVISOR && abi::info_label(a[1]) == cell::READY {
-        // The cell's server loop is about to wait for requests: from now
-        // on its handler can be called directly.
+    if matches!(n, nr::RECV | nr::REPLY_RECV) && a[0] == cell::SERVE {
+        // The cell's server loop waits for requests: from now on its
+        // handler can be called directly. Not earlier (at its `READY`):
+        // a direct call puts the capabilities it carries in the slots the
+        // cell names for its next receive, which are set only now.
         // SAFETY: this thread holds the instance's lock.
         unsafe { (*p).serving = 1 };
     }

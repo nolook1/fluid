@@ -81,6 +81,9 @@ fn imports(m: &Module) -> Result<[u8; import::MAX], &'static str> {
             b"fluid_fused" => (import::FUSED, &[Ty::I64; 6], Some(Ty::I64)),
             b"fluid_aux_get" => (import::NONE_HOST, &[], Some(Ty::I64)),
             b"fluid_aux_set" => (import::NONE_HOST, &[Ty::I64], None),
+            // The planted compiler bug of the memory-key test.
+            #[cfg(feature = "planted-bug")]
+            b"fluid_poke" => (import::NONE_HOST, &[Ty::I64; 2], None),
             _ => return Err("imports a function the sandbox does not provide"),
         };
         // `fluid_syscall` also takes two pointers (i32) after the words.
@@ -118,6 +121,7 @@ fn map_bytes(
     space: u64,
     mem: u64,
     s: &mut Slots,
+    key: &dyn Fn(usize) -> u64,
     each: &mut dyn FnMut(u64, u64),
 ) -> Result<(), &'static str> {
     let e = |_| "out of memory or slots";
@@ -126,7 +130,7 @@ fn map_bytes(
         let v = at + i as u64 * PAGE;
         sys::retype(mem, kind::FRAME, 1, slots::SELF_CAP_TABLE, f).map_err(e)?;
         fill(f, 0, chunk)?;
-        sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        sys::map(space, f, v, perm::READ | perm::WRITE | key(i)).map_err(e)?;
         each(f, v);
     }
     Ok(())
@@ -141,23 +145,30 @@ pub struct Started {
     pub table: u64,
     /// Instance `k`'s host thread.
     pub threads: [u64; sb::MAX_INSTANCES as usize],
+    /// Offset of the trap exit in instance `k`'s code
+    /// (`cellir::x64::Compiled::exit`).
+    pub exits: [u32; sb::MAX_INSTANCES as usize],
 }
 
 /// Where the supervisor sees instance `k`'s record (`rt::sandbox::Instance`).
 pub const fn record_view(k: u64) -> u64 {
-    0x5000_0000 + k * PAGE
+    0x5000_0000 + k * RECORD_PAGES * PAGE
 }
+
+/// Pages of the record before the globals.
+const RECORD_PAGES: u64 = sb::globals_offset() / PAGE;
 
 /// Instance `k`'s record, through the supervisor's view of it. Fields the
 /// host owns may change under it: only atomics and plain stores of
 /// fields the host does not touch meanwhile (the cell is stopped).
 pub fn record(k: usize) -> &'static mut Instance {
-    // SAFETY: `start` mapped the record's first page there, read-write, for
-    // the life of the sandbox; the record fits in that page.
+    // SAFETY: `start` mapped the record's pages there, read-write, for
+    // the life of the sandbox; the record fits in them.
     unsafe { &mut *(record_view(k as u64) as *mut Instance) }
 }
 
-const _: () = assert!(size_of::<Instance>() as u64 <= PAGE);
+const _: () = assert!(size_of::<Instance>() as u64 <= RECORD_PAGES * PAGE);
+const _: () = assert!(core::mem::offset_of!(Instance, index) as u64 == PAGE);
 
 /// Where the supervisor maps an IR cell's pages, shadows and pristine
 /// copies: the upper half of the cell's checkpoint window, so they do not
@@ -207,8 +218,17 @@ pub fn start(
     }
     let manifests = &manifests[..members.len()];
     let mut threads = [0u64; sb::MAX_INSTANCES as usize];
+    let mut exits = [0u32; sb::MAX_INSTANCES as usize];
     for (k, (member, man)) in members.iter().zip(manifests).enumerate() {
         let k64 = k as u64;
+        // The memory-key rung: this cell's pages and its thread's stack get
+        // their own protection keys when the CPU has them.
+        let keyed = sb::keys_on();
+        if keyed && k64 >= sb::KEYED {
+            return Err("more IR cells than protection keys");
+        }
+        let (mem_key, stack_key) =
+            if keyed { (perm::key(sb::memory_key(k64)), perm::key(sb::stack_key(k64))) } else { (0, 0) };
         if man.pci.is_some() {
             return Err("an IR cell asks for a PCI device, which the sandbox does not offer yet");
         }
@@ -263,6 +283,7 @@ pub fn start(
         };
         // Code: compiled here, vouched for, read+execute in the host.
         let compiled = cellir::x64::compile_fused(&module, &links[..nlinks]);
+        exits[k] = compiled.exit;
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();
             sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
@@ -293,7 +314,7 @@ pub fn start(
                     fill(f, (a - lo) as usize, &d.bytes[(a - start) as usize..(b - start) as usize])?;
                 }
             }
-            sys::map(space, f, sb::memory(k64) + lo, perm::READ | perm::WRITE).map_err(e)?;
+            sys::map(space, f, sb::memory(k64) + lo, perm::READ | perm::WRITE | mem_key).map_err(e)?;
             if man.heap > 0 && (heap_at..heap_at + man.heap * PAGE).contains(&lo) {
                 // Back to back from the same memory, so contiguous.
                 let window = sb::SLOT_BASE + k64 * sb::WINDOW + abi::HEAP_FRAMES + (lo - heap_at) / PAGE;
@@ -361,6 +382,7 @@ pub fn start(
             served_cycles: 0,
             handler_cycles: 0,
             fused,
+            _pad: [0; sb::CTX_PAD],
         };
         let bytes = rec.as_mut_ptr() as *mut u8;
         // SAFETY: `rec` is at least `size` bytes and 8-byte aligned; the
@@ -376,16 +398,20 @@ pub fn start(
         }
         // SAFETY: as above.
         let rec_bytes = unsafe { core::slice::from_raw_parts(bytes, size) };
-        let mut first = 0;
-        map_bytes(&rec_bytes[..globals_at], info, space, mem, s, &mut |f, _| {
-            if first == 0 {
-                first = f;
-            }
+        let mut frames = [0; RECORD_PAGES as usize];
+        // The context's page has the cell's key; the host's part key 0.
+        let rec_key = |i: usize| if i == 0 { mem_key } else { 0 };
+        map_bytes(&rec_bytes[..globals_at], info, space, mem, s, &rec_key, &mut |f, v| {
+            frames[((v - info) / PAGE) as usize] = f;
         })?;
-        let view = s.take();
-        sys::derive(first, me, view, R | W, 0).map_err(e)?;
-        sys::map(slots::SELF_SPACE, view, record_view(k64), perm::READ | perm::WRITE).map_err(e)?;
-        map_bytes(&rec_bytes[globals_at..], info + globals_at as u64, space, mem, s, &mut shadow)?;
+        for (n, f) in frames.into_iter().enumerate() {
+            let view = s.take();
+            sys::derive(f, me, view, R | W, 0).map_err(e)?;
+            let at = record_view(k64) + n as u64 * PAGE;
+            sys::map(slots::SELF_SPACE, view, at, perm::READ | perm::WRITE).map_err(e)?;
+        }
+        let globals = info + globals_at as u64;
+        map_bytes(&rec_bytes[globals_at..], globals, space, mem, s, &|_| mem_key, &mut shadow)?;
         drop(rec);
 
         // The shadows: the supervisor's view of each page and a copy of it.
@@ -430,7 +456,7 @@ pub fn start(
             let f = s.take();
             sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
             let v = sb::stack_top(k64) - (sb::STACK_PAGES - i) * PAGE;
-            sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+            sys::map(space, f, v, perm::READ | perm::WRITE | stack_key).map_err(e)?;
         }
         let fault = s.take();
         sys::derive(fault_ep, me, fault, W, sb::fault_badge(host_id, k64)).map_err(e)?;
@@ -452,5 +478,5 @@ pub fn start(
         let arg = sb::entry_arg(k as u64, sb::START);
         sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, arg).map_err(|_| "thread start")?;
     }
-    Ok(Started { entry: elf.entry, table, threads })
+    Ok(Started { entry: elf.entry, table, threads, exits })
 }

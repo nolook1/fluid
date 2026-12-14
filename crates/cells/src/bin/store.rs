@@ -141,6 +141,24 @@ impl Store for Server {
     fn bench(&mut self, ops: u64) -> Result<u64, u64> {
         bench(&mut self.remote, ops.min(SLOTS as u64 * 8))
     }
+    fn stray(&mut self, addr: u64) -> Result<u64, u64> {
+        #[cfg(all(feature = "planted-bug", target_arch = "x86"))]
+        {
+            unsafe extern "C" {
+                /// The planted compiler bug: an unchecked store.
+                fn fluid_poke(addr: u64, value: u64);
+            }
+            // SAFETY: none: this is the bug under test.
+            unsafe { fluid_poke(addr, 0xdead_beef) };
+            Ok(0)
+        }
+        #[cfg(not(all(feature = "planted-bug", target_arch = "x86")))]
+        {
+            let _ = addr;
+            Err(err::UNSUPPORTED)
+        }
+    }
+
     fn local(&mut self, ops: u64) -> Result<u64, u64> {
         // SAFETY: one request at a time; nothing else uses LOCAL.
         let local = &raw mut LOCAL;

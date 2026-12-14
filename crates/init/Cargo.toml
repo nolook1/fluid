@@ -17,3 +17,8 @@ boot-abi = { path = "../boot-abi" }
 substrate-core = { path = "../substrate-core" }
 rt = { path = "../rt" }
 cellir = { path = "../cellir" }
+
+[features]
+# Test builds only: compile the planted compiler bug (cellir's
+# `planted-bug`) and let IR cells import `fluid_poke`.
+planted-bug = ["cellir/planted-bug"]

@@ -60,6 +60,9 @@ const IR_CELLS: [(&str, &[u8]); 7] = [
 /// Where cells start (`FLUID_SANDBOX`, comma-separated, chosen at build
 /// time): those named run on the sandbox rung if the invariants allow it
 /// (`rt::placement::allowed`), everything else on the address-space rung.
+/// Page-fault error code bit: a protection key denied the access.
+const PF_PROTECTION_KEY: u64 = 1 << 5;
+
 const SANDBOX: &str = env!("FLUID_SANDBOX");
 
 /// `policy`: the placement policy cell runs and may move cells between
@@ -1312,7 +1315,16 @@ impl Supervisor {
             // The cell's own thread was restarted; another thread waits.
             return (m.words[1] == 0).then_some(0);
         }
-        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
+        // A protection key stopped an access (the memory-key rung): the
+        // code of the cell it was in takes its trap exit, as if it had
+        // trapped, and the host recovers that cell alone.
+        if m.label == label::FAULT | 14
+            && m.words[2] & PF_PROTECTION_KEY != 0
+            && let Some(r) = self.key_fault(m)
+        {
+            return Some(r);
+        }
+        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3 && m.words[2] & PF_PROTECTION_KEY == 0;
         if write_fault {
             let addr = m.words[0];
             let ckpts = &mut self.ckpts[IR_CKPT..];
@@ -1351,6 +1363,26 @@ impl Supervisor {
             println!("supervisor: sandbox could not be restarted: {why}");
         }
         None
+    }
+
+    /// A protection-key fault on a sandbox thread. If it was in an IR
+    /// cell's compiled code, sends that code to its trap exit with
+    /// [`sb::trap::MEMORY_KEY`] and resumes the thread; `None` if it was
+    /// anywhere else (the host's own code: the whole sandbox restarts).
+    fn key_fault(&mut self, m: &sys::Msg) -> Option<u64> {
+        let host = self.host.as_ref()?;
+        let t = ((m.badge >> 8) as usize).checked_sub(1)?;
+        let thread = *host.started.threads.get(t)?;
+        let (addr, rip) = (m.words[0], m.words[1]);
+        let span = sb::code(1) - sb::code(0);
+        let q = rip.checked_sub(sb::code(0))? / span;
+        let member = self.members.get().get(q as usize)?;
+        let mut regs = sys::thread_read_registers(thread).ok()?;
+        regs[0] = u64::from(sb::trap::MEMORY_KEY); // rax
+        regs[15] = sb::code(q) + u64::from(host.started.exits[q as usize]); // rip
+        sys::thread_write_registers(thread, &regs).ok()?;
+        println!("supervisor: memory key stopped {} accessing {addr:#x} (rip {rip:#x})", member.name);
+        Some(0)
     }
 
     /// Per-cell recovery in the sandbox: IR cell `k` trapped. Stops its

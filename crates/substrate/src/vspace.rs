@@ -50,9 +50,15 @@ pub fn root_of(space: u64) -> u64 {
 
 /// Maps the frame in slot `frame_slot` into `space` at `vaddr`.
 pub fn map(space: u64, frame_slot: SlotRef, frame: Cap, vaddr: u64, perms: u64) -> Result<(), Error> {
-    if vaddr >= USER_TOP || !vaddr.is_multiple_of(PAGE_SIZE) || perms & !(perm::READ | perm::WRITE | perm::EXECUTE) != 0
+    if vaddr >= USER_TOP
+        || !vaddr.is_multiple_of(PAGE_SIZE)
+        || perms & !(perm::READ | perm::WRITE | perm::EXECUTE | perm::KEY_MASK) != 0
     {
         return Err(Error::InvalidArgument);
+    }
+    let key = (perms & perm::KEY_MASK) >> perm::KEY_SHIFT;
+    if key != 0 && !crate::arch::pku() {
+        return Err(Error::NotSupported);
     }
     let want = Rights((perms & 7) as u8); // perm bits equal the R/W/X rights bits
     if !frame.rights.contains(want) {
@@ -85,6 +91,7 @@ pub fn map(space: u64, frame_slot: SlotRef, frame: Cap, vaddr: u64, perms: u64) 
     if device {
         f |= flags::NO_CACHE | flags::WRITE_THROUGH;
     }
+    f |= key << 59; // the protection key (ignored by the CPU without CR4.PKE)
     let root = a.root;
     match paging::map(&mut Pool(space), root, vaddr, frame.object, PageSize::Size4K, f) {
         Ok(()) => {}

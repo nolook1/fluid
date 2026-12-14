@@ -104,6 +104,9 @@ bench = false
 # Test builds only: drivers crash themselves at random points (Phase 3
 # fault-injection tests).
 inject-faults = []
+# Test builds only: the store cell's `stray` imports the planted compiler bug
+# (`fluid_poke`, see cellir's `planted-bug`).
+planted-bug = []
 
 [dependencies]
 rt = { path = "../rt" }

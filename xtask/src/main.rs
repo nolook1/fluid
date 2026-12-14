@@ -55,13 +55,14 @@ fn main() -> ExitCode {
         Some("placement") => placement_test(),
         Some("reclaim") => reclaim_test(),
         Some("fused") => fused_test(),
+        Some("keys") => keys_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|repro|size|verify|ci> [--release] [--check]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|repro|size|verify|ci> [--release] [--check]"
             );
             return ExitCode::from(2);
         }
@@ -174,9 +175,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .env("FLUID_FUSE", b.fuse)
             .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
             .env("FLUID_THIRD_PARTY", b.third_party);
-        if pkg == "cells" {
-            cmd.args(cells_features(b));
-        }
+        cmd.args(package_features(b, pkg));
         // Cells are embedded in init, so their debug information would be
         // loaded into memory: strip it.
         let strip = if pkg == "cells" { "-Cstrip=debuginfo" } else { "-Cstrip=none" };
@@ -279,7 +278,7 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
         .arg(format!("+{toolchain}"))
         .args(["build", "--release", "--quiet", "--package", "cells"])
         .args(IR_CELLS.iter().flat_map(|c| ["--bin", c]))
-        .args(cells_features(b))
+        .args(package_features(b, "cells"))
         .args(["-Zbuild-std=core", "-Zjson-target-spec", "--target"])
         .arg(codegen.join("targets/fluid-cell.json"))
         .arg("--target-dir")
@@ -290,9 +289,10 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
     Ok(ir_dir.join("fluid-cell").join("release"))
 }
 
-/// `--features` for the cells package, from the build's `cells/…` features.
-fn cells_features(b: &Build) -> Vec<String> {
-    let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("cells/")).collect();
+/// `--features` for a package, from the build's `<package>/…` features.
+fn package_features(b: &Build, pkg: &str) -> Vec<String> {
+    let prefix = format!("{pkg}/");
+    let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix(prefix.as_str())).collect();
     if f.is_empty() { vec![] } else { vec!["--features".into(), f.join(",")] }
 }
 
@@ -335,6 +335,9 @@ fn ovmf() -> Result<(PathBuf, PathBuf)> {
 /// (q35, qemu64 CPU, 256 MiB, one CPU) so runs are comparable.
 /// Run QEMU with `-icount` (see [`qemu`]).
 static ICOUNT: AtomicBool = AtomicBool::new(false);
+/// Give the emulated CPU protection keys (the memory-key rung). Off by
+/// default, like the first real target (a Kaby Lake MacBook Pro).
+static PKU: AtomicBool = AtomicBool::new(false);
 
 fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let (code, vars) = ovmf()?;
@@ -342,7 +345,8 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let vars_copy = esp.with_extension("vars.fd");
     copy(&vars, &vars_copy)?;
     let mut cmd = Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()));
-    cmd.args(["-machine", "q35", "-cpu", "qemu64,+nx", "-m", "256M", "-smp", "1"])
+    let cpu = if PKU.load(Ordering::Relaxed) { "qemu64,+nx,+pku" } else { "qemu64,+nx" };
+    cmd.args(["-machine", "q35", "-cpu", cpu, "-m", "256M", "-smp", "1"])
         .args(["-display", "none", "-no-reboot", "-net", "none"])
         // One time-stamp tick per guest instruction: measurements become
         // exact instruction counts, the same on every run and machine.
@@ -955,6 +959,56 @@ fn fused_test() -> Result {
     Ok(())
 }
 
+/// Phase 8, the memory-key rung (on an emulated CPU with protection keys):
+/// a planted compiler bug lets the store cell's code store outside its
+/// memory, into the host's data and into other cells; each store must
+/// fault, roll back only the store cell, and leave the others working. Then the cost of
+/// the keys on the sandbox rung's storage path, in instructions.
+fn keys_test() -> Result {
+    eprintln!("xtask: memory-key test: a planted compiler bug stores outside the cell");
+    let image = root().join("target").join("keys-test.img");
+    let sandbox = "console,shell,store,ramdisk";
+    let mut b = Build::new(true, &["qemu-exit", "init/planted-bug", "cells/planted-bug"]);
+    b.policy = false;
+    b.sandbox = sandbox;
+    let esp = build(&b)?;
+    PKU.store(true, Ordering::Relaxed);
+    ICOUNT.store(true, Ordering::Relaxed);
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let script = ["keytest host", "keytest cells", "store test 50", "store bench 200", "halt"];
+    let run = shell_session(&esp, &image, &script, None, true);
+    PKU.store(false, Ordering::Relaxed);
+    let (code, out) = run?;
+    let _ = fs::write(root().join("target").join("keys-test.log"), &out);
+    let stopped = out.matches("supervisor: memory key stopped store").count();
+    let through = out.matches(": went through").count();
+    if code != QEMU_SUCCESS || !out.contains("pku: protection keys on") {
+        return Err(format!("memory-key test: status {code}, or no protection keys"));
+    }
+    // Host data and three other cells' memory: stopped. Its own: allowed.
+    if stopped != 4 || through != 1 {
+        return Err(format!("memory-key test: {stopped} of 4 stray stores stopped, {through} went through"));
+    }
+    if !out.contains("store: 50 keys put and read back; all correct") {
+        return Err("memory-key test: the other cells did not keep working".into());
+    }
+    let (keyed, _) = store_bench(&out)?;
+    // The same path without keys, same build.
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, out) = shell_session(&esp, &image, &["store bench 200", "halt"], None, false)?;
+    ICOUNT.store(false, Ordering::Relaxed);
+    if code != QEMU_SUCCESS || !out.contains("pku: absent") {
+        return Err(format!("memory-key test: the run without keys failed (status {code})"));
+    }
+    let (plain, _) = store_bench(&out)?;
+    eprintln!(
+        "xtask: memory-key test passed: {stopped} stray stores stopped, the store cell alone recovered; \
+         sandbox rung {keyed} instructions per operation with keys, {plain} without ({:+.1}%)",
+        (keyed as f64 / plain.max(1) as f64 - 1.0) * 100.0
+    );
+    Ok(())
+}
+
 /// Phase 7 "done when": under memory pressure, the pager's ECS reclaim
 /// stalls the workload less than the FIFO baseline, with every page's
 /// contents intact.
@@ -1253,6 +1307,7 @@ fn test() -> Result {
     reclaim_test()?;
     undo_test()?;
     fused_test()?;
+    keys_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

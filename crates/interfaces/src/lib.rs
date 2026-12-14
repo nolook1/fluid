@@ -186,5 +186,9 @@ rt::interface! {
         /// The same with a block device inside this cell (the same code,
         /// compiled as one cell: the monolithic reference).
         4 Idempotent fn local(ops);
+        /// Test builds only (`planted-bug`): a store at `addr` that the
+        /// compiler does not bounds-check, as a miscompiled access would
+        /// be. Otherwise `err::UNSUPPORTED`.
+        5 Irreversible fn stray(addr);
     }
 }

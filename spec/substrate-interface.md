@@ -182,6 +182,11 @@ protect(space: CapIdx, vaddr: u64, perms: Perms)          // copy-on-write check
   requires  as for map, against the existing frame's capability
   ensures   permissions narrowed or restored; never wider than the frame cap allows
 
+map(…, perms | key(k))                                     // Phase 8, memory keys
+  requires  protection keys on (CR4.PKE), else NotSupported (for k ≠ 0)
+  ensures   the user page carries protection key k (0..=15); each thread's
+            PKRU decides which keys it may read and write
+
 page_bits(first: CapIdx, count: 1..=64) -> (accessed: u64, dirty: u64)   // Phase 7
   requires  slots first..first+count hold Frame caps with Read
   ensures   bit i of each mask: the mapping recorded in cap first+i was
@@ -362,6 +367,7 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | `retype` | `retype(mem, kind, size, dest_table, dest_index)`, one object per call. |
 | `derive` | As specified. `Memory` and `Interrupt` capabilities cannot be derived in v0; revoking a `Memory` capability destroys everything carved from it and resets it. |
 | `map` / `unmap` / `protect` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` and `protect(frame, perms)` take the frame capability instead of `(space, vaddr)`. `protect` switches a data mapping between read-only and read-write only; code and I/O mappings cannot be changed. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. |
+| Protection keys (Phase 8) | If the CPU has PKU (CPUID 7.ECX[3]) the substrate sets CR4.PKE at boot and says so (`pku: protection keys on`); user code sees it as OSPKE. `map` takes a key in perms bits 8..=11 (`perm::key`), written to PTE bits 59..=62. Each thread's PKRU is saved with its registers on every entry and restored when it runs; `thread_start` resets it to 0 (every key allowed). User code changes its own PKRU with `wrpkru`, which the substrate does not police: which code may execute `wrpkru` is the sandbox host's business (§ memory-key rung in `cells.md`). A key violation is an ordinary page fault with error-code bit 5 set. Kernel pages are supervisor pages, which keys do not affect, and the substrate reaches user memory only through its direct map. |
 | I5, I6 | Enforced. |
 | I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. The substrate sets `Trusted` for init's boot-loaded image; `vouch(code_signing, frame, table, index)` (Phase 4) sets it on a read+execute copy of a frame that is not writable, for whoever holds `CodeSigning` (init's supervisor, for the code its IR compiler writes and for the sandbox host built into init). The supervisor then deletes its own writable capability to the frame, so nothing can write vouched code; the substrate does not check that last step itself (it cannot see whether another, writable capability to the same frame survives). Native cells loaded by the supervisor stay untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
 | Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`, `thread_read_registers` / `thread_write_registers` (general registers, rip, rsp and the status flags, through the caller's IPC buffer; segments and IF/IOPL cannot be changed), `thread_abandon_reply`. 32 priorities, 10 ms time slice; within a priority, earliest passport deadline first, then round-robin (Phase 5; the scan is linear in the threads ready at that priority). |
@@ -372,5 +378,5 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. `VOUCH` (Phase 4) is described under I7. `PAGE_BITS` (Phase 7) is as §7.2: a pager cell learns which of its pages were used through the frame capabilities it holds; there is no global page table to read. |
 | Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
 | Multicore | One CPU (O4 unchanged). |
-| Size (§11) | 3,849 lines counted by `cargo xtask size`, which CI fails above 10,000. |
+| Size (§11) | 3,893 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

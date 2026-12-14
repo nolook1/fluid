@@ -172,6 +172,9 @@ pub enum ThreadState {
 pub struct Tcb {
     pub hdr: ObjHeader,
     pub regs: Frame,
+    /// The thread's PKRU (protection-key rights), saved and restored with
+    /// its registers when keys are on. Zero (every key allowed) at start.
+    pub pkru: u64,
     pub state: ThreadState,
     pub prio: u8,
     /// Set while blocked sending a `call` (expects a reply).

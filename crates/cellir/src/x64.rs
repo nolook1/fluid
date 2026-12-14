@@ -127,6 +127,11 @@ pub struct Compiled {
     /// Canonical signature of each function: equal signatures get the
     /// same number, so an indirect call compares one integer.
     pub sigs: Vec<u64>,
+    /// Offset of the entry trampoline's exit path: with the trap code in
+    /// `eax` and `r15` at the context, jumping here returns from the
+    /// entry as a trap would (how the memory-key rung stops code that a
+    /// protection key faulted).
+    pub exit: u32,
 }
 
 impl Compiled {
@@ -374,6 +379,8 @@ pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
             b"fluid_fused" if sig.params == [Ty::I64; 6] && sig.result == Some(Ty::I64) => {
                 fused_stub(&mut a, i as u32, links)
             }
+            #[cfg(feature = "planted-bug")]
+            b"fluid_poke" if sig.params == [Ty::I64; 2] && sig.result.is_none() => poke(&mut a),
             _ => import_stub(&mut a, i as u32, sig),
         }
     }
@@ -400,7 +407,7 @@ pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
         let rel = to as i64 - (at as i64 + 4);
         a.b[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
-    Compiled { code: a.b, funcs, sigs }
+    Compiled { code: a.b, funcs, sigs, exit: exit as u32 }
 }
 
 /// Emits the entry trampoline; returns the offset of its exit path.
@@ -509,6 +516,16 @@ fn aux_set(a: &mut Asm) {
     prologue(a, 1, 1, false, Zero::All);
     a.get(RAX, 0);
     a.mov_store(true, mem(R15, AUX), RAX);
+    epilogue(a, false);
+}
+
+/// The planted bug: a store to an absolute address, unchecked.
+#[cfg(feature = "planted-bug")]
+fn poke(a: &mut Asm) {
+    prologue(a, 2, 2, false, Zero::All);
+    a.get(RAX, 0);
+    a.get(RCX, 1);
+    a.mov_store(true, mem(RAX, 0), RCX);
     epilogue(a, false);
 }
 

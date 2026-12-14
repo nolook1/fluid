@@ -135,6 +135,9 @@ pub fn save_current(frame: &Frame) {
     let t = current();
     if t != 0 {
         tcb(t).regs.copy_from(frame);
+        if crate::arch::pku() {
+            tcb(t).pkru = u64::from(crate::arch::rdpkru());
+        }
     }
 }
 
@@ -192,6 +195,9 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
             continue;
         };
         frame.copy_from(&tcb(t).regs);
+        if crate::arch::pku() {
+            crate::arch::wrpkru(tcb(t).pkru as u32);
+        }
         // Never trust saved selectors or flags: always user mode, interrupts
         // on, IOPL 0, no trap flag.
         frame.cs = cpu::USER_CS as u64;

@@ -110,6 +110,48 @@ pub unsafe fn write_cr4(v: u64) {
     unsafe { core::arch::asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
 }
 
+/// Whether protection keys for user pages are on (CR4.PKE); set once at
+/// boot by [`enable_pku`].
+static PKU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turns on protection keys for user pages if the CPU has them (CPUID
+/// leaf 7, ECX bit 3). Afterwards every user page carries a key (bits
+/// 59..=62 of its entry) and each thread's PKRU says which keys it may
+/// read or write. Kernel pages are not affected.
+pub fn enable_pku() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    let on = __cpuid_count(0, 0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 3 != 0;
+    if on {
+        // SAFETY: the CPU reports PKU; with PKRU = 0 (its reset value)
+        // every key allows everything, so nothing changes until a thread
+        // writes its PKRU.
+        unsafe { write_cr4(read_cr4() | 1 << 22) };
+        PKU.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    on
+}
+
+pub fn pku() -> bool {
+    PKU.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The running thread's PKRU. Only when [`pku`] is on.
+pub fn rdpkru() -> u32 {
+    let v: u32;
+    // SAFETY: CR4.PKE is set (caller checked `pku`); rdpkru only reads.
+    unsafe {
+        core::arch::asm!("rdpkru", in("ecx") 0, out("eax") v, out("edx") _, options(nomem, nostack, preserves_flags))
+    };
+    v
+}
+
+/// Sets PKRU. Only when [`pku`] is on. PKRU only restricts user pages,
+/// which the substrate never touches through user addresses.
+pub fn wrpkru(v: u32) {
+    // SAFETY: as above; the substrate's own pages are supervisor pages.
+    unsafe { core::arch::asm!("wrpkru", in("eax") v, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
+}
+
 /// Writes a model-specific register.
 ///
 /// # Safety
