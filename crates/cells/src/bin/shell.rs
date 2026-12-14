@@ -522,6 +522,26 @@ impl Shell {
             // Crashes the shell itself: it restarts from scratch and
             // attaches its frames to its servers again.
             b"crash" => panic!("crash requested"),
+            b"kv" if rest == b"attach" => {
+                // A frame whose first word makes kv crash while taking
+                // it, then the same frame with an ordinary word: the
+                // rollback must have dropped the first copy, or the second
+                // lands on it.
+                let mut k = KvClient::new(self.kv.ep);
+                let word = |w: u64| {
+                    self.fs_buf.bytes()[..8].copy_from_slice(&w.to_le_bytes());
+                };
+                word(interfaces::KV_CRASH_ON_ATTACH);
+                let first = k.attach(HEAP_FRAMES + 1);
+                word(7);
+                let second = k.attach(HEAP_FRAMES + 1);
+                self.fs_buf.bytes()[..8].fill(0);
+                self.out(match (first, second) {
+                    (Err(_), Ok(7)) => b"kv attach: kv crashed taking a frame, rolled back, and took the next one\n",
+                    (Ok(_), _) => b"kv attach: kv did not crash\n",
+                    _ => b"kv attach: kv could not take a frame after its rollback\n",
+                });
+            }
             b"kv" if rest == b"crash" => {
                 let r = self.kv.crash();
                 self.out(if r == Err(err::RESTARTED) {

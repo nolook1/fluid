@@ -336,10 +336,11 @@ pub fn serve(
     // Requests served since the last load report to the supervisor.
     let served = core::cell::Cell::new(0u64);
     let checkpointed = crate::sys::identify(crate::cell::CHECKPOINT).is_ok();
+    // Commits; true if the cell was rolled back to this commit since.
     let commit = || {
-        if checkpointed {
-            let _ = crate::sys::call(crate::cell::CHECKPOINT, crate::cell::COMMIT, [0; 4]);
-        }
+        checkpointed
+            && matches!(crate::sys::call(crate::cell::CHECKPOINT, crate::cell::COMMIT, [0; 4]),
+                Ok(m) if m.words[0] == crate::cell::ROLLED_BACK)
     };
     // One request, from either an IPC message or a direct call: returns
     // the reply label and value.
@@ -381,13 +382,17 @@ pub fn serve(
         }
         // The request is complete: this state is the new checkpoint. A
         // crash in the next request rolls back to here.
-        commit();
+        if commit() {
+            drop_unclaimed(slot.get());
+        }
         match result {
             Ok(v) => (OK, v),
             Err(e) => (ERR, e),
         }
     };
-    commit();
+    if commit() {
+        drop_unclaimed(slot.get());
+    }
     #[cfg(target_arch = "x86")]
     {
         let h: *mut (dyn FnMut(&Msg) -> (u64, u64) + '_) = &mut handle;
@@ -416,8 +421,13 @@ pub fn serve(
                     // Into the checkpoint now: a crash in the very first
                     // request must find the loop resumable, not start the
                     // cell from scratch (which attaches its frames again).
-                    commit();
+                    let _ = commit();
                 }
+            }
+            // Rolled back to the last checkpoint by the sandbox host.
+            // SAFETY: as above.
+            if unsafe { (&raw mut RESUMED).replace(false) } {
+                drop_unclaimed(slot.get());
             }
         }
         let mut next = ipc::recv(ep, &[slot.get()]);
@@ -461,6 +471,23 @@ fn serve_irreversible(m: &Msg, dispatch: &mut impl FnMut(&Msg) -> Result<u64, u6
     r
 }
 
+/// Capabilities that arrived after the checkpoint the cell was just
+/// rolled back to (a frame attached in the request that crashed): the
+/// restored state does not know them, so the next one would collide with
+/// them. Drops them, and their mappings, from `first` (the next slot the
+/// restored server loop will offer) on.
+fn drop_unclaimed(first: u64) {
+    for s in first..(first + 4).min(crate::cell::HEAP_FRAMES) {
+        if crate::sys::identify(s).is_ok() {
+            drop_frame(s);
+        }
+    }
+}
+
+/// Set by [`resume`]: the server loop restarts after a rollback.
+#[cfg(target_arch = "x86")]
+static mut RESUMED: bool = false;
+
 /// The server loop, for [`resume`] (IR cells only).
 #[cfg(target_arch = "x86")]
 static mut RESUME: Option<*mut (dyn FnMut() + 'static)> = None;
@@ -490,7 +517,10 @@ pub fn resume() {
     // memory holds the frame it points into.
     if let Some(r) = unsafe { *(&raw const RESUME) } {
         // SAFETY: as above.
-        unsafe { (*r)() }
+        unsafe {
+            (&raw mut RESUMED).write(true);
+            (*r)()
+        }
     }
 }
 

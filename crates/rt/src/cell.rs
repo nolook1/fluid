@@ -28,6 +28,10 @@ pub const MEMINFO: u64 = 0x3e3f;
 /// checkpoint (copy-on-write, see `crates/init/src/supervisor.rs`).
 pub const CHECKPOINT: u64 = 16;
 pub const COMMIT: u64 = 0xc0aa17;
+/// Word 0 of the reply to [`COMMIT`] when the cell has just been rolled
+/// back to that commit: capabilities it received after it are still in
+/// its table, and the server loop drops them.
+pub const ROLLED_BACK: u64 = 0x0b0a_c4ed;
 /// I/O ports for the device the cell drives (`ports=` or `pci=`).
 pub const PORTS: u64 = 10;
 /// The device's interrupt (`irq=`), and a notification for the cell to

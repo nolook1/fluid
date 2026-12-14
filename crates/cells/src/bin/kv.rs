@@ -66,6 +66,18 @@ impl Kv for Table {
         panic!("crashing on request")
     }
 
+    /// Maps the frame and returns its first word, or crashes if it is
+    /// `KV_CRASH_ON_ATTACH` (the rollback must then drop the frame).
+    fn attach(&mut self, slot: u64) -> Result<u64, u64> {
+        let at = cell::map_attached(slot).map_err(|e| e as u64)?;
+        // SAFETY: a whole frame mapped read-write at `at`.
+        let word = unsafe { (at as usize as *const u64).read_volatile() };
+        if word == interfaces::KV_CRASH_ON_ATTACH {
+            panic!("crashing while attaching a frame");
+        }
+        Ok(word)
+    }
+
     /// The table moves with the cell when it changes rung: the length and
     /// sum, then each key and value (little-endian u64s).
     fn save_state(&mut self, out: &mut [u8]) -> Option<usize> {

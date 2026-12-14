@@ -851,7 +851,7 @@ fn restart_test() -> Result {
         // `bench outbox` request bumps ping's counter and then crashes the
         // pinger, whose replay must not bump it again.
         let script: &[&str] = if sandbox.is_empty() {
-            &["crash", "ls", "bench outbox", "bench crash", "halt"]
+            &["crash", "ls", "bench outbox", "bench crash", "kv attach", "kvtest 20", "halt"]
         } else {
             &["crash", "ls", "halt"]
         };
@@ -867,6 +867,8 @@ fn restart_test() -> Result {
             for w in [
                 "ping counted 1 then 2; the replays did not bump again",
                 "bench: the pinger cell crashed and was restarted",
+                "kv attach: kv crashed taking a frame, rolled back, and took the next one",
+                "kvtest: 20 keys stored, updated and checked; all correct",
             ] {
                 if !clean.contains(w) {
                     return Err(format!("restart test: expected {w:?} in the output"));
@@ -1143,6 +1145,7 @@ fn sandbox_test() -> Result {
             "cat readme.txt",
             "trace cat readme.txt",
             "bench crash-ping",
+            "kv attach",
             "bench 100",
             "halt",
         ],
@@ -1173,6 +1176,7 @@ fn sandbox_test() -> Result {
         "supervisor: cell ping crashed in the sandbox",
         "supervisor: ping restarted from its initial state",
         "bench: the ping cell crashed in the pinger's call and was restarted",
+        "kv attach: kv crashed taking a frame, rolled back, and took the next one",
         "bench: 100 calls to the ping cell",
     ] {
         if !out.contains(w) && !clean.contains(w) {

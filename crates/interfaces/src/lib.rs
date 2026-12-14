@@ -128,6 +128,11 @@ rt::interface! {
     }
 }
 
+/// Word 0 of a frame attached to the key-value cell: it crashes after
+/// taking the frame (and mapping it), before its checkpoint. Any other
+/// word is returned. Tests that a rollback drops the frame (`kv attach`).
+pub const KV_CRASH_ON_ATTACH: u64 = 0xdead_a77a;
+
 /// File-name area of the shared frame for [`Fs`] calls.
 pub const FS_NAME: u64 = 0;
 /// File-data area of the shared frame for [`Fs`] calls.
