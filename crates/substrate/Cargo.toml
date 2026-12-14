@@ -1,0 +1,24 @@
+[package]
+name = "substrate"
+description = "The fluid-boundary kernel substrate."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "substrate"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Run the in-kernel test suite instead of the normal boot path, then exit
+# QEMU through the isa-debug-exit device.
+ktest = ["qemu-exit"]
+# Deliberately panic after boot, to test the panic path end to end.
+ktest-panic = ["qemu-exit"]
+# Allow writing to the QEMU isa-debug-exit port. Never enable on hardware.
+qemu-exit = []
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }

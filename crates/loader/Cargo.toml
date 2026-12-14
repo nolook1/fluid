@@ -1,0 +1,15 @@
+[package]
+name = "loader"
+description = "The fluid UEFI loader: loads the substrate ELF from the boot volume and jumps to it."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fluid-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }

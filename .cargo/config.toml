@@ -1,0 +1,11 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# The substrate is linked at a fixed address in the top 2 GiB.
+[target.x86_64-unknown-none]
+rustflags = ["-C", "code-model=kernel", "-C", "relocation-model=static"]
+
+# Reproducible PE output: timestamp derived from content (/Brepro), and no
+# PDB, whose GUID and paths depend on the build directory.
+[target.x86_64-unknown-uefi]
+rustflags = ["-C", "link-arg=/Brepro", "-C", "link-arg=/DEBUG:NONE"]

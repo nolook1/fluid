@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/boot-abi", "crates/loader", "crates/substrate", "xtask"]
+# Only the host tool builds by default; the loader and substrate are built
+# for their own targets by `cargo xtask`.
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+codegen-units = 1
+

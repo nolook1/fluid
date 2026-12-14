@@ -1,0 +1,456 @@
+//! `cargo xtask <command>`: build, run, test and debug fluid.
+//!
+//! Host tool, standard library only. Commands:
+//!
+//! * `build [--release]`  build the loader and substrate and lay out an EFI
+//!   system partition under `target/esp/<profile>/`
+//! * `run [--release]`    boot in QEMU with the serial console on stdio
+//! * `gdb [--release]`    boot in QEMU paused, with a GDB stub on :1234,
+//!   and start GDB with the substrate's symbols (`--check`: non-interactive
+//!   smoke test that a breakpoint in the substrate is hit)
+//! * `test`               host unit tests, then boot the in-kernel test
+//!   suite and the panic-path test in QEMU
+//! * `repro`              build twice from different directories and check
+//!   the artifacts are bit-for-bit identical
+//! * `ci`                 everything CI runs: fmt, clippy, test, gdb
+//!   check, repro
+//!
+//! Environment overrides: `QEMU`, `OVMF_CODE`, `OVMF_VARS`.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const KERNEL_TARGET: &str = "x86_64-unknown-none";
+const LOADER_TARGET: &str = "x86_64-unknown-uefi";
+/// QEMU exit statuses produced by the substrate's `qemu::exit`.
+const QEMU_SUCCESS: i32 = 33;
+const QEMU_FAILURE: i32 = 35;
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let release = args.iter().any(|a| a == "--release");
+    let result = match args.first().map(String::as_str) {
+        Some("build") => build(&Build::new(release, &[])).map(|_| ()),
+        Some("run") => run(release),
+        Some("gdb") => gdb(release, args.iter().any(|a| a == "--check")),
+        Some("test") => test(),
+        Some("repro") => repro(),
+        Some("ci") => ci(),
+        _ => {
+            eprintln!("usage: cargo xtask <build|run|gdb|test|repro|ci> [--release] [--check]");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+/// One configuration of the bootable image.
+struct Build {
+    release: bool,
+    features: Vec<String>,
+    /// Workspace to build from (differs from `root()` in `repro`).
+    workspace: PathBuf,
+    target_dir: PathBuf,
+}
+
+impl Build {
+    fn new(release: bool, features: &[&str]) -> Build {
+        let workspace = root();
+        Build {
+            release,
+            features: features.iter().map(|s| s.to_string()).collect(),
+            target_dir: workspace.join("target"),
+            workspace,
+        }
+    }
+
+    fn profile(&self) -> &'static str {
+        if self.release { "release" } else { "debug" }
+    }
+
+    /// Name of the ESP directory, unique per profile and feature set.
+    fn esp_name(&self) -> String {
+        let mut n = self.profile().to_string();
+        for f in &self.features {
+            n.push('-');
+            n.push_str(f);
+        }
+        n
+    }
+
+    fn kernel_elf(&self) -> PathBuf {
+        self.target_dir.join(KERNEL_TARGET).join(self.profile()).join("substrate")
+    }
+
+    fn loader_efi(&self) -> PathBuf {
+        self.target_dir.join(LOADER_TARGET).join(self.profile()).join("fluid-loader.efi")
+    }
+}
+
+/// Builds both binaries and returns the ESP directory.
+fn build(b: &Build) -> Result<PathBuf> {
+    // Feature builds share target dirs with the plain build; cargo keeps
+    // them apart by fingerprint, but the output file name is the same, so
+    // the ESP is assembled right after each build.
+    let remap = format!("--remap-path-prefix={}=/fluid", b.workspace.display());
+    for (pkg, target, features) in
+        [("loader", LOADER_TARGET, String::new()), ("substrate", KERNEL_TARGET, b.features.join(","))]
+    {
+        let mut cmd = cargo();
+        cmd.current_dir(&b.workspace)
+            .args(["build", "--package", pkg, "--target", target])
+            .arg("--target-dir")
+            .arg(&b.target_dir)
+            // Appended to the rustflags in .cargo/config.toml.
+            .arg("--config")
+            .arg(format!("target.{target}.rustflags=[\"{remap}\"]"));
+        if b.release {
+            cmd.arg("--release");
+        }
+        if !features.is_empty() {
+            cmd.args(["--features", &features]);
+        }
+        status(&mut cmd, &format!("build {pkg}"))?;
+    }
+    let esp = b.target_dir.join("esp").join(b.esp_name());
+    let boot = esp.join("EFI").join("BOOT");
+    let fluid = esp.join("fluid");
+    fs::create_dir_all(&boot).map_err(|e| format!("create {}: {e}", boot.display()))?;
+    fs::create_dir_all(&fluid).map_err(|e| format!("create {}: {e}", fluid.display()))?;
+    copy(&b.loader_efi(), &boot.join("BOOTX64.EFI"))?;
+    copy(&b.kernel_elf(), &fluid.join("substrate.elf"))?;
+    Ok(esp)
+}
+
+fn cargo() -> Command {
+    Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+}
+
+fn copy(from: &Path, to: &Path) -> Result {
+    fs::copy(from, to).map(|_| ()).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))
+}
+
+fn status(cmd: &mut Command, what: &str) -> Result {
+    let s = cmd.status().map_err(|e| format!("{what}: {e}"))?;
+    if s.success() { Ok(()) } else { Err(format!("{what} failed ({s})")) }
+}
+
+fn ovmf() -> Result<(PathBuf, PathBuf)> {
+    let code = env::var("OVMF_CODE").unwrap_or_else(|_| "/usr/share/OVMF/OVMF_CODE_4M.fd".into());
+    let vars = env::var("OVMF_VARS").unwrap_or_else(|_| "/usr/share/OVMF/OVMF_VARS_4M.fd".into());
+    for p in [&code, &vars] {
+        if !Path::new(p).exists() {
+            return Err(format!("UEFI firmware not found at {p}; install OVMF or set OVMF_CODE/OVMF_VARS"));
+        }
+    }
+    Ok((code.into(), vars.into()))
+}
+
+/// The QEMU command line shared by every mode. The machine is pinned
+/// (q35, qemu64 CPU, 256 MiB, one CPU) so runs are comparable.
+fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
+    let (code, vars) = ovmf()?;
+    // The firmware writes to its variable store, so each ESP gets a copy.
+    let vars_copy = esp.with_extension("vars.fd");
+    copy(&vars, &vars_copy)?;
+    let mut cmd = Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()));
+    cmd.args(["-machine", "q35", "-cpu", "qemu64,+nx", "-m", "256M", "-smp", "1"])
+        .args(["-display", "none", "-no-reboot", "-net", "none"])
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,file={}", vars_copy.display()))
+        .arg("-drive")
+        .arg(format!("format=raw,file=fat:rw:{}", esp.display()));
+    if debug_exit {
+        cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+    }
+    Ok(cmd)
+}
+
+fn run(release: bool) -> Result {
+    let esp = build(&Build::new(release, &[]))?;
+    eprintln!("xtask: booting; quit with Ctrl-A X");
+    let mut cmd = qemu(&esp, false)?;
+    cmd.args(["-serial", "mon:stdio"]);
+    status(&mut cmd, "qemu")
+}
+
+fn gdb(release: bool, check: bool) -> Result {
+    let b = Build::new(release, &[]);
+    let esp = build(&b)?;
+    let mut cmd = qemu(&esp, false)?;
+    cmd.args(["-serial", "file:target/gdb-serial.log", "-monitor", "none", "-s", "-S"])
+        .current_dir(root())
+        .stdin(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("qemu: {e}"))?;
+    eprintln!("xtask: QEMU paused with a GDB stub on localhost:1234; serial output goes to target/gdb-serial.log");
+    let script = root().join("tools").join("gdb.cmd");
+    let mut gdb = Command::new(env::var("GDB").unwrap_or_else(|_| "gdb".into()));
+    gdb.arg(b.kernel_elf()).arg("-nx").arg("-x").arg(&script);
+    let r = if check {
+        // Batch mode: stop at kmain, print a backtrace and a field of the
+        // boot info, then detach.
+        gdb.args(["-batch", "-ex", "bt", "-ex", "print info.memory_map_len"]);
+        match gdb.output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                print!("{text}");
+                if text.contains("Breakpoint 1, substrate::kmain") && text.contains("substrate::_start") {
+                    eprintln!("xtask: gdb check passed");
+                    Ok(())
+                } else {
+                    Err("gdb did not stop in substrate::kmain with a full backtrace".into())
+                }
+            }
+            Err(e) => Err(format!("gdb: {e}")),
+        }
+    } else {
+        status(&mut gdb, "gdb")
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    r
+}
+
+/// Boots an image and returns (exit status, serial output). Output is
+/// echoed live, prefixed so it stands apart from xtask's own messages.
+fn boot_and_capture(esp: &Path) -> Result<(i32, String)> {
+    let mut cmd = qemu(esp, true)?;
+    cmd.args(["-serial", "stdio", "-monitor", "none"]).stdout(Stdio::piped()).stdin(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("qemu: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut all = String::new();
+        let mut r = BufReader::new(stdout);
+        let mut line = Vec::new();
+        while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let text = String::from_utf8_lossy(&line).replace('\r', "");
+            // Drop firmware escape sequences from the echo.
+            let clean: String = strip_ansi(&text);
+            print!("  | {clean}");
+            let _ = std::io::stdout().flush();
+            all.push_str(&clean);
+            line.clear();
+        }
+        let _ = tx.send(all);
+    });
+    let start = Instant::now();
+    let code = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s.code().unwrap_or(-1);
+        }
+        if start.elapsed() > BOOT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(format!("QEMU did not exit within {}s", BOOT_TIMEOUT.as_secs()));
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let _ = reader.join();
+    Ok((code, rx.recv().unwrap_or_default()))
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn test() -> Result {
+    eprintln!("xtask: host unit tests");
+    status(cargo().current_dir(root()).args(["test", "--package", "boot-abi"]), "host tests")?;
+
+    eprintln!("xtask: in-kernel tests under QEMU");
+    let esp = build(&Build::new(true, &["ktest"]))?;
+    let (code, out) = boot_and_capture(&esp)?;
+    if code != QEMU_SUCCESS || !out.contains("ktest: all ") {
+        return Err(format!("in-kernel tests failed (QEMU exit status {code})"));
+    }
+
+    eprintln!("xtask: panic-path test under QEMU");
+    let esp = build(&Build::new(true, &["ktest-panic"]))?;
+    let (code, out) = boot_and_capture(&esp)?;
+    if code != QEMU_FAILURE || !out.contains("PANIC: ") || !out.contains("deliberate panic") {
+        return Err(format!("panic path misbehaved (QEMU exit status {code}, expected {QEMU_FAILURE})"));
+    }
+    eprintln!("xtask: all tests passed");
+    Ok(())
+}
+
+/// Builds the release image from the workspace and from a copy of it in
+/// another directory, and compares the artifacts byte for byte.
+fn repro() -> Result {
+    let ws = root();
+    let a = Build { release: true, features: vec![], workspace: ws.clone(), target_dir: ws.join("target/repro-a") };
+    let copy_dir = env::temp_dir().join(format!("fluid-repro-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&copy_dir);
+    copy_tree(&ws, &copy_dir)?;
+    let b = Build { release: true, features: vec![], target_dir: copy_dir.join("target"), workspace: copy_dir.clone() };
+    build(&a)?;
+    build(&b)?;
+    let mut ok = true;
+    for (x, y, name) in
+        [(a.kernel_elf(), b.kernel_elf(), "substrate.elf"), (a.loader_efi(), b.loader_efi(), "BOOTX64.EFI")]
+    {
+        let (dx, dy) = (read(&x)?, read(&y)?);
+        let same = dx == dy;
+        ok &= same;
+        eprintln!(
+            "xtask: {name}: {} bytes, sha256 {} {}",
+            dx.len(),
+            sha256::hex(&dx),
+            if same { "identical" } else { "DIFFERS" }
+        );
+    }
+    let _ = fs::remove_dir_all(&copy_dir);
+    if ok { Ok(()) } else { Err("builds are not reproducible".into()) }
+}
+
+fn read(p: &Path) -> Result<Vec<u8>> {
+    fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result {
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(from).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let (src, dst) = (entry.path(), to.join(&name));
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn ci() -> Result {
+    status(cargo().current_dir(root()).args(["fmt", "--all", "--check"]), "cargo fmt --check")?;
+    for (pkg, target, features) in [
+        ("boot-abi", None, ""),
+        ("xtask", None, ""),
+        ("loader", Some(LOADER_TARGET), ""),
+        ("substrate", Some(KERNEL_TARGET), ""),
+        ("substrate", Some(KERNEL_TARGET), "ktest"),
+    ] {
+        let mut cmd = cargo();
+        cmd.current_dir(root()).args(["clippy", "--package", pkg]);
+        match target {
+            Some(t) => cmd.args(["--target", t]),
+            None => cmd.arg("--all-targets"),
+        };
+        if !features.is_empty() {
+            cmd.args(["--features", features]);
+        }
+        cmd.args(["--", "-D", "warnings"]);
+        status(&mut cmd, &format!("clippy {pkg}"))?;
+    }
+    test()?;
+    gdb(false, true)?;
+    repro()
+}
+
+/// SHA-256 (FIPS 180-4), only for printing artifact digests.
+mod sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut h: [u32; 8] =
+            [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+        for block in msg.chunks(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let mut v = h;
+            for i in 0..64 {
+                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+                let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+                let t2 = s0.wrapping_add(maj);
+                v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+            }
+            for (a, b) in h.iter_mut().zip(v) {
+                *a = a.wrapping_add(b);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn hex(data: &[u8]) -> String {
+        digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn known_answers() {
+        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396ad1500f61b4d9e3e26b6c7");
+    }
+}

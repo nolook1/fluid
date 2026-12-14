@@ -1,0 +1,145 @@
+//! In-kernel tests, run under QEMU by `cargo xtask test`.
+//!
+//! Each test is a plain function; a failing assertion panics, and the panic
+//! handler reports the failure and exits QEMU with a failure status. Tests
+//! run in order and stop at the first failure.
+
+use crate::{arch, kprintln, mm, qemu};
+use boot_abi::paging::flags::{NO_EXECUTE, USER, WRITABLE};
+use boot_abi::{BootInfo, PAGE_SIZE, RegionKind};
+
+type Test = (&'static str, fn(&BootInfo));
+
+const TESTS: &[Test] = &[
+    ("boot_info_is_valid", boot_info_is_valid),
+    ("memory_map_is_normalised", memory_map_is_normalised),
+    ("kernel_image_is_reserved_in_map", kernel_image_is_reserved_in_map),
+    ("nx_and_write_protect_enabled", nx_and_write_protect_enabled),
+    ("image_is_write_xor_execute", image_is_write_xor_execute),
+    ("section_permissions", section_permissions),
+    ("direct_map_aliases_kernel_data", direct_map_aliases_kernel_data),
+    ("direct_map_is_not_executable", direct_map_is_not_executable),
+    ("boot_stack_has_guard_page", boot_stack_has_guard_page),
+    ("nothing_is_user_accessible", nothing_is_user_accessible),
+];
+
+pub fn run(info: &BootInfo) -> ! {
+    kprintln!("ktest: running {} tests", TESTS.len());
+    for (name, test) in TESTS {
+        crate::serial::print(format_args!("ktest: {name} ... "));
+        test(info);
+        kprintln!("ok");
+    }
+    kprintln!("ktest: all {} tests passed", TESTS.len());
+    qemu::exit(qemu::ExitCode::Success)
+}
+
+fn regions(info: &BootInfo) -> &[boot_abi::MemoryRegion] {
+    // SAFETY: `info` was validated in `_start`.
+    unsafe { info.memory_map() }
+}
+
+fn boot_info_is_valid(info: &BootInfo) {
+    assert!(info.is_valid());
+    assert_eq!(info.direct_map_base, boot_abi::DIRECT_MAP_BASE);
+    assert!(info.direct_map_size >= 4 << 30);
+    assert_eq!(info.kernel_virt_base, mm::image::start());
+    assert_eq!(info.kernel_size, mm::image::end() - mm::image::start());
+    assert_eq!(info.page_table_root, arch::read_cr3());
+    assert!(info.memory_map_len > 0);
+    assert_ne!(info.acpi_rsdp, 0, "OVMF always provides ACPI tables");
+}
+
+fn memory_map_is_normalised(info: &BootInfo) {
+    let map = regions(info);
+    for r in map {
+        assert!(r.pages > 0 && r.base % PAGE_SIZE == 0);
+    }
+    for w in map.windows(2) {
+        assert!(w[0].end() <= w[1].base, "overlap: {:?} {:?}", w[0], w[1]);
+        assert!(!(w[0].end() == w[1].base && w[0].kind == w[1].kind), "unmerged");
+    }
+    let usable: u64 = map.iter().filter(|r| r.kind() == RegionKind::Usable).map(|r| r.len()).sum();
+    // QEMU runs with 256 MiB; most of it must be free.
+    assert!(usable > 128 << 20, "only {} MiB usable", usable >> 20);
+}
+
+fn kernel_image_is_reserved_in_map(info: &BootInfo) {
+    let (s, e) = (info.kernel_phys_base, info.kernel_phys_base + info.kernel_size);
+    let covered = regions(info).iter().any(|r| r.kind() == RegionKind::KernelImage && r.base <= s && e <= r.end());
+    assert!(covered, "kernel image {s:#x}..{e:#x} not marked KernelImage");
+    // The page tables are BootData.
+    let root = info.page_table_root;
+    assert!(regions(info).iter().any(|r| r.kind() == RegionKind::BootData && r.base <= root && root < r.end()));
+}
+
+fn nx_and_write_protect_enabled(_: &BootInfo) {
+    assert_ne!(arch::rdmsr(arch::IA32_EFER) & (1 << 11), 0, "EFER.NXE");
+    assert_ne!(arch::read_cr0() & (1 << 16), 0, "CR0.WP");
+}
+
+fn image_is_write_xor_execute(_: &BootInfo) {
+    let mut page = mm::image::start();
+    while page < mm::image::end() {
+        let (_, f) = mm::translate(page).expect("image page unmapped");
+        let w = f & WRITABLE != 0;
+        let x = f & NO_EXECUTE == 0;
+        assert!(!(w && x), "page {page:#x} is writable and executable");
+        page += PAGE_SIZE;
+    }
+}
+
+static DATA_PROBE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x1234_5678_9abc_def0);
+static RODATA_PROBE: u64 = 0x0fed_cba9_8765_4321;
+
+fn section_permissions(_: &BootInfo) {
+    let flags = |v: u64| mm::translate(v).expect("unmapped").1;
+    let text = section_permissions as *const () as u64;
+    let (ts, te) = mm::image::text();
+    assert!(ts <= text && text < te);
+    assert_eq!(flags(text) & (WRITABLE | NO_EXECUTE), 0, "text must be R+X");
+    let ro = &RODATA_PROBE as *const u64 as u64;
+    let (rs, re) = mm::image::rodata();
+    assert!(rs <= ro && ro < re);
+    assert_eq!(flags(ro) & (WRITABLE | NO_EXECUTE), NO_EXECUTE, "rodata must be R");
+    let d = &DATA_PROBE as *const _ as u64;
+    let (ds, de) = mm::image::data();
+    assert!(ds <= d && d < de);
+    assert_eq!(flags(d) & (WRITABLE | NO_EXECUTE), WRITABLE | NO_EXECUTE, "data must be R+W");
+}
+
+fn direct_map_aliases_kernel_data(info: &BootInfo) {
+    use core::sync::atomic::Ordering;
+    let virt = &DATA_PROBE as *const _ as u64;
+    let (phys, _) = mm::translate(virt).unwrap();
+    assert_eq!(phys - info.kernel_phys_base, virt - info.kernel_virt_base);
+    let alias = mm::phys_to_virt(info, phys).unwrap() as *const u64;
+    DATA_PROBE.store(0x5555_aaaa_0000_ffff, Ordering::SeqCst);
+    // SAFETY: `alias` is the direct-map view of DATA_PROBE's own frame.
+    let seen = unsafe { core::ptr::read_volatile(alias) };
+    assert_eq!(seen, 0x5555_aaaa_0000_ffff);
+}
+
+fn direct_map_is_not_executable(info: &BootInfo) {
+    for probe in [0, info.kernel_phys_base, info.direct_map_size - PAGE_SIZE] {
+        let (_, f) = mm::translate(info.direct_map_base + probe).expect("direct map hole");
+        assert_ne!(f & NO_EXECUTE, 0);
+    }
+}
+
+fn boot_stack_has_guard_page(_: &BootInfo) {
+    let top = boot_abi::BOOT_STACK_TOP;
+    let bottom = top - boot_abi::BOOT_STACK_SIZE;
+    let rsp = arch::read_rsp();
+    assert!(bottom < rsp && rsp <= top, "running on the boot stack");
+    assert!(mm::translate(bottom).is_some());
+    assert!(mm::translate(bottom - PAGE_SIZE).is_none(), "guard page must be unmapped");
+    assert!(mm::translate(top).is_none());
+}
+
+fn nothing_is_user_accessible(info: &BootInfo) {
+    // Sample the three kernel regions; no user mode exists yet.
+    for v in [mm::image::start(), boot_abi::BOOT_STACK_TOP - PAGE_SIZE, info.direct_map_base] {
+        assert_eq!(mm::translate(v).unwrap().1 & USER, 0, "{v:#x} is user-accessible");
+    }
+}

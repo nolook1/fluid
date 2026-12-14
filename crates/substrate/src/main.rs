@@ -1,0 +1,83 @@
+//! The fluid-boundary kernel substrate.
+//!
+//! Phase 0: entered from the fluid UEFI loader with a `BootInfo`, brings up
+//! the debug console, checks the boot contract and either halts or runs the
+//! in-kernel tests. See `spec/` for the boot protocol and the substrate
+//! interface this crate will grow into.
+
+#![no_std]
+#![no_main]
+#![forbid(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+// Inspection helpers are only used by the in-kernel tests in Phase 0.
+#![cfg_attr(not(feature = "ktest"), allow(dead_code))]
+
+mod arch;
+#[cfg(feature = "ktest")]
+mod ktest;
+mod mm;
+#[cfg(feature = "qemu-exit")]
+mod qemu;
+mod serial;
+mod sync;
+
+use boot_abi::{BootInfo, RegionKind};
+
+/// Entry point, jumped to by the loader with interrupts masked, on the boot
+/// stack, with `info` in `rdi`.
+///
+/// # Safety
+/// Only the loader may call this, exactly once, with a pointer to a
+/// readable `BootInfo` (as defined in `spec/boot-protocol.md`).
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.entry")]
+pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
+    serial::init();
+    // SAFETY: the loader passes a pointer into the direct map; we check the
+    // magic, version and size before trusting anything else in it.
+    let info = unsafe { &*info };
+    if !info.is_valid() {
+        panic!("boot info failed validation (magic {:#x}, version {})", info.magic, info.version);
+    }
+    kmain(info)
+}
+
+fn kmain(info: &BootInfo) -> ! {
+    kprintln!("fluid substrate {} (phase 0)", env!("CARGO_PKG_VERSION"));
+    print_memory_summary(info);
+
+    #[cfg(feature = "ktest")]
+    ktest::run(info);
+
+    #[cfg(feature = "ktest-panic")]
+    panic!("deliberate panic to test the panic path");
+
+    #[allow(unreachable_code)]
+    {
+        kprintln!("substrate: boot complete, halting");
+        arch::halt_forever()
+    }
+}
+
+fn print_memory_summary(info: &BootInfo) {
+    // SAFETY: validated in `_start`.
+    let map = unsafe { info.memory_map() };
+    let bytes = |k: RegionKind| -> u64 { map.iter().filter(|r| r.kind() == k).map(|r| r.len()).sum() };
+    kprintln!(
+        "memory: {} regions, {} MiB usable, {} MiB reclaimable after boot, image {} KiB at {:#x}",
+        map.len(),
+        bytes(RegionKind::Usable) >> 20,
+        (bytes(RegionKind::LoaderReclaimable) + bytes(RegionKind::BootData)) >> 20,
+        info.kernel_size >> 10,
+        info.kernel_phys_base,
+    );
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    serial::print_panic(format_args!("\nPANIC: {info}\n"));
+    #[cfg(feature = "qemu-exit")]
+    qemu::exit(qemu::ExitCode::Failure);
+    #[cfg(not(feature = "qemu-exit"))]
+    arch::halt_forever()
+}

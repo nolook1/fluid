@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU, OVMF and GDB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdb
+      - name: Install the pinned Rust toolchain
+        # rustup is preinstalled on GitHub runners; rust-toolchain.toml pins
+        # the version, components and targets.
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: fmt, clippy, host tests, QEMU boot tests, GDB check, reproducibility
+        run: cargo xtask ci
