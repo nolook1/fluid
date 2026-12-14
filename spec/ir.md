@@ -1,8 +1,8 @@
 # Cell IR, version 1
 
-Status: **Phase 4, in progress.** The format, validator and reference
-interpreter are implemented in `crates/cellir`; the compiler, the frontend
-and the sandbox rung are not yet.
+Status: **Phase 4, in progress.** The format, validator, reference
+interpreter and the x86-64 compiler are implemented in `crates/cellir`;
+the frontend and the sandbox rung are not yet.
 
 ## 1. Purpose
 
@@ -111,7 +111,46 @@ budget so tests always terminate. The compiler is correct when it agrees
 with the interpreter on every result, trap and byte of memory, for every
 program the differential tests generate.
 
-## 6. Binary format
+## 6. Compiler
+
+`cellir::x64` compiles a valid module to x86-64 without optimising:
+every local has a stack slot, and each instruction loads its operands
+into scratch registers, computes, and stores its result. The same module
+always gives the same bytes, and the code is position-independent.
+
+- **Context.** `r15` points at a `Ctx` (memory base and size, globals,
+  table, host entry, depth, stack limit); `r14` caches the memory base.
+  The code reaches nothing else.
+- **Memory.** Every access computes `addr + offset` in 64 bits and
+  compares the end against the current size before touching memory.
+  Memory is reserved at its maximum size, so growing only moves the size
+  and the base never changes. Guard regions that would let the checks be
+  dropped are later work.
+- **Calls.** Arguments are pushed, results come back in `rax`. Every
+  function counts its depth and checks the stack pointer against the
+  stack limit, so a deep recursion traps instead of running off its
+  stack. A deployment with a small stack can therefore trap
+  `stack_exhausted` before depth 1024; that is the one place the
+  compiler may trap where the interpreter does not.
+- **Indirect calls** check the index against the table length, that the
+  entry is not empty, and that its signature equals the expected one.
+  Equal signatures are numbered alike so this is one comparison.
+- **Imports** get a stub with the same convention that calls the host
+  through the context with the System V ABI.
+- **Division** checks the divisor and MIN / −1 before the CPU would
+  fault; `x rem_s −1` is computed as 0.
+
+Differential testing (`crates/cellir/tests/x64.rs`) runs the compiler and
+the interpreter on random valid modules: forward-only blocks and calls to
+earlier functions, so every program terminates, with every computed value
+folded into a trace global. Results, traps, memory and globals must be
+identical. A run covers about 4,500 executions, roughly a quarter
+returning normally and the rest trapping. Planted miscompiles (an
+off-by-one bounds check, a wrong shift, sign- or zero-extension swapped,
+`clz` of zero, the select condition inverted, raw instead of canonical
+signatures, the memmove direction, the growth limit) are all caught.
+
+## 7. Binary format
 
 Magic `00 66 69 72` (`\0fir`), version byte `01`, then, each as a count
 followed by its items: signatures, imports, globals, the memory limits
@@ -122,7 +161,7 @@ follow the order of §3 (see `encode.rs`). The decoder checks every count
 against the bytes left before allocating, rejects trailing bytes, and
 never panics; it checks form only, and validation checks meaning.
 
-## 7. Prior art
+## 8. Prior art
 
 The model is close to WebAssembly's (one bounds-checked linear memory,
 typed signatures, checked indirect calls, 64 KiB pages) on purpose, so
