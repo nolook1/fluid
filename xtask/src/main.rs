@@ -503,16 +503,24 @@ struct Screenshot<'a> {
 /// priority and prints each line at once) can land in the middle of it;
 /// such lines are left out before counting.
 fn prompts(out: &str) -> usize {
-    without_logs(out).matches("fluid> ").count()
+    // The sandbox host and client stubs log too, and their lines can land
+    // between a prompt and its trailing space.
+    strip_lines(out, &["supervisor: ", "placement: ", "sandbox: ", "rt: "]).matches("fluid> ").count()
 }
 
 /// The output with the supervisor's and the policy's log lines taken out,
 /// even where one landed in the middle of a line the console driver was
 /// writing byte by byte.
 fn without_logs(out: &str) -> String {
+    strip_lines(out, &["supervisor: ", "placement: "])
+}
+
+/// `out` with every line that starts at one of `prefixes` cut out, to its
+/// newline, wherever it starts.
+fn strip_lines(out: &str, prefixes: &[&str]) -> String {
     let mut clean = String::with_capacity(out.len());
     let mut rest = out;
-    while let Some(i) = ["supervisor: ", "placement: "].iter().filter_map(|p| rest.find(p)).min() {
+    while let Some(i) = prefixes.iter().filter_map(|p| rest.find(p)).min() {
         clean.push_str(&rest[..i]);
         rest = match rest[i..].find('\n') {
             Some(j) => &rest[i + j + 1..],
