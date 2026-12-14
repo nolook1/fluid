@@ -1,0 +1,13 @@
+[package]
+name = "sandbox-core"
+description = "The sandbox host's rules as pure functions: which system calls an IR cell may make, and how its slots and pointers are confined. Host-tested and model-checked with Kani."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+substrate-core = { path = "../substrate-core" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

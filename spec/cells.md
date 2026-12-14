@@ -180,7 +180,14 @@ through the cell's window (anything outside is `InvalidCap`), addresses
 through the cell's memory (out of range stops the cell), and the IPC
 buffer to and from the thread's real one. Calls that could change the host
 (retype, derive, threads, spaces, ports or interrupts beyond the
-manifest) are refused.
+manifest) are refused. These rules are pure functions in `crates/sandbox-core`
+(the allowlist of system calls and which arguments are slots, the slot
+windows, the pointer check, the words copied between IPC buffers),
+unit-tested and model-checked with Kani: only the listed calls pass,
+every slot argument lands in the cell's own window, windows never
+overlap, an accepted pointer range lies wholly inside the cell's memory,
+and copies stay inside the IPC buffer. The host keeps the mechanism:
+copying, locks, the attach window and direct calls.
 
 **Direct calls.** A `call` on a `uses` endpoint whose provider is another
 IR cell in the same sandbox runs the provider's request handler (the

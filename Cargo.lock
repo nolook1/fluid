@@ -20,6 +20,7 @@ dependencies = [
  "fluidfs",
  "interfaces",
  "rt",
+ "sandbox-core",
 ]
 
 [[package]]
@@ -52,6 +53,14 @@ dependencies = [
 
 [[package]]
 name = "rt"
+version = "0.1.0"
+dependencies = [
+ "sandbox-core",
+ "substrate-core",
+]
+
+[[package]]
+name = "sandbox-core"
 version = "0.1.0"
 dependencies = [
  "substrate-core",

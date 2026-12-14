@@ -388,6 +388,13 @@ struct Screenshot<'a> {
 /// priority and prints each line at once) can land in the middle of it;
 /// such lines are left out before counting.
 fn prompts(out: &str) -> usize {
+    without_logs(out).matches("fluid> ").count()
+}
+
+/// The output with the supervisor's and the policy's log lines taken out,
+/// even where one landed in the middle of a line the console driver was
+/// writing byte by byte.
+fn without_logs(out: &str) -> String {
     let mut clean = String::with_capacity(out.len());
     let mut rest = out;
     while let Some(i) = ["supervisor: ", "placement: "].iter().filter_map(|p| rest.find(p)).min() {
@@ -398,7 +405,7 @@ fn prompts(out: &str) -> usize {
         };
     }
     clean.push_str(rest);
-    clean.matches("fluid> ").count()
+    clean
 }
 
 fn shell_session(
@@ -767,6 +774,7 @@ fn sandbox_test() -> Result {
     )?;
     let _ = fs::write(root().join("target").join("sandbox-test.log"), &out);
     trace(&out, &["fs", "virtio-blk", "console"])?;
+    let clean = without_logs(&out);
     for w in [
         "supervisor: started cell console (badge 1) in the sandbox",
         "supervisor: started cell kv (badge 5) in the sandbox",
@@ -790,14 +798,14 @@ fn sandbox_test() -> Result {
         "bench: the ping cell crashed in the pinger's call and was restarted",
         "bench: 100 calls to the ping cell",
     ] {
-        if !out.contains(w) {
+        if !out.contains(w) && !clean.contains(w) {
             return Err(format!("sandbox test: expected {w:?} in the output"));
         }
     }
     if out.contains("supervisor: cell sandbox crashed") {
         return Err("sandbox test: a crashing IR cell took the whole sandbox down".into());
     }
-    let after = out.rsplit("bench: the pinger cell crashed and was restarted").next().unwrap_or("");
+    let after = clean.rsplit("bench: the pinger cell crashed and was restarted").next().unwrap_or("");
     if !after.contains("Welcome to fluid.") {
         return Err("sandbox test: the console driver did not serve the shell after the crash".into());
     }
@@ -864,6 +872,7 @@ fn placement_test() -> Result {
     )?;
     let _ = fs::write(root().join("target").join("placement-test.log"), &out);
     trace(&out, &["fs", "virtio-blk", "console"])?;
+    let clean = without_logs(&out);
     for w in [
         "supervisor: refused to place ping in the sandbox: it is not first-party code",
         "supervisor: started cell ping (badge 7)\n",
@@ -877,16 +886,16 @@ fn placement_test() -> Result {
         "supervisor: moved kv to the address-space rung",
         "bench: 100 calls to the ping cell",
     ] {
-        if !out.contains(w) {
+        if !out.contains(w) && !clean.contains(w) {
             return Err(format!("placement test: expected {w:?} in the output"));
         }
     }
-    let ok = out.matches("kvtest: 150 keys stored, updated and checked; all correct").count();
+    let ok = clean.matches("kvtest: 150 keys stored, updated and checked; all correct").count();
     if ok != 2 || out.contains("FAILURES") {
         return Err(format!("placement test: {ok} of 2 kvtest runs were correct"));
     }
     // The table moved with the cell both ways: same keys and sum each time.
-    let stats: Vec<&str> = out.lines().filter(|l| l.starts_with("kv: ") && l.contains(" keys, sum ")).collect();
+    let stats: Vec<&str> = clean.lines().filter(|l| l.starts_with("kv: ") && l.contains(" keys, sum ")).collect();
     if stats.len() != 3 || stats.iter().any(|l| *l != stats[0]) || !stats[0].starts_with("kv: 150 keys") {
         return Err(format!("placement test: the key-value table changed across moves: {stats:?}"));
     }
@@ -1045,6 +1054,8 @@ fn test() -> Result {
             "fluidfs",
             "--package",
             "cellir",
+            "--package",
+            "sandbox-core",
         ]),
         "host tests",
     )?;
@@ -1157,6 +1168,7 @@ fn ci() -> Result {
     for (pkg, target, features) in [
         ("boot-abi", None, ""),
         ("substrate-core", None, ""),
+        ("sandbox-core", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
@@ -1224,7 +1236,11 @@ fn size() -> Result {
 }
 
 fn verify() -> Result {
-    status(cargo().current_dir(root().join("crates/substrate-core")).arg("kani"), "cargo kani")
+    // The substrate's data structures, and the sandbox host's rules.
+    for c in ["substrate-core", "sandbox-core"] {
+        status(cargo().current_dir(root().join("crates").join(c)).arg("kani"), &format!("cargo kani ({c})"))?;
+    }
+    Ok(())
 }
 
 /// SHA-256 (FIPS 180-4), only for printing artifact digests.

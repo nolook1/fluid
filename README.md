@@ -88,6 +88,7 @@ survived both moves. See `spec/cells.md` §6.
 | `crates/loader` | our UEFI loader with hand-written UEFI bindings |
 | `crates/substrate` | the substrate (privileged code), including the VT-d IOMMU driver |
 | `crates/substrate-core` | the substrate's pure data structures (frame bitmap, capability derivation tree) and the system-call ABI; host-tested and model-checked with Kani |
+| `crates/sandbox-core` | the sandbox host's rules (allowed system calls, slot windows, pointer checks) as pure functions; host-tested and model-checked with Kani |
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
 | `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping and Bench interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |

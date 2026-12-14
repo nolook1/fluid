@@ -85,3 +85,4 @@ inject-faults = []
 rt = { path = "../rt" }
 interfaces = { path = "../interfaces" }
 fluidfs = { path = "../fluidfs" }
+sandbox-core = { path = "../sandbox-core" }

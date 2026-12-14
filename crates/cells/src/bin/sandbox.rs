@@ -40,16 +40,19 @@
 //!
 //! This is trusted code: it is in the sandbox's address space with every
 //! cell, so its correctness is part of the rung's safety, like the IR
-//! compiler's.
+//! compiler's. Its decisions (which calls a cell may make, how slots and
+//! pointers are confined, which words are copied) are pure functions in
+//! `sandbox-core`, model-checked with Kani; what is left here acts on them.
 
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::Ordering;
-use rt::abi::{self, IpcBuffer, MAX_CAPS, MAX_WORDS};
+use rt::abi::{self, IpcBuffer, MAX_CAPS, sys as nr};
 use rt::cell;
 use rt::sandbox::{self, ATTACH_PAGES, ATTACH_SLOTS, Ctx, HOST_TABLE, Instance, NONE, import, state, trap};
-use rt::sys::{self, Error, perm, sys as nr};
+use rt::sys::{self, Error, perm};
+use sandbox_core::{Rule, extra_words, in_memory, rule};
 
 rt::manifest!(b"name=sandbox\n");
 
@@ -286,8 +289,7 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
 fn native(p: *mut Instance, addr: u64, len: u64) -> Result<u64, u64> {
     // SAFETY: this thread holds the instance's lock.
     let (base, size) = unsafe { ((*p).ctx.mem_base, (*p).ctx.mem_size) };
-    let addr = addr & 0xffff_ffff;
-    if addr.checked_add(len).is_some_and(|end| end <= size) { Ok(base + addr) } else { Err(BAD_POINTER) }
+    in_memory(addr, len, size).map(|off| base + off).ok_or(BAD_POINTER)
 }
 
 /// `fluid_syscall(nr, a0..a5, out, ipc)`: returns `rax`, or why the cell
@@ -337,21 +339,22 @@ fn opt_slot(p: *mut Instance, s: u64) -> Result<u64, Fail> {
 }
 
 fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
-    let raw = |n, a| Ok(Some(sys::raw(n, a)));
-    match n {
-        nr::DEBUG_PRINT => {
+    match rule(n) {
+        Rule::Pass(args) => {
+            let a = sandbox_core::translate(args, a, |s| slot(p, s).ok()).ok_or(Error::InvalidCap)?;
+            Ok(Some(sys::raw(n, a)))
+        }
+        Rule::Print => {
             let len = a[1].min(4096);
             let at = native(p, a[0], len).map_err(Fail::Stop)?;
-            raw(n, [at, len, 0, 0, 0, 0])
+            Ok(Some(sys::raw(n, [at, len, 0, 0, 0, 0])))
         }
-        nr::CALL => {
-            if let Some(r) = direct(p, a, ipc)? {
-                return Ok(Some(r));
-            }
-            ipc_call(p, n, a, ipc)
-        }
-        nr::SEND | nr::RECV | nr::REPLY_RECV => ipc_call(p, n, a, ipc),
-        nr::WAIT => {
+        Rule::Call => match direct(p, a, ipc)? {
+            Some(r) => Ok(Some(r)),
+            None => ipc_call(p, n, a, ipc),
+        },
+        Rule::Ipc => ipc_call(p, n, a, ipc),
+        Rule::Wait => {
             let note = slot(p, a[0])?;
             let released = release(p);
             let r = sys::raw(n, [note, 0, 0, 0, 0, 0]);
@@ -360,22 +363,16 @@ fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done
             }
             Ok(Some(r))
         }
-        nr::YIELD | nr::TSC_KHZ => raw(n, [0; 6]),
-        nr::DEBUG_EXIT => raw(n, [a[0], 0, 0, 0, 0, 0]),
-        nr::SIGNAL | nr::IDENTIFY | nr::FRAME_PHYS | nr::IRQ_ACK => raw(n, [slot(p, a[0])?, 0, 0, 0, 0, 0]),
-        nr::PORT_IN | nr::PORT_OUT => raw(n, [slot(p, a[0])?, a[1], a[2], a[3], 0, 0]),
-        nr::IRQ_BIND => raw(n, [slot(p, a[0])?, slot(p, a[1])?, 0, 0, 0, 0]),
-        nr::IOSPACE_MAP => raw(n, [slot(p, a[0])?, slot(p, a[1])?, a[2], a[3], 0, 0]),
-        nr::MAP => map_attached(p, a),
-        nr::UNMAP => unmap_attached(p, slot(p, a[0])?),
-        nr::DELETE => {
+        Rule::Map => map_attached(p, a),
+        Rule::Unmap => unmap_attached(p, slot(p, a[0])?),
+        Rule::Delete => {
             // Its own capability; a frame mapped in the attach window is
             // unmapped first, so the window gets its placeholder back.
             let h = slot(p, a[0])?;
             let _ = unmap_attached(p, h);
-            raw(n, [h, 0, 0, 0, 0, 0])
+            Ok(Some(sys::raw(n, [h, 0, 0, 0, 0, 0])))
         }
-        _ => Ok(None),
+        Rule::Refuse => Ok(None),
     }
 }
 
@@ -425,13 +422,13 @@ fn unmap_attached(p: *mut Instance, h: u64) -> Done {
 fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
     let ep = slot(p, a[0])?;
     let real = sandbox::ipc_buffer(thread_index()) as *mut IpcBuffer;
-    let (words, caps) = (abi::info_words(a[1]) as usize, abi::info_caps(a[1]) as usize);
+    let (words, caps) = (abi::info_words(a[1]), abi::info_caps(a[1]) as usize);
     // SAFETY: `ipc` is inside the instance's memory (checked) and `real`
     // is this thread's IPC buffer; neither is used by anyone else now.
     let (cell_buf, real) = unsafe { (&mut *ipc, &mut *real) };
     if matches!(n, nr::CALL | nr::SEND | nr::REPLY_RECV) {
-        real.words[4..words.clamp(4, MAX_WORDS as usize)]
-            .copy_from_slice(&cell_buf.words[4..words.clamp(4, MAX_WORDS as usize)]);
+        let w = extra_words(words);
+        real.words[w.clone()].copy_from_slice(&cell_buf.words[w]);
         for c in 0..caps.min(MAX_CAPS as usize) {
             real.send_caps[c] = slot(p, cell_buf.send_caps[c])?;
         }
@@ -469,7 +466,7 @@ fn direct(p: *mut Instance, a: [u64; 6], ipc: *mut IpcBuffer) -> Result<Option<(
     let q = instance(u64::from(route));
     let ep = slot(p, a[0])?;
     let (_, rights, badge) = sys::identify(ep)?;
-    let (label, words, caps) = (abi::info_label(a[1]), abi::info_words(a[1]) as usize, abi::info_caps(a[1]) as usize);
+    let (label, words, caps) = (abi::info_label(a[1]), abi::info_words(a[1]), abi::info_caps(a[1]) as usize);
     if caps > 0 && rights & GRANT == 0 {
         return Err(Fail::Refused(Error::InsufficientRights));
     }
@@ -505,7 +502,7 @@ fn serve_directly(
     q: *mut Instance,
     label: u64,
     a: [u64; 6],
-    words: usize,
+    words: u64,
     caps: usize,
     badge: u64,
     ipc: *mut IpcBuffer,
@@ -524,7 +521,8 @@ fn serve_directly(
     let to_ptr = native(q, qi.ipc, size_of::<IpcBuffer>() as u64).map_err(Fail::Stop)? as *mut IpcBuffer;
     // SAFETY: inside the server's memory, which only this thread uses now.
     let to = unsafe { &mut *to_ptr };
-    to.words[4..words.clamp(4, MAX_WORDS as usize)].copy_from_slice(&from.words[4..words.clamp(4, MAX_WORDS as usize)]);
+    let w = extra_words(words);
+    to.words[w.clone()].copy_from_slice(&from.words[w]);
     to.passport = from.passport;
     for c in 0..caps.min(MAX_CAPS as usize) {
         let src = slot(p, from.send_caps[c])?;

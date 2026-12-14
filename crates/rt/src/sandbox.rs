@@ -23,9 +23,8 @@
 pub const MAX_INSTANCES: u64 = 8;
 /// Capability slots per instance: the whole `rt::cell` layout, heap
 /// frames included.
-pub const WINDOW: u64 = crate::cell::HEAP_FRAMES + crate::cell::HEAP_MAX;
-/// Host slot of instance `k`'s window.
-pub const SLOT_BASE: u64 = 256;
+pub use sandbox_core::{SLOT_BASE, WINDOW};
+const _: () = assert!(WINDOW == crate::cell::HEAP_FRAMES + crate::cell::HEAP_MAX);
 /// The host's own capability table (to move capabilities between
 /// windows for direct calls).
 pub const HOST_TABLE: u64 = 17;
@@ -96,7 +95,7 @@ pub const fn globals_offset() -> u64 {
 
 /// Host slot of instance `k`'s slot `s`, if `s` is in its window.
 pub const fn slot(k: u64, s: u64) -> Option<u64> {
-    if s >= 1 && s < WINDOW { Some(SLOT_BASE + k * WINDOW + s) } else { None }
+    sandbox_core::window_slot(SLOT_BASE, WINDOW, k, s)
 }
 
 /// What the compiled code sees of its instance. Must match
