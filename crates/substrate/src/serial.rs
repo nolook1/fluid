@@ -74,8 +74,10 @@ pub fn init() {
     PORT.lock().init();
 }
 
+/// Prints to the serial port and the framebuffer console (`fbcon`).
 pub fn print(args: fmt::Arguments) {
     let _ = PORT.lock().write_fmt(args);
+    crate::fbcon::print(args);
 }
 
 /// Prints even if the lock is held (for example by code that panicked
@@ -90,6 +92,7 @@ pub fn print_panic(args: fmt::Arguments) {
             let _ = u.write_fmt(args);
         }
     }
+    crate::fbcon::print_panic(args);
 }
 
 #[macro_export]

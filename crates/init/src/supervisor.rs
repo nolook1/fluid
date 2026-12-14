@@ -171,6 +171,66 @@ fn pci_write(bdf: u32, off: u32, v: u32) {
     let _ = sys::port_out(slots::IO_PORTS, 0xcfc, 4, u64::from(v));
 }
 
+/// What a PCI class code is, for the hardware report.
+fn class_name(class: u32) -> &'static str {
+    match class >> 8 {
+        0x0100 => "storage (SCSI, virtio)",
+        0x0106 => "SATA (AHCI)",
+        0x0108 if class & 0xff == 2 => "NVMe storage",
+        0x0108 => "non-volatile memory",
+        0x0200 => "Ethernet",
+        0x0280 => "network (Wi-Fi?)",
+        0x0300 => "display (VGA)",
+        0x0380 | 0x0302 => "display",
+        0x0403 => "audio (HD Audio)",
+        0x0600 => "host bridge",
+        0x0601 => "ISA bridge",
+        0x0604 => "PCI bridge",
+        0x0880 => "system peripheral",
+        0x0c03 if class & 0xff == 0x30 => "USB (xHCI)",
+        0x0c03 => "USB",
+        0x0c05 => "SMBus",
+        0x0c80 => "Thunderbolt",
+        0x0700 | 0x0780 => "serial/communication",
+        0x1180 => "signal processing",
+        _ => "other",
+    }
+}
+
+/// The hardware report: every PCI function on every bus, through the
+/// legacy configuration ports. On a new machine this is the list of
+/// drivers it needs.
+fn pci_report() {
+    let mut n = 0;
+    for bus in 0..256u32 {
+        for dev in 0..32u32 {
+            for func in 0..8u32 {
+                let bdf = bus << 8 | dev << 3 | func;
+                let id = pci_read(bdf, 0);
+                if id & 0xffff == 0xffff {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = pci_read(bdf, 8) >> 8;
+                println!(
+                    "pci: {bus:02x}:{dev:02x}.{func} {:04x}:{:04x} class {class:06x} {}",
+                    id & 0xffff,
+                    id >> 16,
+                    class_name(class)
+                );
+                n += 1;
+                // Single-function devices answer at every function number.
+                if func == 0 && pci_read(bdf, 0xc) >> 16 & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    println!("pci: {n} functions");
+}
+
 #[derive(Clone, Copy, Default)]
 struct Bar {
     io: bool,
@@ -698,6 +758,7 @@ fn refusal(code: u64) -> &'static str {
 }
 
 pub fn run(s: &mut Slots) -> ! {
+    pci_report();
     let me = slots::SELF_CAP_TABLE;
     let fault_ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, me, fault_ep).expect("fault endpoint");

@@ -73,6 +73,32 @@ fn find<'a>(info: &'a BootInfo, sig: &[u8; 4]) -> Option<(Phys<'a>, u64)> {
     None
 }
 
+/// The signatures of the tables the firmware lists (up to 64), for the
+/// boot log's hardware report.
+pub fn signatures(info: &BootInfo) -> ([[u8; 4]; 64], usize) {
+    let mut out = [[0u8; 4]; 64];
+    let mut n = 0;
+    let p = Phys { info };
+    let rsdp = info.acpi_rsdp;
+    let mut walk = || -> Option<()> {
+        if rsdp == 0 || p.read::<8>(rsdp)? != *b"RSD PTR " {
+            return None;
+        }
+        let (root, entry_size) =
+            if p.u8(rsdp + 15)? >= 2 { (p.u64(rsdp + 24)?, 8) } else { (p.u32(rsdp + 16)? as u64, 4) };
+        let count = (p.u32(root + 4)? as u64).checked_sub(36)? / entry_size;
+        for i in 0..count.min(64) {
+            let at = root + 36 + i * entry_size;
+            let table = if entry_size == 8 { p.u64(at)? } else { p.u32(at)? as u64 };
+            out[n] = p.read::<4>(table)?;
+            n += 1;
+        }
+        Some(())
+    };
+    let _ = walk();
+    (out, n)
+}
+
 /// Finds and parses the MADT ("APIC" table).
 pub fn madt(info: &BootInfo) -> Option<Madt> {
     let (p, table) = find(info, b"APIC")?;
@@ -92,6 +118,9 @@ pub struct Dmar {
     /// Covered devices as bus << 8 | dev << 3 | func.
     pub endpoints: [u16; 32],
     pub endpoint_count: usize,
+    /// Reserved memory regions (RMRR) the firmware asks to keep mapped
+    /// for some devices; not honoured yet.
+    pub rmrrs: u32,
 }
 
 impl Dmar {
@@ -104,12 +133,15 @@ pub fn dmar(info: &BootInfo) -> Option<Dmar> {
     let (p, table) = find(info, b"DMAR")?;
     let len = p.u32(table + 4)? as u64;
     let mut chosen: Option<Dmar> = None;
-    let mut units = 0;
+    let (mut units, mut rmrrs) = (0, 0);
     let mut at = table + 48;
     while at + 4 <= table + len {
         let (kind, slen) = (p.u16(at)?, p.u16(at + 2)? as u64);
         if slen < 4 {
             return None;
+        }
+        if kind == 1 {
+            rmrrs += 1;
         }
         if kind == 0 {
             units += 1;
@@ -122,6 +154,7 @@ pub fn dmar(info: &BootInfo) -> Option<Dmar> {
                     include_all: flags & 1 != 0,
                     endpoints: [0; 32],
                     endpoint_count: 0,
+                    rmrrs: 0,
                 };
                 let mut sc = at + 16;
                 while sc + 6 <= at + slen {
@@ -142,7 +175,7 @@ pub fn dmar(info: &BootInfo) -> Option<Dmar> {
         }
         at += slen;
     }
-    chosen.map(|d| Dmar { units, ..d })
+    chosen.map(|d| Dmar { units, rmrrs, ..d })
 }
 
 fn parse_madt(p: &Phys, table: u64) -> Option<Madt> {

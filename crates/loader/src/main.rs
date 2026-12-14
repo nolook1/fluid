@@ -65,6 +65,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     // Disable the firmware's 5-minute watchdog; we either boot or return.
     // SAFETY: documented UEFI call with valid arguments.
     unsafe { (bs.set_watchdog_timer)(0, 0, 0, ptr::null()) };
+    apple_text_mode(bs);
 
     println!("fluid loader {}", env!("CARGO_PKG_VERSION"));
     match load(image, st, bs) {
@@ -85,6 +86,7 @@ struct Prepared {
     kernel_size: u64,
     direct_map_size: u64,
     acpi_rsdp: u64,
+    framebuffer: boot_abi::Framebuffer,
     map_buf: *mut u8,
     map_buf_size: usize,
     info_phys: u64,
@@ -171,6 +173,14 @@ fn load(image: Handle, st: &SystemTable, bs: &BootServices) -> Result<core::conv
     println!("  page tables: {} KiB used, direct map {} GiB", (pool.next - pool_phys) / 1024, direct_map_size / GIB);
 
     let acpi_rsdp = find_rsdp(st);
+    let framebuffer = find_framebuffer(st, bs);
+    match framebuffer.usable() {
+        true => println!(
+            "  framebuffer: {}x{} at phys {:#x}, {} pixels per row",
+            framebuffer.width, framebuffer.height, framebuffer.phys, framebuffer.stride
+        ),
+        false => println!("  framebuffer: none the substrate can use; its log goes to the serial port only"),
+    }
 
     // Final buffers. Allocating them can split firmware entries, so leave
     // generous slack in the raw map buffer.
@@ -191,6 +201,7 @@ fn load(image: Handle, st: &SystemTable, bs: &BootServices) -> Result<core::conv
         kernel_size,
         direct_map_size,
         acpi_rsdp,
+        framebuffer,
         map_buf,
         map_buf_size,
         info_phys,
@@ -297,6 +308,75 @@ fn read_kernel_file(image: Handle, bs: &BootServices) -> Result<&'static [u8], L
     }
 }
 
+/// Up to 16 handles that carry `guid`.
+fn handles_with(bs: &BootServices, guid: &uefi::Guid) -> ([Handle; 16], usize) {
+    let mut out = [ptr::null_mut(); 16];
+    let mut size = size_of_val(&out);
+    // SAFETY: documented UEFI call; `out` holds `size` bytes.
+    let s = unsafe { (bs.locate_handle)(uefi::BY_PROTOCOL, guid, ptr::null(), &mut size, out.as_mut_ptr()) };
+    if s != uefi::SUCCESS {
+        return (out, 0);
+    }
+    (out, size / size_of::<Handle>())
+}
+
+/// Apple firmware shows text only after its ConsoleControl protocol is
+/// switched to text mode (rEFInd does the same). Other firmware does not
+/// have the protocol, and this does nothing.
+fn apple_text_mode(bs: &BootServices) {
+    let (handles, n) = handles_with(bs, &uefi::CONSOLE_CONTROL_PROTOCOL);
+    for &h in &handles[..n] {
+        let mut cc: *mut core::ffi::c_void = ptr::null_mut();
+        // SAFETY: documented UEFI call; the protocol stays installed.
+        if unsafe { (bs.handle_protocol)(h, &uefi::CONSOLE_CONTROL_PROTOCOL, &mut cc) } == uefi::SUCCESS
+            && !cc.is_null()
+        {
+            let cc = cc.cast::<uefi::ConsoleControl>();
+            // SAFETY: a ConsoleControl instance from the firmware.
+            unsafe { ((*cc).set_mode)(cc, 0) };
+            return;
+        }
+    }
+}
+
+/// The framebuffer the firmware set up: the graphics output on the console
+/// handle first (what is on screen), then any other.
+fn find_framebuffer(st: &SystemTable, bs: &BootServices) -> boot_abi::Framebuffer {
+    let (others, n) = handles_with(bs, &uefi::GRAPHICS_OUTPUT_PROTOCOL);
+    let candidates = core::iter::once(st.console_out_handle).chain(others[..n].iter().copied());
+    for h in candidates.filter(|h| !h.is_null()) {
+        let mut gop: *mut core::ffi::c_void = ptr::null_mut();
+        // SAFETY: documented UEFI call.
+        if unsafe { (bs.handle_protocol)(h, &uefi::GRAPHICS_OUTPUT_PROTOCOL, &mut gop) } != uefi::SUCCESS
+            || gop.is_null()
+        {
+            continue;
+        }
+        // SAFETY: a GraphicsOutput instance and its current mode, from the
+        // firmware, valid until ExitBootServices (the values are copied).
+        let fb = unsafe {
+            let mode = &*(*gop.cast::<uefi::GraphicsOutput>()).mode;
+            let info = &*mode.info;
+            boot_abi::Framebuffer {
+                phys: mode.frame_buffer_base,
+                size: mode.frame_buffer_size as u64,
+                width: info.horizontal_resolution,
+                height: info.vertical_resolution,
+                stride: info.pixels_per_scan_line,
+                format: match info.pixel_format {
+                    0 => boot_abi::Framebuffer::RGB,
+                    1 => boot_abi::Framebuffer::BGR,
+                    _ => 0,
+                },
+            }
+        };
+        if fb.usable() {
+            return fb;
+        }
+    }
+    boot_abi::Framebuffer::default()
+}
+
 fn find_rsdp(st: &SystemTable) -> u64 {
     // SAFETY: the firmware provides `number_of_table_entries` valid entries.
     let tables = unsafe { core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries) };
@@ -389,6 +469,7 @@ fn exit_and_jump(image: Handle, bs: &BootServices, p: Prepared) -> Result<core::
         memory_map: (dm + regions_ptr as u64) as *const MemoryRegion,
         memory_map_len: n as u64,
         acpi_rsdp: p.acpi_rsdp,
+        framebuffer: p.framebuffer,
     };
     // SAFETY: identity-mapped BootData allocation sized for a BootInfo.
     unsafe { info_ptr.write(info) };

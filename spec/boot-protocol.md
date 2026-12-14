@@ -70,20 +70,26 @@ mapped; drivers will map device memory explicitly with the right cache type.
 The loader identity mapping exists only so the final jump survives the
 `CR3` switch. The substrate drops it (Phase 1).
 
-## `BootInfo` (version 1)
+## `BootInfo` (version 2)
 
 All fields are little-endian, `repr(C)`; see `crates/boot-abi/src/lib.rs`.
 
 | Field | Meaning |
 | --- | --- |
 | `magic` | `"FLUIDBT0"` as a little-endian `u64` |
-| `version` | `1` |
+| `version` | `2` (version 1 had no `framebuffer`) |
 | `size` | `size_of::<BootInfo>()`; the substrate rejects mismatches |
 | `direct_map_base`, `direct_map_size` | as above |
 | `page_table_root` | physical address of the PML4 |
 | `kernel_phys_base`, `kernel_virt_base`, `kernel_size` | the image block: one physically contiguous, page-aligned allocation mapped at the lowest segment page |
 | `memory_map`, `memory_map_len` | direct-map pointer to the normalised memory map |
 | `acpi_rsdp` | physical address of the ACPI 2.0 RSDP (1.0 as fallback), or 0 |
+| `framebuffer` | the firmware's linear framebuffer (UEFI GOP): physical address, size in bytes, width, height, stride in pixels, and pixel format (1: red byte first, 2: blue byte first); all zero if there is none the substrate can use. The substrate draws its boot log there (`fbcon`) until a driver cell is given the display |
+
+The loader finds the framebuffer on the console's handle first, then on
+any handle with the graphics output protocol. On Apple firmware it first
+switches Apple's ConsoleControl protocol to text mode, without which Mac
+firmware shows no text output.
 
 The substrate validates `magic`, `version` and `size` before reading anything
 else, and panics on mismatch.

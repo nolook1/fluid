@@ -4,11 +4,12 @@ First target: a 2017 MacBook Pro (Intel, no T2 chip). These steps boot fluid
 from a USB stick. They do not touch the internal disk, macOS, Arch Linux or
 the Mac's startup-disk setting.
 
-**Status.** fluid does not yet show anything after the loader on real
-hardware: its log goes to a serial port, which a laptop does not have. The
-framebuffer console and hardware report are the next Phase 6 step. Until
-then, a boot shows the loader's lines and then a frozen screen; hold the
-power button to switch off.
+**Status.** fluid draws its boot log on the screen (the firmware's
+framebuffer), since a laptop has no serial port, and starts with a
+hardware report: the ACPI tables, the IOMMU (VT-d) unit, and every PCI
+device. It has no drivers for this Mac's devices yet, so after the
+report it waits; hold the power button to switch off. A photo of the
+screen is the most useful thing to send back.
 
 ## What fluid does and does not touch
 

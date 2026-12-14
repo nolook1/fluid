@@ -403,7 +403,10 @@ fn device_frame(t: u64, idx: u64, phys: u64, table: u64, index: u64) -> Result<(
     let (_, tc) = object::lookup(t, table, Some(ObjType::CapTable), Rights::WRITE)?;
     let dst = object::slot_ref(tc.object, index).ok_or(Error::InvalidArgument)?;
     let new = Cap { extra: cap::FRAME_DEVICE, ..Cap::new(ObjType::Frame, phys, Rights::READ.union(Rights::WRITE)) };
-    cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)
+    cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)?;
+    // A driver has the display now: the boot console stops drawing on it.
+    crate::fbcon::release(phys);
+    Ok(())
 }
 
 fn irq_create(t: u64, ctl: u64, line: u64, flags: u64, table: u64, index: u64) -> Result<(), Error> {

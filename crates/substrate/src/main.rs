@@ -17,6 +17,7 @@ mod acpi;
 mod apic;
 mod arch;
 mod cpu;
+mod fbcon;
 mod init;
 mod iommu;
 mod ipc;
@@ -53,6 +54,7 @@ pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     if !info.is_valid() {
         panic!("boot info failed validation (magic {:#x}, version {})", info.magic, info.version);
     }
+    fbcon::init(info);
     kmain(info)
 }
 
@@ -64,6 +66,12 @@ fn kmain(info: &BootInfo) -> ! {
     mm::frames::init(info);
     let madt = acpi::madt(info);
     let dmar = acpi::dmar(info);
+    let (sigs, n) = acpi::signatures(info);
+    kprint!("acpi:");
+    for s in &sigs[..n] {
+        kprint!(" {}", core::str::from_utf8(s).unwrap_or("????"));
+    }
+    kprintln!("{}", if n == 0 { " no tables" } else { "" });
     mm::kernel_space::init(
         info,
         apic::phys_base(),
@@ -78,10 +86,12 @@ fn kmain(info: &BootInfo) -> ! {
     iommu::init(dmar);
     apic::start_timer(timer::PERIOD_MS);
     kprintln!(
-        "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms",
+        "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms; TSC {} MHz ({})",
         mm::frames::free_count(),
         mm::kernel_space::root(),
-        apic::ticks_per_ms()
+        apic::ticks_per_ms(),
+        apic::tsc_khz() / 1000,
+        apic::tsc_source()
     );
 
     #[cfg(feature = "ktest")]

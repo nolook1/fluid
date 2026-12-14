@@ -41,6 +41,56 @@ pub const ACPI_20_TABLE: Guid =
 pub const ACPI_10_TABLE: Guid =
     Guid { a: 0xeb9d_2d30, b: 0x2d88, c: 0x11d3, d: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d] };
 
+pub const GRAPHICS_OUTPUT_PROTOCOL: Guid =
+    Guid { a: 0x9042_a9de, b: 0x23dc, c: 0x4a38, d: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a] };
+/// Apple's (and early Intel EFI's) console-control protocol: Mac firmware
+/// shows text output only after it is switched to text mode. Not in the
+/// UEFI specification; the GUID and layout are the ones Apple firmware
+/// installs.
+pub const CONSOLE_CONTROL_PROTOCOL: Guid =
+    Guid { a: 0xf42f_7782, b: 0x012e, c: 0x4c12, d: [0x99, 0x56, 0x49, 0xf9, 0x43, 0x04, 0xf7, 0x21] };
+
+/// `EFI_LOCATE_SEARCH_TYPE::ByProtocol`.
+pub const BY_PROTOCOL: u32 = 2;
+
+#[repr(C)]
+pub struct GraphicsOutput {
+    query_mode: usize,
+    set_mode: usize,
+    blt: usize,
+    pub mode: *const GraphicsMode,
+}
+
+#[repr(C)]
+pub struct GraphicsMode {
+    pub max_mode: u32,
+    pub mode: u32,
+    pub info: *const GraphicsModeInfo,
+    pub size_of_info: usize,
+    pub frame_buffer_base: u64,
+    pub frame_buffer_size: usize,
+}
+
+#[repr(C)]
+pub struct GraphicsModeInfo {
+    pub version: u32,
+    pub horizontal_resolution: u32,
+    pub vertical_resolution: u32,
+    /// 0: red byte first, 1: blue byte first, 2: bit mask, 3: no
+    /// framebuffer (Blt only).
+    pub pixel_format: u32,
+    pub pixel_information: [u32; 4],
+    pub pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+pub struct ConsoleControl {
+    get_mode: usize,
+    /// 0: text, 1: graphics.
+    pub set_mode: unsafe extern "efiapi" fn(*mut ConsoleControl, u32) -> Status,
+    lock_std_in: usize,
+}
+
 #[repr(C)]
 pub struct TableHeader {
     pub signature: u64,
@@ -102,7 +152,7 @@ pub struct BootServices {
     pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
     reserved: usize,
     register_protocol_notify: usize,
-    locate_handle: usize,
+    pub locate_handle: unsafe extern "efiapi" fn(u32, *const Guid, *const c_void, *mut usize, *mut Handle) -> Status,
     locate_device_path: usize,
     install_configuration_table: usize,
     load_image: usize,

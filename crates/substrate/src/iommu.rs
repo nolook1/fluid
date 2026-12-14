@@ -174,6 +174,9 @@ pub fn init(dmar: Option<acpi::Dmar>) {
         u.max_domain,
         if caching_mode { ", caching mode" } else { "" }
     );
+    if d.rmrrs > 0 {
+        kprintln!("iommu: the firmware lists {} reserved regions (RMRR); they are not mapped yet", d.rmrrs);
+    }
     *UNIT.lock() = Some(u);
 }
 

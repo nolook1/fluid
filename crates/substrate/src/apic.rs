@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Local APIC: interrupt acknowledgement and the per-CPU timer, calibrated
-//! against the legacy PIT. The 8259 PICs are masked and never used.
+//! against the TSC (frequency from CPUID) or, failing that, the legacy PIT.
+//! The 8259 PICs are masked and never used.
 
 use crate::arch::{inb, outb, rdmsr};
 use crate::mm::LAPIC_VIRT;
@@ -52,11 +53,52 @@ pub fn init() {
     calibrate();
 }
 
-/// Measures APIC timer ticks over 10 ms of PIT channel 2.
-/// Time-stamp counter ticks per millisecond, from the same calibration.
+/// Time-stamp counter ticks per millisecond, from calibration.
 static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+/// Where the TSC frequency came from (for the boot log).
+static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
 
+/// The TSC frequency in kHz as the CPU reports it, if it does
+/// (`substrate_core::tsc`). Laptops may not have a working legacy PIT, so
+/// this comes first.
+fn tsc_khz_from_cpuid() -> Option<(u64, u32)> {
+    use core::arch::x86_64::__cpuid;
+    let max_leaf = __cpuid(0).eax;
+    let c = substrate_core::tsc::Cpuid {
+        max_leaf,
+        leaf15: if max_leaf >= 0x15 {
+            let l = __cpuid(0x15);
+            (l.eax, l.ebx, l.ecx)
+        } else {
+            (0, 0, 0)
+        },
+        signature: __cpuid(1).eax,
+        base_mhz: if max_leaf >= 0x16 { __cpuid(0x16).eax } else { 0 },
+    };
+    substrate_core::tsc::khz(&c).map(|(khz, source)| match source {
+        substrate_core::tsc::Source::Crystal => (khz, 1),
+        substrate_core::tsc::Source::Base => (khz, 2),
+    })
+}
+
+/// Measures the APIC timer (and the TSC, if CPUID did not give it)
+/// against a 10 ms reference: the TSC itself, or PIT channel 2.
 fn calibrate() {
+    write(REG_TIMER_DIVIDE, 0x3); // divide by 16
+    write(REG_LVT_TIMER, LVT_MASKED);
+    if let Some((khz, source)) = tsc_khz_from_cpuid() {
+        let start = crate::arch::rdtsc();
+        write(REG_TIMER_INITIAL, u32::MAX);
+        while crate::arch::rdtsc() - start < 10 * khz {
+            core::hint::spin_loop();
+        }
+        let elapsed = u32::MAX - read(REG_TIMER_CURRENT);
+        write(REG_TIMER_INITIAL, 0);
+        TSC_PER_MS.store(khz, Ordering::Relaxed);
+        TSC_SOURCE.store(source, Ordering::Relaxed);
+        TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);
+        return;
+    }
     const PIT_HZ: u32 = 1_193_182;
     let count = PIT_HZ / 100; // 10 ms
     // SAFETY: PIT channel 2 and port 0x61 are legacy devices owned by the
@@ -67,20 +109,33 @@ fn calibrate() {
         outb(0x43, 0b1011_0000); // channel 2, lobyte/hibyte, mode 0
         outb(0x42, count as u8);
         outb(0x42, (count >> 8) as u8);
-        write(REG_TIMER_DIVIDE, 0x3); // divide by 16
-        write(REG_LVT_TIMER, LVT_MASKED);
         outb(0x61, gate | 0x01); // gate high: start counting
         write(REG_TIMER_INITIAL, u32::MAX);
     }
     let tsc0 = crate::arch::rdtsc();
+    // A missing or gated PIT never finishes: give up after far longer
+    // than 10 ms at any plausible clock (2^34 cycles is seconds).
     // SAFETY: as above.
     while unsafe { inb(0x61) } & 0x20 == 0 {
+        if crate::arch::rdtsc() - tsc0 > 1 << 34 {
+            panic!("no timer reference: CPUID gives no TSC frequency and the PIT does not count");
+        }
         core::hint::spin_loop();
     }
     TSC_PER_MS.store(((crate::arch::rdtsc() - tsc0) / 10).max(1), Ordering::Relaxed);
+    TSC_SOURCE.store(3, Ordering::Relaxed);
     let elapsed = u32::MAX - read(REG_TIMER_CURRENT);
     write(REG_TIMER_INITIAL, 0);
     TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);
+}
+
+/// Where the TSC frequency came from.
+pub fn tsc_source() -> &'static str {
+    match TSC_SOURCE.load(Ordering::Relaxed) {
+        1 => "CPUID leaf 0x15",
+        2 => "CPUID base frequency",
+        _ => "PIT",
+    }
 }
 
 /// TSC frequency in kHz (ticks per millisecond).

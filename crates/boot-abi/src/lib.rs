@@ -21,7 +21,7 @@ pub use memmap::{MemoryRegion, RegionKind};
 pub const BOOT_MAGIC: u64 = u64::from_le_bytes(*b"FLUIDBT0");
 
 /// Bumped whenever the layout of [`BootInfo`] or [`MemoryRegion`] changes.
-pub const BOOT_ABI_VERSION: u32 = 1;
+pub const BOOT_ABI_VERSION: u32 = 2;
 
 /// All physical memory is mapped, read-write and non-executable, starting
 /// at this virtual address (the "direct map").
@@ -67,6 +67,41 @@ pub struct BootInfo {
     pub memory_map_len: u64,
     /// Physical address of the ACPI RSDP, or 0 if the firmware had none.
     pub acpi_rsdp: u64,
+    /// The firmware's framebuffer (UEFI GOP), for the boot console on
+    /// machines without a serial port.
+    pub framebuffer: Framebuffer,
+}
+
+/// A linear framebuffer left set up by the firmware.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Framebuffer {
+    /// Physical address; 0 if there is none.
+    pub phys: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels (4 bytes each) from one row to the next.
+    pub stride: u32,
+    pub format: u32,
+}
+
+impl Framebuffer {
+    /// 32-bit pixels, red in the low byte.
+    pub const RGB: u32 = 1;
+    /// 32-bit pixels, blue in the low byte.
+    pub const BGR: u32 = 2;
+
+    /// Usable as a console: known format, and every row inside `size`.
+    pub fn usable(&self) -> bool {
+        let rows = u64::from(self.stride) * u64::from(self.height) * 4;
+        self.phys != 0
+            && matches!(self.format, Self::RGB | Self::BGR)
+            && self.width > 0
+            && self.height > 0
+            && self.stride >= self.width
+            && rows <= self.size
+    }
 }
 
 impl BootInfo {

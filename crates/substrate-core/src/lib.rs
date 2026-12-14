@@ -10,3 +10,4 @@ pub mod abi;
 pub mod cap;
 pub mod frames;
 pub mod passport;
+pub mod tsc;
