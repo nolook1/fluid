@@ -6,7 +6,7 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 4] = ["console", "virtio-blk", "fs", "shell"];
+const CELLS: [&str; 6] = ["console", "virtio-blk", "virtio-net", "framebuffer", "fs", "shell"];
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();

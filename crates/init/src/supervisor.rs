@@ -10,7 +10,8 @@
 //! capabilities, no ports or interrupts beyond the listed ones.
 //!
 //! Phase 2 limits: cells start in the order they are built in, and a
-//! service must be started before its users; a faulting cell is reported
+//! service must be started before its users (`uses=name?` marks a service
+//! the cell can do without); a faulting cell is reported
 //! and left stopped (restart and replay are kernel undo, Phase 3); PCI
 //! enumeration covers bus 0 only.
 
@@ -20,9 +21,11 @@ use rt::cell as abi;
 use rt::sys::{self, init_slots as slots, kind, label, perm};
 use rt::{ipc, println};
 
-const CELLS: [&[u8]; 4] = [
+const CELLS: [&[u8]; 6] = [
     include_bytes!(env!("FLUID_CELL_CONSOLE")),
     include_bytes!(env!("FLUID_CELL_VIRTIO_BLK")),
+    include_bytes!(env!("FLUID_CELL_VIRTIO_NET")),
+    include_bytes!(env!("FLUID_CELL_FRAMEBUFFER")),
     include_bytes!(env!("FLUID_CELL_FS")),
     include_bytes!(env!("FLUID_CELL_SHELL")),
 ];
@@ -309,8 +312,16 @@ fn start(
         if i >= 4 {
             return Err("a cell may use at most 4 services");
         }
-        let svc = services.iter().flatten().find(|x| x.name == want).ok_or("uses a service nobody provides")?;
-        sys::derive(svc.endpoint, table, abi::USES + i as u64, W | GRANT, id).map_err(e)?;
+        // `name?` is optional: the slot stays empty if nobody provides it.
+        let (want, optional) = match want.strip_suffix('?') {
+            Some(w) => (w, true),
+            None => (want, false),
+        };
+        match services.iter().flatten().find(|x| x.name == want) {
+            Some(svc) => sys::derive(svc.endpoint, table, abi::USES + i as u64, W | GRANT, id).map_err(e)?,
+            None if optional => {}
+            None => return Err("uses a service nobody provides"),
+        }
     }
 
     // Devices.

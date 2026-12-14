@@ -212,6 +212,39 @@ pub fn dma_heap(page: u64) -> Result<u64, &'static str> {
 }
 
 impl Queue {
+    pub fn size(&self) -> u16 {
+        self.size
+    }
+
+    /// Makes descriptor `id` a single buffer and offers it to the device
+    /// (call [`Queue::notify`] afterwards).
+    pub fn post(&mut self, id: u16, addr: u64, len: u32, flags: u16) {
+        wr(self.desc + 16 * u64::from(id), Desc { addr, len, flags: flags & !DESC_NEXT, next: 0 });
+        let slot = u64::from(self.next_avail % self.size);
+        wr::<u16>(self.avail + 4 + 2 * slot, id);
+        fence(Ordering::SeqCst);
+        self.next_avail = self.next_avail.wrapping_add(1);
+        wr::<u16>(self.avail + 2, self.next_avail);
+    }
+
+    pub fn notify(&self) {
+        fence(Ordering::SeqCst);
+        wr::<u16>(self.notify_at, self.index);
+    }
+
+    /// The next buffer the device has finished with: (descriptor id,
+    /// bytes written).
+    pub fn take_used(&mut self) -> Option<(u16, u32)> {
+        if rd::<u16>(self.used + 2) == self.seen_used {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let slot = u64::from(self.seen_used % self.size);
+        self.seen_used = self.seen_used.wrapping_add(1);
+        let id = rd::<u32>(self.used + 4 + 8 * slot);
+        Some((id as u16, rd::<u32>(self.used + 4 + 8 * slot + 4)))
+    }
+
     /// Posts the chain `descs` (linked in order) and waits until the
     /// device has used it. Returns the length the device wrote.
     pub fn run(&mut self, descs: &[Desc], dev: &Device) -> Result<u32, &'static str> {

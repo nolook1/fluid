@@ -5,11 +5,13 @@
 #![no_main]
 
 use cells::Shared;
-use interfaces::{Console, ConsoleClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient};
+use interfaces::{
+    Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient, Net, NetClient,
+};
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs\nheap=2\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?\nheap=3\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -17,7 +19,13 @@ struct Shell {
     con_buf: Shared,
     fs: FsClient,
     fs_buf: Shared,
+    net: Option<(NetClient, Shared)>,
+    display: DisplayClient,
 }
+
+/// QEMU's user-mode network: our address and the gateway's.
+const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
 impl Shell {
     fn out(&mut self, s: &[u8]) {
@@ -47,6 +55,79 @@ impl Shell {
         self.out(&digits[i..]);
     }
 
+    fn hex(&mut self, bytes: &[u8], sep: u8) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        for (i, b) in bytes.iter().enumerate() {
+            if i > 0 {
+                self.out(&[sep]);
+            }
+            self.out(&[DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]);
+        }
+    }
+
+    /// Asks for the gateway's MAC address with ARP and prints the answer.
+    fn arp(&mut self) {
+        let Some((mut net, buf)) = self.net.take() else {
+            self.out(b"net: no network service\n");
+            return;
+        };
+        let mac = net.mac().unwrap_or(0).to_le_bytes();
+        let mac = [mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
+        self.out(b"net: our MAC ");
+        self.hex(&mac, b':');
+        self.out(b", asking who has 10.0.2.2\n");
+        let f = buf.bytes();
+        f[..42].fill(0);
+        f[0..6].fill(0xff);
+        f[6..12].copy_from_slice(&mac);
+        f[12..14].copy_from_slice(&[0x08, 0x06]);
+        f[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]); // Ethernet, IPv4, request
+        f[22..28].copy_from_slice(&mac);
+        f[28..32].copy_from_slice(&OUR_IP);
+        f[38..42].copy_from_slice(&GATEWAY_IP);
+        if net.send(42).is_err() {
+            self.out(b"net: send failed\n");
+        }
+        let mut answered = false;
+        for _ in 0..20 {
+            let Ok(n) = net.recv(100) else { continue };
+            let f = buf.bytes();
+            let reply = n >= 42 && f[12..14] == [0x08, 0x06] && f[20..22] == [0, 2] && f[28..32] == GATEWAY_IP;
+            if reply {
+                let mut who = [0u8; 6];
+                who.copy_from_slice(&f[22..28]);
+                self.out(b"net: 10.0.2.2 is at ");
+                self.hex(&who, b':');
+                self.out(b"\n");
+                answered = true;
+                break;
+            }
+        }
+        if !answered {
+            self.out(b"net: no answer\n");
+        }
+        self.net = Some((net, buf));
+    }
+
+    /// Draws a test pattern: red, green and blue bars on the background.
+    fn fb(&mut self) {
+        let Ok(info) = self.display.info() else {
+            self.out(b"fb: no display service\n");
+            return;
+        };
+        let (w, h) = (info & 0xffff, info >> 16 & 0xffff);
+        let bar = w / 4;
+        for (i, color) in [0x00ff_0000u64, 0x0000_ff00, 0x0000_00ff].iter().enumerate() {
+            let x = bar / 4 + i as u64 * (bar + bar / 4);
+            let _ = self.display.fill(x | (h / 4) << 16, bar | (h / 2) << 16, *color);
+        }
+        self.out(b"fb: drew the test pattern on a ");
+        self.number(w);
+        self.out(b"x");
+        self.number(h);
+        self.out(b" display\n");
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -70,7 +151,7 @@ impl Shell {
         let (cmd, rest) = split(line);
         match cmd {
             b"" => {}
-            b"help" => self.out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, halt\n"),
+            b"help" => self.out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -122,6 +203,8 @@ impl Shell {
                     self.error(rest, e);
                 }
             }
+            b"net" => self.arp(),
+            b"fb" => self.fb(),
             b"halt" => {
                 self.out(b"halting\n");
                 return false;
@@ -150,7 +233,10 @@ fn main() -> ! {
     let mut fs = FsClient { ep: USES + 1 };
     con.attach(HEAP_FRAMES).expect("attach console buffer");
     fs.attach(HEAP_FRAMES + 1).expect("attach fs buffer");
-    let mut sh = Shell { con, con_buf: Shared(heap(0)), fs, fs_buf: Shared(heap(1)) };
+    let mut net = NetClient { ep: USES + 2 };
+    let net = net.attach(HEAP_FRAMES + 2).ok().map(|_| (net, Shared(heap(2))));
+    let display = DisplayClient { ep: USES + 3 };
+    let mut sh = Shell { con, con_buf: Shared(heap(0)), fs, fs_buf: Shared(heap(1)), net, display };
     sh.out(b"\nfluid shell. Type help for commands.\n");
     let mut line = [0u8; 256];
     loop {

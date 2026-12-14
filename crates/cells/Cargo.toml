@@ -19,6 +19,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "virtio-net"
+path = "src/bin/virtio_net.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "framebuffer"
+path = "src/bin/framebuffer.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "fs"
 path = "src/bin/fs.rs"
 test = false

@@ -33,6 +33,31 @@ rt::interface! {
     }
 }
 
+rt::interface! {
+    /// An Ethernet device. Frames (without the FCS) travel in the shared
+    /// frame.
+    pub trait Net, client NetClient, serve serve_net {
+        /// The MAC address, in the low 48 bits (first byte lowest).
+        1 Idempotent fn mac();
+        /// Sends the `len`-byte frame at the start of the shared frame.
+        2 Irreversible fn send(len);
+        /// Waits up to about `ms` milliseconds for a frame, copies it to the
+        /// start of the shared frame and returns its length; `NOT_FOUND` if
+        /// none arrived.
+        3 Irreversible fn recv(ms);
+    }
+}
+
+rt::interface! {
+    /// A linear framebuffer, 32-bit pixels 0x00RRGGBB.
+    pub trait Display, client DisplayClient, serve serve_display {
+        /// `width | height << 16 | bits_per_pixel << 32`.
+        1 Idempotent fn info();
+        /// Fills the rectangle at `x | y << 16`, size `w | h << 16`.
+        2 Replayable fn fill(xy, wh, color);
+    }
+}
+
 /// File-name area of the shared frame for [`Fs`] calls.
 pub const FS_NAME: u64 = 0;
 /// File-data area of the shared frame for [`Fs`] calls.

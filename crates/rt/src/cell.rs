@@ -73,9 +73,11 @@ pub const fn heap(i: u64) -> u64 {
 
 /// Declares the cell's manifest: a `key=value` text placed in the ELF
 /// section `.fluid_manifest`, which the supervisor reads before loading
-/// the cell. Keys (v0): `name`, `provides`, `uses` (comma-separated),
-/// `ports` (`first+count`), `irq` (`isa:N`), `pci` (`vendor:device`, the
-/// supervisor then grants the device's I/O ports and interrupt),
+/// the cell. Keys (v0): `name`, `provides`, `uses` (comma-separated;
+/// `name?` marks an optional service), `ports` (`first+count`), `irq`
+/// (`isa:N`), `pci` (`vendor:device`: the supervisor then maps the
+/// device's registers, see [`PCI_CONFIG`] and [`DEVICE_BASE`], and binds
+/// it to an [`IOSPACE`]),
 /// `heap` (pages of zeroed memory at [`HEAP_BASE`]; physically contiguous,
 /// so a driver can use them for DMA).
 #[macro_export]

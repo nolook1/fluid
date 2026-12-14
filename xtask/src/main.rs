@@ -227,7 +227,11 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
 /// Attaches a raw disk image as a virtio 1.x block device whose DMA goes
 /// through the IOMMU (`iommu_platform`), which is what the virtio-blk
 /// cell drives.
-fn attach_disk(cmd: &mut Command, image: &Path) {
+fn attach_devices(cmd: &mut Command, image: &Path) {
+    // A Bochs display for the framebuffer cell, instead of the default VGA.
+    cmd.args(["-vga", "none", "-device", "bochs-display"]);
+    // A network card on QEMU's user-mode network (no host setup).
+    cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on"]);
     cmd.arg("-drive")
         .arg(format!("file={},if=none,id=d0,format=raw", image.display()))
         .args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]);
@@ -245,17 +249,29 @@ fn run(release: bool) -> Result {
     eprintln!("xtask: booting; quit with Ctrl-A X");
     let mut cmd = qemu(&esp, false)?;
     cmd.args(["-serial", "mon:stdio"]);
-    attach_disk(&mut cmd, &image);
+    attach_devices(&mut cmd, &image);
     status(&mut cmd, "qemu")
+}
+
+/// Takes a screenshot once the output contains `after`.
+struct Screenshot<'a> {
+    after: &'a str,
+    file: PathBuf,
 }
 
 /// Boots with a disk, types `lines` into the shell (each after the next
 /// prompt), and returns the exit status and everything printed.
-fn shell_session(esp: &Path, image: &Path, lines: &[&str]) -> Result<(i32, String)> {
+fn shell_session(esp: &Path, image: &Path, lines: &[&str], shot: Option<&Screenshot>) -> Result<(i32, String)> {
     const PROMPT: &str = "fluid> ";
     let mut cmd = qemu(esp, true)?;
-    cmd.args(["-serial", "stdio", "-monitor", "none"]).stdout(Stdio::piped()).stdin(Stdio::piped());
-    attach_disk(&mut cmd, image);
+    let monitor = esp.with_extension("monitor.sock");
+    let _ = fs::remove_file(&monitor);
+    cmd.args(["-serial", "stdio", "-monitor"])
+        .arg(format!("unix:{},server=on,wait=off", monitor.display()))
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped());
+    attach_devices(&mut cmd, image);
+    let mut shot_taken = shot.is_none();
     let mut child = cmd.spawn().map_err(|e| format!("qemu: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
@@ -281,6 +297,10 @@ fn shell_session(esp: &Path, image: &Path, lines: &[&str]) -> Result<(i32, Strin
                 println!("  | {l}");
             }
             printed += i + 1;
+        }
+        if let Some(s) = shot.filter(|s| !shot_taken && out.contains(s.after)) {
+            screendump(&monitor, &s.file)?;
+            shot_taken = true;
         }
         if sent < lines.len() && out.matches(PROMPT).count() > sent {
             stdin.write_all(format!("{}\r", lines[sent]).as_bytes()).map_err(|e| e.to_string())?;
@@ -317,6 +337,56 @@ fn shell_session(esp: &Path, image: &Path, lines: &[&str]) -> Result<(i32, Strin
 
 /// Phase 2 "done when": boot to the shell, write and read files through
 /// the file-system and block cells, and find them again after a reboot.
+/// Asks QEMU's monitor for a screenshot (PPM) and waits until it is written.
+fn screendump(monitor: &Path, file: &Path) -> Result {
+    use std::os::unix::net::UnixStream;
+    let _ = fs::remove_file(file);
+    let mut m = UnixStream::connect(monitor).map_err(|e| format!("monitor: {e}"))?;
+    m.write_all(format!("screendump {}\n", file.display()).as_bytes()).map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Ok(data) = fs::read(file)
+            && Ppm::parse(&data).is_some()
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err("screendump did not produce an image".into())
+}
+
+/// A binary PPM (P6) image, as QEMU's screendump writes it.
+struct Ppm {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Ppm {
+    fn parse(data: &[u8]) -> Option<Ppm> {
+        let mut fields = Vec::new();
+        let mut at = 0;
+        while fields.len() < 4 {
+            while data.get(at)?.is_ascii_whitespace() {
+                at += 1;
+            }
+            let start = at;
+            while !data.get(at)?.is_ascii_whitespace() {
+                at += 1;
+            }
+            fields.push(std::str::from_utf8(&data[start..at]).ok()?);
+        }
+        let (width, height) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+        let pixels = data.get(at + 1..at + 1 + width * height * 3)?.to_vec();
+        (fields[0] == "P6" && fields[3] == "255").then_some(Ppm { width, height, pixels })
+    }
+
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * self.width + x) * 3;
+        [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2]]
+    }
+}
+
 fn cells_test() -> Result {
     eprintln!("xtask: cells test: shell, file system and block driver, each a cell in its own address space");
     let esp = build(&Build::new(true, &["qemu-exit"]))?;
@@ -330,13 +400,16 @@ fn cells_test() -> Result {
         }
         Ok(())
     };
-    let (code, out) =
-        shell_session(&esp, &image, &["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "halt"])?;
+    let shot = Screenshot { after: "fb: drew the test pattern", file: root().join("target").join("cells-test.ppm") };
+    let script = ["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "net", "fb", "halt"];
+    let (code, out) = shell_session(&esp, &image, &script, Some(&shot))?;
     expect(
         &out,
         &[
-            "supervisor: 4 cells running",
-            "virtio-blk: device DMA confined to its I/O space (IOMMU)",
+            "supervisor: 6 cells running",
+            "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
+            "net: 10.0.2.2 is at 52:55:0a:00:02:02",
+            "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
             "virtio-blk: self-check: DMA blocked once its mapping was removed",
             "readme.txt  85 bytes",
             "wrote 11 bytes to note.txt",
@@ -347,8 +420,26 @@ fn cells_test() -> Result {
     if code != QEMU_SUCCESS {
         return Err(format!("cells test: first boot exited with status {code}"));
     }
+    // The framebuffer cell's pattern, as the virtual display shows it:
+    // background, then red, green and blue bars at the shell's positions.
+    let img = Ppm::parse(&read(&shot.file)?).ok_or("cells test: bad screenshot")?;
+    if (img.width, img.height) != (640, 480) {
+        return Err(format!("cells test: display is {}x{}, expected 640x480", img.width, img.height));
+    }
+    let bar = 640 / 4;
+    let expect_px = [(10, 10, [0x10, 0x18, 0x30]), (bar / 4 + bar / 2, 240, [255, 0, 0])];
+    let more = [
+        (bar / 4 + (bar + bar / 4) + bar / 2, 240, [0, 255, 0]),
+        (bar / 4 + 2 * (bar + bar / 4) + bar / 2, 240, [0, 0, 255]),
+    ];
+    for (x, y, rgb) in expect_px.iter().chain(more.iter()) {
+        if img.rgb(*x, *y) != *rgb {
+            return Err(format!("cells test: pixel ({x}, {y}) is {:?}, expected {rgb:?}", img.rgb(*x, *y)));
+        }
+    }
+    eprintln!("xtask: cells test: screenshot shows the framebuffer cell's test pattern");
     eprintln!("xtask: cells test: rebooting with the same disk");
-    let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"])?;
+    let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"], None)?;
     expect(&out, &["note.txt  11 bytes", "fluid> cat note.txt\nhello fluid\n"])?;
     if code != QEMU_SUCCESS {
         return Err(format!("cells test: second boot exited with status {code}"));
