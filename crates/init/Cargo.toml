@@ -22,3 +22,5 @@ cellir = { path = "../cellir" }
 # Test builds only: compile the planted compiler bug (cellir's
 # `planted-bug`) and let IR cells import `fluid_poke`.
 planted-bug = ["cellir/planted-bug"]
+# Test builds only: cellir's `planted-clz-bug` (the bug-report test).
+planted-clz-bug = ["cellir/planted-clz-bug"]

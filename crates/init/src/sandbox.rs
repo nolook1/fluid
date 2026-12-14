@@ -148,6 +148,10 @@ pub struct Started {
     /// Offset of the trap exit in instance `k`'s code
     /// (`cellir::x64::Compiled::exit`).
     pub exits: [u32; sb::MAX_INSTANCES as usize],
+    /// SHA-256 of instance `k`'s IR as shipped and of its compiled code,
+    /// for bug reports (`crate::lowering::report`).
+    pub ir_hash: [[u8; 32]; sb::MAX_INSTANCES as usize],
+    pub code_hash: [[u8; 32]; sb::MAX_INSTANCES as usize],
 }
 
 /// Where the supervisor sees instance `k`'s record (`rt::sandbox::Instance`).
@@ -219,6 +223,8 @@ pub fn start(
     let manifests = &manifests[..members.len()];
     let mut threads = [0u64; sb::MAX_INSTANCES as usize];
     let mut exits = [0u32; sb::MAX_INSTANCES as usize];
+    let mut ir_hash = [[0u8; 32]; sb::MAX_INSTANCES as usize];
+    let mut code_hash = [[0u8; 32]; sb::MAX_INSTANCES as usize];
     for (k, (member, man)) in members.iter().zip(manifests).enumerate() {
         let k64 = k as u64;
         // The memory-key rung: this cell's pages and its thread's stack get
@@ -288,6 +294,8 @@ pub fn start(
         // Code: compiled here, vouched for, read+execute in the host.
         let compiled = cellir::x64::compile_with(&module, &links[..nlinks], &lowering.options);
         exits[k] = compiled.exit;
+        ir_hash[k] = cellir::sha256::sha256(member.image);
+        code_hash[k] = cellir::sha256::sha256(&compiled.code);
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();
             sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
@@ -482,5 +490,5 @@ pub fn start(
         let arg = sb::entry_arg(k as u64, sb::START);
         sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, arg).map_err(|_| "thread start")?;
     }
-    Ok(Started { entry: elf.entry, table, threads, exits })
+    Ok(Started { entry: elf.entry, table, threads, exits, ir_hash, code_hash })
 }

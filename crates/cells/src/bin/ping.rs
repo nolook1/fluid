@@ -21,6 +21,42 @@ impl Ping for Server {
     fn crash(&mut self) -> Result<u64, u64> {
         panic!("crashing on request")
     }
+
+    fn check(&mut self, x: u64) -> Result<u64, u64> {
+        let x = core::hint::black_box(x);
+        let y = x as u32;
+        let got = [x.leading_zeros(), x.trailing_zeros(), x.count_ones(), y.leading_zeros(), y.trailing_zeros()];
+        let want = [leading(x, 64), trailing(x, 64), ones(x), leading(y.into(), 32), trailing(y.into(), 32)];
+        const WHAT: [&str; 5] =
+            ["leading_zeros", "trailing_zeros", "count_ones", "leading_zeros (u32)", "trailing_zeros (u32)"];
+        for i in 0..got.len() {
+            if got[i] != want[i] {
+                panic!("check({x:#x}): {} gave {}, counting bit by bit gives {}", WHAT[i], got[i], want[i]);
+            }
+        }
+        Ok(got[0].into())
+    }
+}
+
+/// Leading zeros of the low `bits` bits of `x`, one bit at a time.
+fn leading(x: u64, bits: u32) -> u32 {
+    let mut n = 0;
+    while n < bits && x >> (bits - 1 - n) & 1 == 0 {
+        n += 1;
+    }
+    n
+}
+
+fn trailing(x: u64, bits: u32) -> u32 {
+    let mut n = 0;
+    while n < bits && x >> n & 1 == 0 {
+        n += 1;
+    }
+    n
+}
+
+fn ones(x: u64) -> u32 {
+    (0..64).map(|i| (x >> i & 1) as u32).sum()
 }
 
 fn main() -> ! {

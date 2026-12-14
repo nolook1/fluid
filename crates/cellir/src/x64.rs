@@ -1367,7 +1367,11 @@ fn unary(a: &mut Asm, op: UnOp, ty: Ty, cpu: Cpu) {
             // and for zero use 2*bits - 1 so the xor gives bits.
             a.op(None, w, &[0x0f, 0xbd], RAX, Rm::Reg(RAX));
             let nz = a.jcc8(CC_NE);
-            a.mov_imm(RAX, 2 * bits as u64 - 1);
+            #[cfg(feature = "planted-clz-bug")]
+            let zero = if w { 2 * bits as u64 - 2 } else { 2 * bits as u64 - 1 };
+            #[cfg(not(feature = "planted-clz-bug"))]
+            let zero = 2 * bits as u64 - 1;
+            a.mov_imm(RAX, zero);
             a.here8(nz);
             a.alu_imm(false, 6, Rm::Reg(RAX), bits as i32 - 1); // xor eax, bits-1
         }

@@ -7,6 +7,13 @@
 //! build can pin either (`FLUID_LOWER_CPU`, `FLUID_LOWER_OPT`), which is
 //! how a bug report is reproduced on another machine: the same IR, the
 //! same compiler, the same two profiles give the same code.
+//!
+//! A bug report names those four things (the report tuple): the IR's
+//! SHA-256, the compiler's digest (`FLUID_COMPILER_DIGEST`, which the
+//! build computes over the compiler's sources, its features and the
+//! toolchain that built it), the CPU profile and the optimisation profile
+//! (its encoding, so the report alone is enough to pin it). It also names
+//! the compiled code's SHA-256, which a reproduction must match.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,6 +65,10 @@ pub fn get() -> &'static Lowering {
         let cpu = option_env!("FLUID_LOWER_CPU").and_then(parse_cpu).unwrap_or(host);
         let (profile, optimise) = match option_env!("FLUID_LOWER_OPT") {
             Some("none") => (Profile::NONE, false),
+            Some(hex) if !hex.is_empty() => match unhex(hex).as_deref().and_then(Profile::decode) {
+                Some(p) => (p, true),
+                None => panic!("FLUID_LOWER_OPT is not an optimisation profile"),
+            },
             _ => (Profile::DEFAULT, true),
         };
         let l = Lowering { profile, options: Options { optimise, cpu }, host };
@@ -68,10 +79,17 @@ pub fn get() -> &'static Lowering {
         READY.store(true, Ordering::Release);
         let l = get();
         rt::println!(
-            "supervisor: lowering for CPU profile {} (this CPU: {}), optimisation profile {}",
+            "supervisor: lowering for CPU profile {} (this CPU: {}), optimisation profile {}, compiler {}",
             CpuName(l.options.cpu),
             CpuName(l.host),
-            if l.profile.enabled { "default v1" } else { "none" }
+            if !l.options.optimise {
+                "none"
+            } else if l.profile == Profile::DEFAULT {
+                "default"
+            } else {
+                "pinned"
+            },
+            compiler()
         );
     }
     let p = &raw const LOWERING;
@@ -97,4 +115,49 @@ impl core::fmt::Display for CpuName {
         }
         Ok(())
     }
+}
+
+/// The compiler's digest, as the build computed it.
+pub fn compiler() -> &'static str {
+    match option_env!("FLUID_COMPILER_DIGEST") {
+        Some(d) if !d.is_empty() => d,
+        _ => "unknown",
+    }
+}
+
+fn unhex(s: &str) -> Option<alloc::vec::Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16);
+    b.chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+}
+
+/// The optimisation profile as a report names it: `none`, or its
+/// encoding in hex (what `FLUID_LOWER_OPT` takes).
+pub struct OptName<'a>(pub &'a Lowering);
+
+impl core::fmt::Display for OptName<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if !self.0.options.optimise {
+            return f.write_str("none");
+        }
+        write!(f, "{}", cellir::sha256::Hex(&self.0.profile.encode()))
+    }
+}
+
+/// Prints the bug report for an IR cell that trapped: the report tuple,
+/// what happened, and the hash of the code that ran.
+pub fn report(cell: &str, status: u64, op: u64, ir: &[u8; 32], code: &[u8; 32]) {
+    let l = get();
+    let trap = rt::sandbox::trap::NAMES.get(status as usize).copied().unwrap_or("?");
+    rt::println!(
+        "bug report: cell={cell} trap=\"{trap}\" op={op} ir={} compiler={} cpu={} opt={} code={}",
+        cellir::sha256::Hex(&ir[..16]),
+        compiler(),
+        CpuName(l.options.cpu),
+        OptName(l),
+        cellir::sha256::Hex(&code[..16]),
+    );
 }

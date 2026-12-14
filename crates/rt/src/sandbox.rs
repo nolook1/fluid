@@ -70,7 +70,9 @@ pub const fn fault_badge(host_id: u64, k: u64) -> u64 {
 
 /// Host to supervisor: instance `words[0]` trapped; `words[1]` is 1 if
 /// the caller is that instance's own thread (which then waits to be
-/// restarted), 0 if it is another thread (which gets a reply).
+/// restarted), 0 if it is another thread (which gets a reply);
+/// `words[2]` is the trap code ([`trap`]) and `words[3]` the operation of
+/// the request it was serving for another thread (0 if not known).
 pub const CRASHED: u64 = 0xc7_a54e;
 
 /// Bits of `Instance::state`.

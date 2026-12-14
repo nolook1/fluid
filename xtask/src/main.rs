@@ -11,6 +11,8 @@
 //!   smoke test that a breakpoint in the substrate is hit)
 //! * `test`               host unit tests, then boot the in-kernel test
 //!   suite and the panic-path test in QEMU
+//! * `bugreport`          Phase 9: a bug captured on one QEMU CPU model
+//!   reproduces on another from its report tuple
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
@@ -56,13 +58,14 @@ fn main() -> ExitCode {
         Some("reclaim") => reclaim_test(),
         Some("fused") => fused_test(),
         Some("keys") => keys_test(),
+        Some("bugreport") => bugreport_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|repro|size|verify|ci> [--release] [--check]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|repro|size|verify|ci> [--release] [--check]"
             );
             return ExitCode::from(2);
         }
@@ -94,6 +97,11 @@ struct Build {
     /// Cells built from third-party code (comma-separated): never placed
     /// in a shared address space.
     third_party: &'static str,
+    /// Pinned lowering (Phase 9): the CPU and optimisation profiles of a
+    /// bug report (`FLUID_LOWER_CPU`, `FLUID_LOWER_OPT`); empty: this
+    /// machine's own.
+    lower_cpu: String,
+    lower_opt: String,
     /// Workspace to build from (differs from `root()` in `repro`).
     workspace: PathBuf,
     target_dir: PathBuf,
@@ -109,6 +117,8 @@ impl Build {
             fuse: "",
             policy: true,
             third_party: "",
+            lower_cpu: env::var("FLUID_LOWER_CPU").unwrap_or_default(),
+            lower_opt: env::var("FLUID_LOWER_OPT").unwrap_or_default(),
             target_dir: workspace.join("target"),
             workspace,
         }
@@ -137,6 +147,9 @@ impl Build {
         if !self.third_party.is_empty() {
             n.push_str("-third-party");
         }
+        if !self.lower_cpu.is_empty() || !self.lower_opt.is_empty() {
+            n.push_str("-pinned");
+        }
         n
     }
 
@@ -163,6 +176,7 @@ fn build(b: &Build) -> Result<PathBuf> {
     let user_dir = b.target_dir.join("user");
     let user_out = user_dir.join(KERNEL_TARGET).join(b.profile());
     let ir_out = build_ir(b)?;
+    let compiler = compiler_digest(b)?;
     for pkg in ["cells", "init"] {
         let mut cmd = cargo();
         cmd.current_dir(&b.workspace)
@@ -174,7 +188,10 @@ fn build(b: &Build) -> Result<PathBuf> {
             .env("FLUID_SANDBOX", b.sandbox)
             .env("FLUID_FUSE", b.fuse)
             .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
-            .env("FLUID_THIRD_PARTY", b.third_party);
+            .env("FLUID_THIRD_PARTY", b.third_party)
+            .env("FLUID_COMPILER_DIGEST", &compiler)
+            .env("FLUID_LOWER_CPU", &b.lower_cpu)
+            .env("FLUID_LOWER_OPT", &b.lower_opt);
         cmd.args(package_features(b, pkg));
         // Cells are embedded in init, so their debug information would be
         // loaded into memory: strip it.
@@ -252,7 +269,7 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
     // `.so` on Linux, `.dylib` on macOS.
     let (prefix, suffix) = (env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX);
     let so = read(&codegen.join(format!("target/release/{prefix}rustc_codegen_cellir{suffix}")))?;
-    let hash = &sha256::hex(&sha256::digest(&so))[..16];
+    let hash = &sha256::hex(&so)[..16];
     let backend = env::temp_dir().join(format!("fluid-backend-{hash}{suffix}"));
     if !backend.exists() {
         let tmp = backend.with_extension(format!("tmp{}", std::process::id()));
@@ -287,6 +304,48 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
     cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
     status(&mut cmd, "build the IR cells")?;
     Ok(ir_dir.join("fluid-cell").join("release"))
+}
+
+/// The IR compiler's digest for bug reports (Phase 9): SHA-256 over its
+/// sources, the features init builds it with, and the toolchain that
+/// compiles it, the first 16 bytes in hex. Two builds with the same
+/// digest lower the same IR the same way.
+fn compiler_digest(b: &Build) -> Result<String> {
+    let dir = b.workspace.join("crates").join("cellir");
+    let mut files = vec![PathBuf::from("Cargo.toml")];
+    let mut stack = vec![PathBuf::from("src")];
+    while let Some(d) = stack.pop() {
+        let entries = fs::read_dir(dir.join(&d)).map_err(|e| format!("read {}: {e}", d.display()))?;
+        for e in entries {
+            let e = e.map_err(|e| e.to_string())?;
+            let rel = d.join(e.file_name());
+            if e.file_type().map_err(|e| e.to_string())?.is_dir() { stack.push(rel) } else { files.push(rel) }
+        }
+    }
+    files.sort();
+    let mut all = Vec::new();
+    for f in &files {
+        let data = read(&dir.join(f))?;
+        all.extend_from_slice(f.to_string_lossy().as_bytes());
+        all.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        all.extend_from_slice(&data);
+    }
+    let mut features: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("init/")).collect();
+    features.sort();
+    all.extend_from_slice(features.join(",").as_bytes());
+    let rustc = cargo_rustc_version(&b.workspace)?;
+    all.extend_from_slice(rustc.as_bytes());
+    Ok(sha256::hex(&all)[..32].to_string())
+}
+
+/// `rustc -vV` of the toolchain the workspace builds with.
+fn cargo_rustc_version(ws: &Path) -> Result<String> {
+    let out = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .current_dir(ws)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("rustc -vV: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// `--features` for a package, from the build's `<package>/…` features.
@@ -338,6 +397,9 @@ static ICOUNT: AtomicBool = AtomicBool::new(false);
 /// Give the emulated CPU protection keys (the memory-key rung). Off by
 /// default, like the first real target (a Kaby Lake MacBook Pro).
 static PKU: AtomicBool = AtomicBool::new(false);
+/// A QEMU CPU model instead of the default (the bug-report test's second
+/// machine).
+static CPU: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let (code, vars) = ovmf()?;
@@ -345,8 +407,13 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let vars_copy = esp.with_extension("vars.fd");
     copy(&vars, &vars_copy)?;
     let mut cmd = Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()));
-    let cpu = if PKU.load(Ordering::Relaxed) { "qemu64,+nx,+pku" } else { "qemu64,+nx" };
-    cmd.args(["-machine", "q35", "-cpu", cpu, "-m", "256M", "-smp", "1"])
+    let model = CPU.lock().unwrap().clone();
+    let cpu = match model {
+        Some(m) => m,
+        None if PKU.load(Ordering::Relaxed) => "qemu64,+nx,+pku".into(),
+        None => "qemu64,+nx".into(),
+    };
+    cmd.args(["-machine", "q35", "-cpu", &cpu, "-m", "256M", "-smp", "1"])
         .args(["-display", "none", "-no-reboot", "-net", "none"])
         // One time-stamp tick per guest instruction: measurements become
         // exact instruction counts, the same on every run and machine.
@@ -436,7 +503,10 @@ fn shell_session(
     allow_crashes: bool,
 ) -> Result<(i32, String)> {
     let mut cmd = qemu(esp, true)?;
-    let monitor = esp.with_extension("monitor.sock");
+    // Unix socket paths must be under 108 bytes, which a CI checkout's
+    // ESP path is not: name it after a hash of that path in /tmp.
+    let tag = &sha256::hex(esp.to_string_lossy().as_bytes())[..16];
+    let monitor = env::temp_dir().join(format!("fluid-{tag}.monitor.sock"));
     let _ = fs::remove_file(&monitor);
     cmd.args(["-serial", "stdio", "-monitor"])
         .arg(format!("unix:{},server=on,wait=off", monitor.display()))
@@ -1009,6 +1079,121 @@ fn keys_test() -> Result {
     Ok(())
 }
 
+/// A bug report's tuple, as the supervisor prints it.
+#[derive(Debug, PartialEq, Eq)]
+struct BugReport {
+    cell: String,
+    trap: String,
+    op: String,
+    ir: String,
+    compiler: String,
+    cpu: String,
+    opt: String,
+    code: String,
+}
+
+impl BugReport {
+    fn parse(out: &str) -> Option<BugReport> {
+        let line = out.lines().find_map(|l| l.split("bug report: ").nth(1))?;
+        let field = |k: &str| -> Option<String> {
+            let rest = line.split(&format!(" {k}=")).nth(1).or_else(|| line.strip_prefix(&format!("{k}=")))?;
+            Some(match rest.strip_prefix('"') {
+                Some(q) => q.split('"').next()?.to_string(),
+                None => rest.split(' ').next()?.to_string(),
+            })
+        };
+        Some(BugReport {
+            cell: field("cell")?,
+            trap: field("trap")?,
+            op: field("op")?,
+            ir: field("ir")?,
+            compiler: field("compiler")?,
+            cpu: field("cpu")?,
+            opt: field("opt")?,
+            code: field("code")?,
+        })
+    }
+}
+
+/// Phase 9 "done when": a bug captured on one machine reproduces exactly
+/// on another from its report tuple. A planted miscompilation
+/// (`planted-clz-bug`) is only reachable without `lzcnt`. Machine A (QEMU's
+/// `qemu64`, baseline profile) hits it and prints a bug report; machine B
+/// (QEMU's `Haswell`, which has `lzcnt`) does not; built pinned to A's
+/// tuple, B compiles the same code (same hash) and fails the same way.
+fn bugreport_test() -> Result {
+    eprintln!("xtask: bug-report test: capture a miscompilation on one machine, reproduce it on another");
+    let image = root().join("target").join("bugreport-test.img");
+    let mut b = Build::new(true, &["qemu-exit", "init/planted-clz-bug"]);
+    b.policy = false;
+    b.sandbox = "console,shell,pinger,ping";
+    let script = ["bench check", "halt"];
+    let session = |b: &Build, cpu: Option<&str>| -> Result<String> {
+        let esp = build(b)?;
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        *CPU.lock().unwrap() = cpu.map(String::from);
+        let run = shell_session(&esp, &image, &script, None, true);
+        *CPU.lock().unwrap() = None;
+        let (code, out) = run?;
+        if code != QEMU_SUCCESS {
+            return Err(format!("bug-report test: status {code} on {}", cpu.unwrap_or("qemu64")));
+        }
+        Ok(out)
+    };
+    const B: &str = "Haswell";
+
+    // Machine A captures the bug.
+    let out = session(&b, None)?;
+    let _ = fs::write(root().join("target").join("bugreport-a.log"), &out);
+    let a = BugReport::parse(&out).ok_or("bug-report test: machine A printed no bug report")?;
+    if !out.contains("bench check: the ping cell failed on 0") || a.cell != "ping" || a.cpu != "baseline" {
+        return Err(format!("bug-report test: machine A did not hit the planted bug as expected: {a:?}"));
+    }
+    eprintln!("xtask: machine A (qemu64) reported: {a:?}");
+
+    // Machine B, lowering for its own CPU, does not.
+    let out = session(&b, Some(B))?;
+    let _ = fs::write(root().join("target").join("bugreport-b.log"), &out);
+    if BugReport::parse(&out).is_some() || !out.contains("the compiled bit counting agrees") {
+        return Err("bug-report test: machine B hit the bug without being pinned".into());
+    }
+    let natural = out
+        .lines()
+        .find_map(|l| l.split("lowering for CPU profile ").nth(1))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or("?")
+        .to_string();
+    eprintln!("xtask: machine B ({B}) lowers for {natural}: no bug");
+
+    // Machine B, built pinned to A's report.
+    let mut pinned = Build::new(true, &["qemu-exit", "init/planted-clz-bug"]);
+    pinned.policy = false;
+    pinned.sandbox = b.sandbox;
+    pinned.lower_cpu = a.cpu.clone();
+    pinned.lower_opt = a.opt.clone();
+    let compiler = compiler_digest(&pinned)?;
+    if compiler != a.compiler {
+        return Err(format!("bug-report test: this compiler is {compiler}, the report's {}", a.compiler));
+    }
+    let out = session(&pinned, Some(B))?;
+    let _ = fs::write(root().join("target").join("bugreport-b-pinned.log"), &out);
+    let r = BugReport::parse(&out).ok_or("bug-report test: pinned to A's tuple, machine B printed no bug report")?;
+    if r != a {
+        return Err(format!("bug-report test: machine B's report differs:\n  A: {a:?}\n  B: {r:?}"));
+    }
+    // The IR hash is the hash of the module that was shipped.
+    let ir = read(&b.target_dir.join("ir").join("fluid-cell").join("release").join("ping"))?;
+    if !sha256::hex(&ir).starts_with(&a.ir) {
+        return Err("bug-report test: the report's IR hash is not the shipped module's".into());
+    }
+    eprintln!(
+        "xtask: bug-report test passed: machine B ({B}, natural profile {natural}) pinned to A's tuple \
+         (ir {}, compiler {}, cpu {}, opt {}) compiled identical code ({}) and trapped the same way ({})",
+        a.ir, a.compiler, a.cpu, a.opt, a.code, a.trap
+    );
+    Ok(())
+}
+
 /// Phase 7 "done when": under memory pressure, the pager's ECS reclaim
 /// stalls the workload less than the FIFO baseline, with every page's
 /// contents intact.
@@ -1308,6 +1493,7 @@ fn test() -> Result {
     undo_test()?;
     fused_test()?;
     keys_test()?;
+    bugreport_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }
@@ -1323,6 +1509,8 @@ fn repro() -> Result {
         fuse: "",
         policy: true,
         third_party: "",
+        lower_cpu: String::new(),
+        lower_opt: String::new(),
         workspace: ws.clone(),
         target_dir: ws.join("target/repro-a"),
     };
@@ -1336,6 +1524,8 @@ fn repro() -> Result {
         fuse: "",
         policy: true,
         third_party: "",
+        lower_cpu: String::new(),
+        lower_opt: String::new(),
         target_dir: copy_dir.join("target"),
         workspace: copy_dir.clone(),
     };
@@ -1470,67 +1660,12 @@ fn verify() -> Result {
     Ok(())
 }
 
-/// SHA-256 (FIPS 180-4), only for printing artifact digests.
+/// SHA-256 digests (cellir's implementation).
 mod sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
+    pub use cellir::sha256::sha256 as digest;
 
-    pub fn digest(data: &[u8]) -> [u8; 32] {
-        let mut h: [u32; 8] =
-            [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while msg.len() % 64 != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-        for block in msg.chunks(64) {
-            let mut w = [0u32; 64];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-            }
-            let mut v = h;
-            for i in 0..64 {
-                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-                let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-                let t2 = s0.wrapping_add(maj);
-                v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
-            }
-            for (a, b) in h.iter_mut().zip(v) {
-                *a = a.wrapping_add(b);
-            }
-        }
-        let mut out = [0u8; 32];
-        for (i, word) in h.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
+    /// The SHA-256 of `data`, in hex.
     pub fn hex(data: &[u8]) -> String {
-        digest(data).iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn known_answers() {
-        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396ad1500f61b4d9e3e26b6c7");
+        format!("{}", cellir::sha256::Hex(&digest(data)))
     }
 }

@@ -1302,6 +1302,10 @@ impl Supervisor {
         if m.label == sb::CRASHED {
             let k = m.words[0] as usize;
             if let Some(member) = self.members.get().get(k) {
+                if let Some(host) = self.host.as_ref() {
+                    let st = &host.started;
+                    crate::lowering::report(member.name, m.words[2], m.words[3], &st.ir_hash[k], &st.code_hash[k]);
+                }
                 self.crashed(member.id as usize - 1);
             }
             self.recover_member(k);
