@@ -106,6 +106,8 @@ survived both moves. See `spec/cells.md` §6.
 - Rust via rustup (the exact toolchain is pinned in `rust-toolchain.toml`), and the
   rustc backend's pinned nightly: `cd codegen && rustup toolchain install`
 - `qemu-system-x86_64` (8.2 or later, with `intel-iommu`) and OVMF (`apt install qemu-system-x86 ovmf`)
+  on Linux; on macOS, QEMU from MacPorts (`sudo port install qemu`) or Homebrew (`brew install qemu`), whose
+  bundled EDK2 firmware is found automatically (or set `OVMF_CODE` and `OVMF_VARS`)
 - `gdb` for debugging
 - optional: Kani for `cargo xtask verify`
 

@@ -240,8 +240,11 @@ fn build_ir(b: &Build) -> Result<PathBuf> {
     // Cargo does not notice a changed backend, so it is used under a name
     // derived from its contents (outside the target directory, so that
     // builds from two directories pass the same flags; see `repro`).
-    let so = read(&codegen.join("target/release/librustc_codegen_cellir.so"))?;
-    let backend = env::temp_dir().join(format!("fluid-backend-{}.so", &sha256::hex(&sha256::digest(&so))[..16]));
+    // `.so` on Linux, `.dylib` on macOS.
+    let (prefix, suffix) = (env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX);
+    let so = read(&codegen.join(format!("target/release/{prefix}rustc_codegen_cellir{suffix}")))?;
+    let hash = &sha256::hex(&sha256::digest(&so))[..16];
+    let backend = env::temp_dir().join(format!("fluid-backend-{hash}{suffix}"));
     if !backend.exists() {
         let tmp = backend.with_extension(format!("tmp{}", std::process::id()));
         fs::write(&tmp, &so).map_err(|e| e.to_string())?;
@@ -297,8 +300,19 @@ fn status(cmd: &mut Command, what: &str) -> Result {
 }
 
 fn ovmf() -> Result<(PathBuf, PathBuf)> {
-    let code = env::var("OVMF_CODE").unwrap_or_else(|_| "/usr/share/OVMF/OVMF_CODE_4M.fd".into());
-    let vars = env::var("OVMF_VARS").unwrap_or_else(|_| "/usr/share/OVMF/OVMF_VARS_4M.fd".into());
+    // Debian/Ubuntu's OVMF package, then the EDK2 build QEMU itself ships
+    // (MacPorts, Homebrew on Intel and Apple silicon, other Linux).
+    let known = [
+        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ("/opt/local/share/qemu/edk2-x86_64-code.fd", "/opt/local/share/qemu/edk2-i386-vars.fd"),
+        ("/usr/local/share/qemu/edk2-x86_64-code.fd", "/usr/local/share/qemu/edk2-i386-vars.fd"),
+        ("/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/opt/homebrew/share/qemu/edk2-i386-vars.fd"),
+        ("/usr/share/qemu/edk2-x86_64-code.fd", "/usr/share/qemu/edk2-i386-vars.fd"),
+    ];
+    let (code0, vars0) =
+        known.iter().find(|(c, v)| Path::new(c).exists() && Path::new(v).exists()).unwrap_or(&known[0]);
+    let code = env::var("OVMF_CODE").unwrap_or_else(|_| code0.to_string());
+    let vars = env::var("OVMF_VARS").unwrap_or_else(|_| vars0.to_string());
     for p in [&code, &vars] {
         if !Path::new(p).exists() {
             return Err(format!("UEFI firmware not found at {p}; install OVMF or set OVMF_CODE/OVMF_VARS"));
