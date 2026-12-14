@@ -13,11 +13,13 @@
 // Inspection helpers are only used by the in-kernel tests in Phase 0.
 #![cfg_attr(not(feature = "ktest"), allow(dead_code))]
 
+mod acpi;
 mod apic;
 mod arch;
 mod cpu;
 mod init;
 mod ipc;
+mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
@@ -57,8 +59,13 @@ fn kmain(info: &BootInfo) -> ! {
     kprintln!("fluid substrate {} (phase 1)", env!("CARGO_PKG_VERSION"));
     print_memory_summary(info);
     mm::frames::init(info);
-    mm::kernel_space::init(info, apic::phys_base());
+    let madt = acpi::madt(info);
+    mm::kernel_space::init(info, apic::phys_base(), madt.as_ref().map(|m| m.ioapic_phys));
     apic::init();
+    if let Some(m) = &madt {
+        apic::ioapic_init(m);
+    }
+    irq::init(info);
     apic::start_timer(timer::PERIOD_MS);
     kprintln!(
         "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms",

@@ -6,7 +6,7 @@ use crate::object::{self, AddressSpace, ObjRef};
 use boot_abi::PAGE_SIZE;
 use boot_abi::paging::{self, PageSize, PhysAccess, flags};
 use substrate_core::abi::{Error, USER_TOP, perm};
-use substrate_core::cap::{Cap, FRAME_TRUSTED, ObjType, Rights, SlotRef};
+use substrate_core::cap::{Cap, FRAME_DEVICE, FRAME_TRUSTED, ObjType, Rights, SlotRef};
 
 /// Page-table frames come from the address space object's own pool, so a
 /// user process pays for its own page tables (spec rule 3).
@@ -66,6 +66,10 @@ pub fn map(space: u64, frame_slot: SlotRef, frame: Cap, vaddr: u64, perms: u64) 
     }
     let exec = perms & perm::EXECUTE != 0;
     let trusted = frame.extra & FRAME_TRUSTED != 0;
+    let device = frame.extra & FRAME_DEVICE != 0;
+    if exec && device {
+        return Err(Error::WouldViolateWX);
+    }
     // SAFETY: `space` is a live address space.
     let a = unsafe { object::get::<AddressSpace>(space) };
     if exec && !trusted && a.bound_threads > 1 {
@@ -77,6 +81,9 @@ pub fn map(space: u64, frame_slot: SlotRef, frame: Cap, vaddr: u64, perms: u64) 
     }
     if !exec {
         f |= flags::NO_EXECUTE;
+    }
+    if device {
+        f |= flags::NO_CACHE | flags::WRITE_THROUGH;
     }
     let root = a.root;
     match paging::map(&mut Pool(space), root, vaddr, frame.object, PageSize::Size4K, f) {

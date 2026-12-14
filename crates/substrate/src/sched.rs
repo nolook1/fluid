@@ -240,4 +240,8 @@ pub fn destroy_thread(t: u64) {
     crate::ipc::cancel(t);
     block(t, ThreadState::Inactive);
     unbind_space(t);
+    // Unlink the embedded IPC-buffer capability from the derivation tree.
+    if let Ok(c) = substrate_core::cap::delete(&mut object::Slots, object::ipc_buffer_slot(t)) {
+        object::cap_removed(c);
+    }
 }

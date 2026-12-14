@@ -192,6 +192,25 @@ pub struct Tcb {
     pub reply_to: ObjRef,
     /// Fault message: label, then four words.
     pub fault_msg: [u64; 5],
+    /// Whether the pending send may transfer capabilities.
+    pub send_grant: bool,
+    /// A copy of the IPC buffer's frame capability, held by the thread
+    /// itself. When the frame is revoked this slot empties, so the substrate
+    /// can never write into memory that has been reused.
+    pub ipc_buffer: Slot,
+}
+
+/// Slot reference of a thread's embedded IPC-buffer slot.
+pub fn ipc_buffer_slot(tcb: u64) -> SlotRef {
+    tcb + core::mem::offset_of!(Tcb, ipc_buffer) as u64
+}
+
+/// The thread's IPC buffer, if it has one.
+pub fn ipc_buffer<'a>(tcb: u64) -> Option<&'a mut substrate_core::abi::IpcBuffer> {
+    let cap = read_cap(ipc_buffer_slot(tcb))?;
+    // SAFETY: the embedded capability keeps naming a live frame (it is
+    // deleted with its ancestors), and the frame is a whole page of RAM.
+    Some(unsafe { get::<substrate_core::abi::IpcBuffer>(cap.object) })
 }
 
 const _: () = assert!(size_of::<Tcb>() as u64 <= PAGE_SIZE);
@@ -257,12 +276,28 @@ pub fn zero(phys: u64, pages: u64) {
 /// Objects whose last capability is gone, waiting to be finalised.
 static DEAD: AtomicU64 = AtomicU64::new(0);
 
+/// Whether objects of this kind start with an [`ObjHeader`] (and so are
+/// reference-counted). Frames, memory, ports and device memory are plain
+/// ranges.
+pub fn has_header(kind: ObjType) -> bool {
+    !matches!(
+        kind,
+        ObjType::Frame
+            | ObjType::Memory
+            | ObjType::IoPorts
+            | ObjType::DeviceMemory
+            | ObjType::Interrupt
+            | ObjType::InterruptControl
+    )
+}
+
 /// Called whenever a capability leaves the system (delete or revoke).
 /// Undoes per-capability state and drops the object reference.
 pub fn cap_removed(cap: Cap) {
     match cap.kind {
         ObjType::Frame => crate::vspace::unmap_cap_state(&cap),
-        ObjType::Memory => {}
+        ObjType::Interrupt => crate::irq::release(cap.object as u32),
+        k if !has_header(k) => {}
         _ => {
             let h = header(cap.object);
             // SAFETY: a capability keeps its object alive, so the header is

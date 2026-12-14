@@ -44,6 +44,9 @@ pub fn create() {
     put(t, init_slots::SELF_SPACE, space);
     put(t, init_slots::SELF_CAP_TABLE, table);
     put(t, init_slots::MEMORY, alloc(ObjType::Memory, INIT_MEMORY_PAGES));
+    put(t, init_slots::IO_PORTS, Cap { extra: 0x1_0000, ..Cap::new(ObjType::IoPorts, 0, Rights::ALL) });
+    put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
+    put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 32, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
 
     // Image: one frame capability per page, in address order. Code and
     // read-only data were loaded by the substrate from the boot volume, so
@@ -96,6 +99,16 @@ pub fn create() {
         slot += 1;
     }
 
+    // IPC buffer: mapped for init, and a copy held by the thread itself.
+    let buf = alloc(ObjType::Frame, 1);
+    put(t, slot, buf);
+    let r = object::slot_ref(t, slot).unwrap();
+    vspace::map(space.object, r, buf, substrate_core::abi::INIT_IPC_BUFFER, perm::READ | perm::WRITE)
+        .expect("ipc buffer");
+    let buf = object::read_cap(r).unwrap();
+    assert!(crate::syscall::copy_cap(r, buf, object::ipc_buffer_slot(thread.object)));
+    slot += 1;
+
     let none = object::ObjRef::NONE;
     sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY);
     // SAFETY: freshly created thread, not yet visible to anything else.
@@ -113,7 +126,7 @@ pub fn create() {
     sched::make_ready(thread.object);
     kprintln!(
         "init: {} image pages, {} MiB of memory, {} free slots from {}",
-        slot - init_slots::IMAGE_FRAMES - INIT_STACK_PAGES,
+        slot - init_slots::IMAGE_FRAMES - INIT_STACK_PAGES - 1,
         (INIT_MEMORY_PAGES * PAGE_SIZE) >> 20,
         object::table_slots(t) - slot + 1,
         slot

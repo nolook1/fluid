@@ -6,9 +6,11 @@
 //! On return `rax` = [`Error`] code (0 = success) and results come back in
 //! `rdi, rsi, rdx, r10, r8, r9`.
 //!
-//! IPC messages (v0): `rsi` = label, `rdx, r10, r8, r9` = four data words;
-//! receivers also get the sender's badge in `rdi`. Longer messages, the
-//! passport and capability transfer through the IPC buffer come next.
+//! IPC messages: `rsi` = message info ([`info`]: label, word count,
+//! capability count), `rdx, r10, r8, r9` = words 0..4; words 4..64, the
+//! capabilities to send, the slots to receive into and the passport live in
+//! the thread's [`IpcBuffer`]. Receivers also get the sender's badge in
+//! `rdi`.
 
 /// System-call numbers.
 pub mod sys {
@@ -31,6 +33,61 @@ pub mod sys {
     pub const THREAD_SUSPEND: u64 = 16;
     pub const DEBUG_EXIT: u64 = 17;
     pub const IDENTIFY: u64 = 18;
+    pub const SET_IPC_BUFFER: u64 = 19;
+    pub const PORT_IN: u64 = 20;
+    pub const PORT_OUT: u64 = 21;
+    pub const DEVICE_FRAME: u64 = 22;
+    pub const IRQ_CREATE: u64 = 23;
+    pub const IRQ_BIND: u64 = 24;
+    pub const IRQ_ACK: u64 = 25;
+    pub const FRAME_PHYS: u64 = 26;
+    pub const PORTS_SPLIT: u64 = 27;
+}
+
+/// Packs a message label (32 bits), word count (0..=64) and capability
+/// count (0..=4) into the `rsi` message-info register.
+pub const fn info(label: u64, words: u64, caps: u64) -> u64 {
+    let w = if words > MAX_WORDS { MAX_WORDS } else { words };
+    let c = if caps > MAX_CAPS { MAX_CAPS } else { caps };
+    (label & 0xffff_ffff) | (w << 32) | (c << 40)
+}
+pub const fn info_label(i: u64) -> u64 {
+    i & 0xffff_ffff
+}
+pub const fn info_words(i: u64) -> u64 {
+    (i >> 32) & 0x7f
+}
+pub const fn info_caps(i: u64) -> u64 {
+    (i >> 40) & 0x7
+}
+
+pub const MAX_WORDS: u64 = 64;
+pub const MAX_CAPS: u64 = 4;
+
+/// Request passport (spec §7.4): copied from sender to receiver on every
+/// message, so it follows work across cells.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passport {
+    pub deadline_ns: u64,
+    pub energy_budget: u64,
+    pub trace_id: [u64; 2],
+    pub flags: u64,
+}
+
+/// Per-thread message buffer, one page, registered with `SET_IPC_BUFFER`.
+#[repr(C)]
+pub struct IpcBuffer {
+    /// Message words; 0..4 travel in registers and are unused here.
+    pub words: [u64; MAX_WORDS as usize],
+    /// Capability slots to send (count in the message info). Requires the
+    /// `Grant` right on the endpoint capability used.
+    pub send_caps: [u64; MAX_CAPS as usize],
+    /// Where received capabilities go, in the receiver's own table;
+    /// 0 = refuse. The count received is in the incoming message info.
+    pub recv_slots: [u64; MAX_CAPS as usize],
+    /// Outgoing passport before sending; incoming passport after receiving.
+    pub passport: Passport,
 }
 
 /// Error codes returned in `rax` (spec §8).
@@ -86,6 +143,10 @@ pub mod kind {
     pub const THREAD: u64 = 5;
     pub const ENDPOINT: u64 = 6;
     pub const NOTIFICATION: u64 = 7;
+    pub const IO_PORTS: u64 = 10;
+    pub const DEVICE_MEMORY: u64 = 11;
+    pub const INTERRUPT: u64 = 8;
+    pub const INTERRUPT_CONTROL: u64 = 9;
 }
 
 /// Message labels the substrate itself generates.
@@ -94,6 +155,9 @@ pub mod label {
     /// page faults), instruction pointer, error code, 0.
     pub const FAULT: u64 = 0xfa17_0000;
 }
+
+/// Where the substrate maps init's IPC buffer.
+pub const INIT_IPC_BUFFER: u64 = 0x0000_7ffe_0000_0000;
 
 /// Lowest address that is not user space. Mappings must lie below it.
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
@@ -107,6 +171,12 @@ pub mod init_slots {
     pub const SELF_CAP_TABLE: u64 = 3;
     /// Untyped memory for everything init creates.
     pub const MEMORY: u64 = 4;
+    /// All I/O ports the substrate does not keep for itself.
+    pub const IO_PORTS: u64 = 5;
+    /// Creates interrupt capabilities.
+    pub const INTERRUPT_CONTROL: u64 = 6;
+    /// Physical address space that is not RAM (device registers) below 4 GiB.
+    pub const DEVICE_MEMORY: u64 = 7;
     /// First of the read+execute frame capabilities for init's own code
     /// and read-only data, in address order; the count is passed in `rsi`
     /// at entry and the first mapped address in `rdx`.

@@ -144,6 +144,7 @@ unsafe impl PhysAccess for FrameTables {
 /// Fixed virtual addresses for device registers the substrate itself uses.
 pub const MMIO_BASE: u64 = 0xffff_fe00_0000_0000;
 pub const LAPIC_VIRT: u64 = MMIO_BASE;
+pub const IOAPIC_VIRT: u64 = MMIO_BASE + 0x1000;
 
 /// The substrate's own address space. The upper half of every address
 /// space is a copy of this one's (PML4 entries 256..512), so all top-level
@@ -173,7 +174,7 @@ pub mod kernel_space {
     /// Builds the substrate's tables from scratch and switches to them,
     /// dropping the loader's identity mapping. After this, nothing the
     /// loader built is in use except the boot stack frames and `BootInfo`.
-    pub fn init(info: &BootInfo, lapic_phys: u64) {
+    pub fn init(info: &BootInfo, lapic_phys: u64, ioapic_phys: Option<u64>) {
         let root = FrameTables.alloc_table_checked();
         // Global pages survive CR3 switches between address spaces.
         // SAFETY: PGE is architectural on every x86-64 CPU.
@@ -213,6 +214,10 @@ pub mod kernel_space {
             WRITABLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH | GLOBAL,
         )
         .expect("lapic");
+        if let Some(io) = ioapic_phys {
+            let f = WRITABLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH | GLOBAL;
+            paging::map(&mut FrameTables, root, super::IOAPIC_VIRT, io, PageSize::Size4K, f).expect("ioapic");
+        }
 
         // SAFETY: the new tables map the image (including this code), the
         // current stack, the direct map (BootInfo, frame bitmap) and the

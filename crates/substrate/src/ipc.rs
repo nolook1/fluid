@@ -5,8 +5,8 @@
 
 use crate::object::{self, EP_IDLE, EP_RECEIVERS, EP_SENDERS, Endpoint, Notification, ObjRef, Tcb, ThreadState};
 use crate::sched;
-use substrate_core::abi::{Error, label};
-use substrate_core::cap::ObjType;
+use substrate_core::abi::{self, Error, label};
+use substrate_core::cap::{ObjType, Rights};
 
 fn tcb<'a>(t: u64) -> &'a mut Tcb {
     // SAFETY: callers pass live threads (see `sched::tcb`).
@@ -18,26 +18,61 @@ fn ep<'a>(e: u64) -> &'a mut Endpoint {
     unsafe { object::get::<Endpoint>(e) }
 }
 
-/// Label and four words: what thread `t` is sending.
-fn outgoing(t: u64) -> [u64; 5] {
-    let th = tcb(t);
-    if th.is_fault {
-        th.fault_msg
+/// Copies a message from `from` to `to`: label and words 0..4 from
+/// registers (or the fault message), longer words, capabilities (only if
+/// `grant`) and the passport through the two IPC buffers. Sets the
+/// receiver's badge, message info and result.
+fn transfer(from: u64, to: u64, badge: u64, grant: bool) {
+    let f = tcb(from);
+    let (info, regs) = if f.is_fault {
+        let m = f.fault_msg;
+        (abi::info(m[0], 4, 0), [m[1], m[2], m[3], m[4]])
     } else {
-        let r = &th.regs;
-        [r.rsi, r.rdx, r.r10, r.r8, r.r9]
+        let r = &f.regs;
+        (r.rsi, [r.rdx, r.r10, r.r8, r.r9])
+    };
+    let mut words = abi::info_words(info).min(abi::MAX_WORDS);
+    let mut received = 0;
+    let fbuf = if f.is_fault { None } else { object::ipc_buffer(from) };
+    match (fbuf, object::ipc_buffer(to)) {
+        (Some(src), Some(dst)) => {
+            if words > 4 {
+                dst.words[4..words as usize].copy_from_slice(&src.words[4..words as usize]);
+            }
+            dst.passport = src.passport;
+            if grant {
+                let send = src.send_caps;
+                let slots = dst.recv_slots;
+                received = transfer_caps(from, to, &send[..abi::info_caps(info) as usize], &slots);
+            }
+        }
+        _ => words = words.min(4),
     }
-}
-
-fn deliver(to: u64, badge: u64, msg: [u64; 5]) {
     let r = &mut tcb(to).regs;
     r.rax = Error::Ok as u64;
     r.rdi = badge;
-    r.rsi = msg[0];
-    r.rdx = msg[1];
-    r.r10 = msg[2];
-    r.r8 = msg[3];
-    r.r9 = msg[4];
+    r.rsi = abi::info(abi::info_label(info), words, received);
+    r.rdx = regs[0];
+    r.r10 = regs[1];
+    r.r8 = regs[2];
+    r.r9 = regs[3];
+}
+
+/// Copies each capability `send[i]` of `from` into slot `slots[i]` of `to`,
+/// as a derived copy with the same rights. Stops at the first capability
+/// that cannot be sent or received. Returns how many were transferred.
+fn transfer_caps(from: u64, to: u64, send: &[u64], slots: &[u64]) -> u64 {
+    let Some(dest_table) = object::cspace_of(to) else { return 0 };
+    let mut n = 0;
+    for (i, &idx) in send.iter().enumerate() {
+        let Ok((src, c)) = object::lookup(from, idx, None, Rights::NONE) else { break };
+        let Some(dst) = object::slot_ref(dest_table, slots[i]) else { break };
+        if !crate::syscall::copy_cap(src, c, dst) {
+            break;
+        }
+        n += 1;
+    }
+    n
 }
 
 pub fn set_result(t: u64, e: Error) {
@@ -81,11 +116,11 @@ fn unlink(e: u64, t: u64) {
 }
 
 /// `send` (`is_call` false) or `call` from thread `t` on endpoint `e`.
-pub fn send(t: u64, e: u64, badge: u64, is_call: bool) {
+pub fn send(t: u64, e: u64, badge: u64, grant: bool, is_call: bool) {
     if ep(e).waiting == EP_RECEIVERS {
         let r = ep(e).head;
         unlink(e, r);
-        deliver(r, badge, outgoing(t));
+        transfer(t, r, badge, grant);
         sched::make_ready(r);
         if is_call {
             tcb(r).reply_to = object::obj_ref(t);
@@ -96,6 +131,7 @@ pub fn send(t: u64, e: u64, badge: u64, is_call: bool) {
     } else {
         tcb(t).is_call = is_call;
         tcb(t).send_badge = badge;
+        tcb(t).send_grant = grant;
         sched::block(t, ThreadState::BlockedSend);
         push(e, t, EP_SENDERS);
     }
@@ -105,7 +141,7 @@ pub fn recv(t: u64, e: u64) {
     if ep(e).waiting == EP_SENDERS {
         let s = ep(e).head;
         unlink(e, s);
-        deliver(t, tcb(s).send_badge, outgoing(s));
+        transfer(s, t, tcb(s).send_badge, tcb(s).send_grant);
         if tcb(s).is_call {
             tcb(s).state = ThreadState::BlockedReply;
             tcb(t).reply_to = object::obj_ref(s);
@@ -131,8 +167,8 @@ pub fn reply(t: u64) -> Result<(), Error> {
     if tcb(c).is_fault {
         tcb(c).is_fault = false;
     } else {
-        let r = &tcb(t).regs;
-        deliver(c, 0, [r.rsi, r.rdx, r.r10, r.r8, r.r9]);
+        // Replies carry words and the passport, never capabilities.
+        transfer(t, c, 0, false);
     }
     tcb(c).state = ThreadState::Inactive;
     sched::make_ready(c);
@@ -147,7 +183,7 @@ pub fn deliver_fault(t: u64, vector: u64, addr: u64, error: u64) -> bool {
     th.fault_msg = [label::FAULT | vector, addr, th.regs.rip, error, 0];
     th.is_fault = true;
     let badge = th.fault_badge;
-    send(t, e, badge, true);
+    send(t, e, badge, false, true);
     true
 }
 

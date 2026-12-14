@@ -59,6 +59,8 @@ pub enum ObjType {
     Notification = 7,
     Interrupt = 8,
     InterruptControl = 9,
+    IoPorts = 10,
+    DeviceMemory = 11,
 }
 
 /// A capability: which object, with which rights, with which badge.
@@ -87,6 +89,8 @@ impl Cap {
 
 /// `Frame` caps: code in this frame has been vouched for (spec I7, O1).
 pub const FRAME_TRUSTED: u64 = 1;
+/// `Frame` caps: device registers, mapped uncached and never executable.
+pub const FRAME_DEVICE: u64 = 2;
 
 /// One capability slot and its place in the derivation list.
 #[derive(Clone, Copy, Debug, Default)]

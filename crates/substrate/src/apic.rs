@@ -92,3 +92,82 @@ pub fn start_timer(period_ms: u32) {
 pub fn eoi() {
     write(REG_EOI, 0);
 }
+
+// ------------------------------------------------------------ I/O APIC
+
+use crate::sync::SpinLock;
+
+/// First IDT vector used for I/O APIC inputs; input `g` uses `IRQ_BASE + g`.
+pub const IRQ_BASE: u8 = 48;
+pub const MAX_GSI: usize = 24;
+
+struct IoApic {
+    /// Number of redirection entries (0 = no I/O APIC found).
+    entries: u32,
+    gsi_base: u32,
+    overrides: [Option<crate::acpi::Override>; 16],
+}
+
+static IOAPIC: SpinLock<IoApic> = SpinLock::new(IoApic { entries: 0, gsi_base: 0, overrides: [None; 16] });
+
+fn ioapic_write(reg: u32, v: u32) {
+    // SAFETY: IOAPIC_VIRT maps the I/O APIC registers uncached; IOREGSEL at
+    // +0 and IOWIN at +0x10 are architectural. Callers hold the IOAPIC lock.
+    unsafe {
+        core::ptr::write_volatile(crate::mm::IOAPIC_VIRT as *mut u32, reg);
+        core::ptr::write_volatile((crate::mm::IOAPIC_VIRT + 0x10) as *mut u32, v);
+    }
+}
+
+fn ioapic_read(reg: u32) -> u32 {
+    // SAFETY: as in `ioapic_write`.
+    unsafe {
+        core::ptr::write_volatile(crate::mm::IOAPIC_VIRT as *mut u32, reg);
+        core::ptr::read_volatile((crate::mm::IOAPIC_VIRT + 0x10) as *const u32)
+    }
+}
+
+/// Sets up the I/O APIC found in the MADT, with every input masked.
+/// Requires `mm::kernel_space` to have mapped it.
+pub fn ioapic_init(madt: &crate::acpi::Madt) {
+    let mut io = IOAPIC.lock();
+    io.gsi_base = madt.ioapic_gsi_base;
+    io.overrides = madt.overrides;
+    io.entries = ((ioapic_read(1) >> 16) & 0xff) + 1;
+    for i in 0..io.entries {
+        ioapic_write(0x10 + 2 * i, 1 << 16); // masked
+        ioapic_write(0x11 + 2 * i, 0);
+    }
+}
+
+/// Resolves a line to (GSI, active-low, level-triggered). ISA lines go
+/// through the MADT overrides; PCI lines are level-triggered, active low.
+pub fn resolve(line: u32, isa: bool) -> Option<(u32, bool, bool)> {
+    let io = IOAPIC.lock();
+    let (gsi, low, level) = if isa {
+        match io.overrides.get(line as usize).copied().flatten() {
+            Some(o) => (o.gsi, o.flags & 3 == 3, (o.flags >> 2) & 3 == 3),
+            None => (line, false, false),
+        }
+    } else {
+        (line, true, true)
+    };
+    let input = gsi.checked_sub(io.gsi_base)?;
+    (input < io.entries && (input as usize) < MAX_GSI).then_some((input, low, level))
+}
+
+/// Routes input `input` to its vector on this CPU, unmasked or masked.
+pub fn route(input: u32, low: bool, level: bool, masked: bool) {
+    let _io = IOAPIC.lock();
+    let dest = read(0x20) >> 24; // this CPU's local APIC id
+    let low_word = (IRQ_BASE as u32 + input) | (low as u32) << 13 | (level as u32) << 15 | (masked as u32) << 16;
+    ioapic_write(0x11 + 2 * input, dest << 24);
+    ioapic_write(0x10 + 2 * input, low_word);
+}
+
+pub fn set_masked(input: u32, masked: bool) {
+    let _io = IOAPIC.lock();
+    let reg = 0x10 + 2 * input;
+    let v = ioapic_read(reg);
+    ioapic_write(reg, if masked { v | 1 << 16 } else { v & !(1 << 16) });
+}

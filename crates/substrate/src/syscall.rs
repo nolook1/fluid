@@ -5,7 +5,7 @@
 //! when any check fails.
 
 use crate::object::{self, AddressSpace, ObjRef, Tcb};
-use crate::{ipc, kprintln, sched, vspace};
+use crate::{ipc, irq, kprintln, sched, vspace};
 use substrate_core::abi::{Error, sys};
 use substrate_core::cap::{self, Cap, ObjType, Rights};
 
@@ -19,8 +19,8 @@ pub fn dispatch(t: u64) {
     let (a0, a1, a2, a3, a4) = (r.rdi, r.rsi, r.rdx, r.r10, r.r8);
     let result = match r.rax {
         sys::DEBUG_PRINT => debug_print(t, a0, a1),
-        sys::CALL => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, true)),
-        sys::SEND => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, false)),
+        sys::CALL => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, grants(&c), true)),
+        sys::SEND => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, grants(&c), false)),
         sys::RECV => endpoint(t, a0, Rights::READ).map(|(e, _)| ipc::recv(t, e)),
         sys::REPLY_RECV => endpoint(t, a0, Rights::READ).map(|(e, _)| {
             let _ = ipc::reply(t);
@@ -54,6 +54,19 @@ pub fn dispatch(t: u64) {
             out.rsi = c.rights.0 as u64;
             out.rdx = c.badge;
         }),
+        sys::SET_IPC_BUFFER => set_ipc_buffer(t, a0, a1),
+        sys::PORT_IN => ports(t, a0, a1, a2).map(|(p, w)| regs(t).rdi = irq::port_in(p, w)),
+        sys::PORT_OUT => ports(t, a0, a1, a2).map(|(p, w)| irq::port_out(p, w, a3)),
+        sys::PORTS_SPLIT => ports_split(t, a0, a1, a2, a3, a4),
+        sys::DEVICE_FRAME => device_frame(t, a0, a1, a2, a3),
+        sys::FRAME_PHYS => {
+            object::lookup(t, a0, Some(ObjType::Frame), Rights::NONE).map(|(_, c)| regs(t).rdi = c.object)
+        }
+        sys::IRQ_CREATE => irq_create(t, a0, a1, a2, a3, a4),
+        sys::IRQ_BIND => irq_bind(t, a0, a1),
+        sys::IRQ_ACK => {
+            object::lookup(t, a0, Some(ObjType::Interrupt), Rights::NONE).map(|(_, c)| irq::ack(c.object as u32))
+        }
         _ => Err(Error::InvalidSyscall),
     };
     match result {
@@ -61,6 +74,37 @@ pub fn dispatch(t: u64) {
         Ok(()) if blocks(r.rax) => {}
         Ok(()) => regs(t).rax = Error::Ok as u64,
         Err(e) => regs(t).rax = e as u64,
+    }
+}
+
+fn grants(c: &Cap) -> bool {
+    c.rights.contains(Rights::GRANT)
+}
+
+/// Places a derived copy of `cap` (held in `src`) in empty slot `dst`,
+/// taking an object reference. Memory capabilities are never copied.
+pub fn copy_cap(src: cap::SlotRef, c: Cap, dst: cap::SlotRef) -> bool {
+    if !copyable(c.kind) || object::read_cap(dst).is_some() {
+        return false;
+    }
+    if cap::derive(&mut object::Slots, src, dst, c.rights, None).is_err() {
+        return false;
+    }
+    take_ref(&c);
+    true
+}
+
+/// Memory (shared watermark) and Interrupt (one owner per line)
+/// capabilities are moved, never copied.
+fn copyable(k: ObjType) -> bool {
+    !matches!(k, ObjType::Memory | ObjType::Interrupt)
+}
+
+/// Objects with a header count the capabilities that name them.
+fn take_ref(c: &Cap) {
+    if object::has_header(c.kind) {
+        // SAFETY: the source capability keeps the object alive.
+        unsafe { (*object::header(c.object)).refs += 1 };
     }
 }
 
@@ -119,8 +163,7 @@ fn retype(t: u64, mem: u64, kind: u64, size: u64, dest_table: u64, dest_index: u
 
 fn derive(t: u64, src: u64, dest_table: u64, dest_index: u64, rights: u64, badge: u64) -> Result<(), Error> {
     let (sslot, scap) = object::lookup(t, src, None, Rights::NONE)?;
-    if scap.kind == ObjType::Memory {
-        // A copy would share the retype watermark; Memory is moved, not copied (v0).
+    if !copyable(scap.kind) {
         return Err(Error::InvalidArgument);
     }
     let (_, tcap) = object::lookup(t, dest_table, Some(ObjType::CapTable), Rights::WRITE)?;
@@ -132,10 +175,7 @@ fn derive(t: u64, src: u64, dest_table: u64, dest_index: u64, rights: u64, badge
             cap::CapError::InsufficientRights => Error::InsufficientRights,
             _ => Error::InvalidArgument,
         })?;
-    if new.kind != ObjType::Frame {
-        // SAFETY: the source capability keeps the object alive.
-        unsafe { (*object::header(new.object)).refs += 1 };
-    }
+    take_ref(&new);
     Ok(())
 }
 
@@ -233,4 +273,66 @@ pub fn user_fault(t: u64, vector: u64, error: u64) {
         );
         sched::block(t, object::ThreadState::Inactive);
     }
+}
+
+fn set_ipc_buffer(t: u64, thread: u64, frame: u64) -> Result<(), Error> {
+    let (_, th) = object::lookup(t, thread, Some(ObjType::Thread), Rights::WRITE)?;
+    let (fslot, fcap) = object::lookup(t, frame, Some(ObjType::Frame), Rights::READ.union(Rights::WRITE))?;
+    if fcap.extra & cap::FRAME_DEVICE != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let slot = object::ipc_buffer_slot(th.object);
+    if let Ok(old) = cap::delete(&mut object::Slots, slot) {
+        object::cap_removed(old);
+    }
+    if copy_cap(fslot, fcap, slot) { Ok(()) } else { Err(Error::InvalidArgument) }
+}
+
+fn ports(t: u64, idx: u64, port: u64, width: u64) -> Result<(u16, u64), Error> {
+    let (_, c) = object::lookup(t, idx, Some(ObjType::IoPorts), Rights::NONE)?;
+    if !irq::port_allowed(c.object, c.extra, port, width) {
+        return Err(Error::InsufficientRights);
+    }
+    Ok((port as u16, width))
+}
+
+fn ports_split(t: u64, idx: u64, first: u64, count: u64, table: u64, index: u64) -> Result<(), Error> {
+    let (src, c) = object::lookup(t, idx, Some(ObjType::IoPorts), Rights::NONE)?;
+    if first < c.object || first.checked_add(count).is_none_or(|e| e > c.object + c.extra) || count == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let (_, tc) = object::lookup(t, table, Some(ObjType::CapTable), Rights::WRITE)?;
+    let dst = object::slot_ref(tc.object, index).ok_or(Error::InvalidArgument)?;
+    let new = Cap { extra: count, aux: [0; 3], ..Cap::new(ObjType::IoPorts, first, c.rights) };
+    cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)
+}
+
+fn device_frame(t: u64, idx: u64, phys: u64, table: u64, index: u64) -> Result<(), Error> {
+    let (src, c) = object::lookup(t, idx, Some(ObjType::DeviceMemory), Rights::NONE)?;
+    if phys < c.object || phys >= c.object + c.extra || !irq::device_frame_allowed(phys) {
+        return Err(Error::InvalidArgument);
+    }
+    let (_, tc) = object::lookup(t, table, Some(ObjType::CapTable), Rights::WRITE)?;
+    let dst = object::slot_ref(tc.object, index).ok_or(Error::InvalidArgument)?;
+    let new = Cap { extra: cap::FRAME_DEVICE, ..Cap::new(ObjType::Frame, phys, Rights::READ.union(Rights::WRITE)) };
+    cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)
+}
+
+fn irq_create(t: u64, ctl: u64, line: u64, flags: u64, table: u64, index: u64) -> Result<(), Error> {
+    let (src, _) = object::lookup(t, ctl, Some(ObjType::InterruptControl), Rights::NONE)?;
+    let (_, tc) = object::lookup(t, table, Some(ObjType::CapTable), Rights::WRITE)?;
+    let dst = object::slot_ref(tc.object, index).ok_or(Error::InvalidArgument)?;
+    if object::read_cap(dst).is_some() {
+        return Err(Error::SlotOccupied);
+    }
+    let input = irq::claim(line as u32, flags & 1 != 0).ok_or(Error::InvalidArgument)?;
+    let new = Cap::new(ObjType::Interrupt, input as u64, Rights::ALL);
+    cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)
+}
+
+fn irq_bind(t: u64, irq_idx: u64, note: u64) -> Result<(), Error> {
+    let (_, i) = object::lookup(t, irq_idx, Some(ObjType::Interrupt), Rights::NONE)?;
+    let (_, n) = object::lookup(t, note, Some(ObjType::Notification), Rights::WRITE)?;
+    irq::bind(i.object as u32, object::obj_ref(n.object), if n.badge == 0 { 1 } else { n.badge });
+    Ok(())
 }

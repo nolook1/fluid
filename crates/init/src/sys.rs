@@ -44,7 +44,11 @@ pub struct Msg {
 }
 
 fn msg(r: [u64; 6]) -> Msg {
-    Msg { badge: r[0], label: r[1], words: [r[2], r[3], r[4], r[5]] }
+    Msg { badge: r[0], label: substrate_core::abi::info_label(r[1]), words: [r[2], r[3], r[4], r[5]] }
+}
+
+fn info(label: u64) -> u64 {
+    substrate_core::abi::info(label, 4, 0)
 }
 
 pub fn print(s: &str) {
@@ -54,12 +58,12 @@ pub fn print(s: &str) {
 }
 
 pub fn call(ep: u64, label: u64, w: [u64; 4]) -> Result<Msg, Error> {
-    let (rax, r) = raw(sys::CALL, [ep, label, w[0], w[1], w[2], w[3]]);
+    let (rax, r) = raw(sys::CALL, [ep, info(label), w[0], w[1], w[2], w[3]]);
     check(rax).map(|_| msg(r))
 }
 
 pub fn send(ep: u64, label: u64, w: [u64; 4]) -> Result<(), Error> {
-    check(raw(sys::SEND, [ep, label, w[0], w[1], w[2], w[3]]).0)
+    check(raw(sys::SEND, [ep, info(label), w[0], w[1], w[2], w[3]]).0)
 }
 
 pub fn recv(ep: u64) -> Result<Msg, Error> {
@@ -68,7 +72,7 @@ pub fn recv(ep: u64) -> Result<Msg, Error> {
 }
 
 pub fn reply_recv(ep: u64, label: u64, w: [u64; 4]) -> Result<Msg, Error> {
-    let (rax, r) = raw(sys::REPLY_RECV, [ep, label, w[0], w[1], w[2], w[3]]);
+    let (rax, r) = raw(sys::REPLY_RECV, [ep, info(label), w[0], w[1], w[2], w[3]]);
     check(rax).map(|_| msg(r))
 }
 
