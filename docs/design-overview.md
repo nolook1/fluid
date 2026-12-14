@@ -62,7 +62,7 @@ Every cell runs on the same substrate; only the rung between cells changes, movi
 - **Threat context:** an unknown USB device or untrusted network pushes exposed cells to stronger isolation.
 - **Secrets:** cells holding keys stay isolated with cache flushes, to resist Spectre-style side channels.
 
-Policy (where to place cells) is separate from mechanism (enforcing it). Two invariants hold whatever the policy does: code that may be hostile is always behind a hardware boundary, and secret-holding cells never share an address space with other cells. Within those limits, the fused and sandbox rungs are performance features for trusted code. Their safety assumes the IR compiler is correct, which makes that compiler the most scrutinised component of the project.
+Policy (where to place cells) is separate from mechanism (enforcing it). Two invariants hold whatever the policy does: code that may be hostile is always behind a hardware boundary, and secret-holding cells never share an address space with other cells. Within those limits, the fused and sandbox rungs are performance features for trusted code. Their safety assumes the IR compiler is correct, which makes that compiler the most scrutinised component of the project. Since Phase 9 that means its back end only: the rustc frontend and the IR optimiser produce IR that is validated again, so a bug in them gives wrong answers inside a cell but cannot reach outside it. The trusted part is the validator, the register-allocation checker and instruction selection.
 
 **Measured so far (Phase 4, QEMU TCG, so only the ratios matter).** A call between two native cells over IPC costs 30,000–49,000 cycles. A call between two IR cells on the sandbox rung costs 52,000–60,000 cycles today, because each sandboxed instance still blocks on its own substrate thread and the host's direct-call path is only about 3,000 of those cycles. The same call inside one IR cell costs 1,100–1,600 cycles, and inside one native cell about 10. So the "few ns" sandbox figure in the table is the target for a sandbox call that does not leave the host thread; it is not yet met, and the measured gap is mostly the unoptimised IR code (about 24,000 cycles for the server's handler).
 
@@ -87,7 +87,8 @@ The OS installs only what the machine needs, without becoming a unique, untestab
 - **An in-house cell IR.** A small typed IR with formal semantics, memory-safe by construction. Its compiler starts non-optimising and gains each optimisation only together with translation validation for that pass.
 - **Status after Phase 4.** Cells are written in ordinary Rust and lowered to the IR by our own rustc code-generation backend. The supervisor compiles IR to x86-64 at load time, then asks the substrate to mark the code executable (the VOUCH call, which only the holder of the code-signing capability can make). Console, ping and pinger already run either as native cells or as IR cells on the sandbox rung, chosen by a build switch, with no source changes. Compiled code is about 400–475 KiB per IR cell, because the compiler does no optimisation yet. Optimisation is deferred on purpose until placement, heaps and checkpoints work; each pass will arrive with its own translation validation.
 - **One shared IR, compiled locally.** Everyone receives the same tested IR, so testing and security updates stay universal. The OS lowers only the needed cells to native code tuned for the exact CPU. Re-optimisation from usage profiles happens at defined, versioned points, and the unprofiled build is always available.
-- **Reproducible.** Lowering is deterministic. A bug report carries (IR version, compiler version, hardware profile, optimisation-profile hash), which reproduces exactly on a developer's machine.
+- **Status after Phase 9.** The compiler optimises: the rustc backend keeps scalars out of the shadow stack, an IR optimiser inlines, folds and removes dead code, and a register allocator (checked on every function) keeps locals in registers. Code shrank from 400–880 KiB to 155–223 KiB per cell, and the storage path runs in 44% fewer instructions in one cell. Lowering uses the CPU's own extensions (`popcnt`, `lzcnt`, `bmi1`) unless a build pins a profile. Compiled code is cached, each entry signed with an HMAC key held in the TPM.
+- **Reproducible.** Lowering is deterministic. A bug report carries the tuple (IR hash, compiler digest, CPU profile, optimisation profile), which reproduces exactly on another machine: built with the same compiler and pinned to the tuple, it produces byte-identical code (tested across two QEMU CPU models in Phase 9).
 - **Legacy drivers.** Closed-source or existing Linux drivers run in a driver VM on the most isolated rung, behind the IOMMU. They work but cannot weaken the system, which gives vendors an incentive to ship verified cells.
 
 This reduces install size and attack surface. It does not reduce RAM, since modern kernels already load only drivers for present hardware.
@@ -171,7 +172,9 @@ Three design choices do most of the work:
 2. **Capabilities instead of ambient authority.** A compromised component can only reach what it was explicitly given.
 3. **Recoverability.** Transactions, rollback and tamper-evident logs mean an attack that succeeds can be seen and undone.
 
-**Status after Phase 8.** On CPUs with protection keys, sandboxed IR cells sit behind a hardware key as well as the compiler's checks: a miscompiled data access into another cell or into the host faults and rolls back only the offending cell. Control-flow hijacks are not yet covered (see *Still to fix after Phase 8*). Hostile code is still never placed on the sandbox rung.
+**Status after Phase 9.** The trusted part of the IR compiler is now its back end only (validator, register-allocation checker, instruction selection); the frontend and the optimiser are outside it because their output is validated again. Only register allocation has translation validation; instruction selection relies on differential testing. Compiled code is cached with an HMAC signature from a key the TPM holds and never releases (swtpm in QEMU; on machines without a TPM, a per-boot key in init's memory, labelled as a fallback). The cache does not leave init's memory yet, so the signature starts to matter in Phase 10, when entries go to disk. The TPM driver (about 250 lines) lives in init, which grew the trusted base.
+
+**Status after Phase 8.** On CPUs with protection keys, sandboxed IR cells sit behind a hardware key as well as the compiler's checks: a miscompiled data access into another cell or into the host faults and rolls back only the offending cell. Control-flow hijacks are not yet covered (see *Still to fix after Phase 9*). Hostile code is still never placed on the sandbox rung.
 
 **Status after Phase 4.** Only the supervisor holds the code-signing capability, so no cell can make memory executable on its own: the substrate's VOUCH call copies a read-only, executable frame into a trusted one, and refuses writable frames. IR cells on the sandbox rung run inside one host cell, which translates their capability slots, addresses and IPC buffers. That host is currently a fully trusted, unverified component (see Risks). Hostile code is still never placed on the sandbox rung.
 
@@ -299,9 +302,9 @@ Order of work: shrink the trusted sandbox host first (as agreed in Risks), then 
 - **Fused rung.** A `store` cell over a `ramdisk` cell, both IR in the sandbox, can be fused: the client's calls become direct calls in compiled code that switch to the server's context on the same stack, and the two commit and roll back as one recovery unit. Only first-party, secret-free, checkpointed cells may fuse, and only when the server has exactly one user. The outbox rule is strict: inside a fused call the server may make no system call except debug output, so every external effect goes through the group's entry under the normal replay rules. Measured on the storage path: fused costs 1.63× the same code in one cell (exact instruction counts under emulation) and is 3.5–5× faster than the sandbox rung (cycles). Fault injection: 8–20 crashes per run (13 in the final CI run) halfway through ramdisk writes inside fused calls each rolled back the whole group, and all 300 keys were correct. "Close to monolithic" is not met: the switch is a few dozen instructions, but an empty fused call costs about 6,000, spread over ten layers of unoptimised Rust (client stub, dispatch, `RefCell`, `Result`). Sebastian accepted this on 2026-12-14 as a Phase 9 item, together with the cross-cell inlining this phase listed.
 - **Memory-key rung.** On CPUs with protection keys (QEMU `+pku` here; the MacBook Pro has none, so this rung is absent there), each sandboxed cell's memory and context get their own key and each host thread's stack another, and PKRU is switched on every entry to and exit from compiled code. The host's trusted part of each cell record moved to key-0 pages, and the host no longer takes addresses from anything a cell can write. A key fault in a cell's code is turned into a trap of that cell, so kernel undo rolls back that cell alone. Test: a planted compiler bug made four stray stores (host data, three other cells); all four were stopped, only the offending cell was rolled back, and the rest kept working. Cost: 11% more instructions on the sandbox path; cycles on real hardware are unmeasured. Not covered yet: control-flow hijacks through the cell's own writable context, table or stack, and native cells (see the list below).
 
-### Still to fix after Phase 8 (2026-12-14)
+### Still to fix after Phase 9 (2026-12-14)
 
-Everything known to be open from Phases 3–8, in one place. Items marked **(P9)** or **(P10)** belong to those phases; the rest need a home.
+Everything known to be open from Phases 3–9, in one place. Items marked **(P10)** belong to Phase 10; the rest need a home.
 
 **Parked hardware work (Phase 6)**
 - xHCI with USB HID keyboards (boot-time devices first), then hotplug through the sleeping Thunderbolt xHCI.
@@ -315,14 +318,14 @@ Everything known to be open from Phases 3–8, in one place. Items marked **(P9)
 - Mixed-state checkpoints: a blocking call inside a request releases the cell's lock, so a direct call can run between the two halves of a request, and the next commit checkpoints that mixed state.
 - Capabilities received and frames attached after the last commit survive a rollback.
 - A cell restarted from scratch (not resumed) attaches its shared frames to its servers again, and the servers refuse because the old mappings are still there. Found in Phase 8: a crash of the shell loops for this reason. Servers that crash in their first request now resume instead, but the re-attach problem itself is open.
-- No demotion or quarantine of a cell that keeps crashing on the same request (the stub gives up after 16 replays).
+- No demotion or quarantine of a cell that keeps crashing on the same request (the stub gives up after 16 replays). Phase 9 made this concrete: a request that crashes a cell deterministically is replayed 16 times and crashes it 17 times, which is why the bug-report test's operation is marked irreversible.
 - No checkpoints of device state.
 - Paged cells trust their pager with their whole address space, and their crashes stop at the pager instead of going to kernel undo.
 - A fault in the sandbox host's own code still restarts the whole sandbox.
 
 **Placement and migration (Phase 5)**
 - Migration state is one hand-written page per interface. Capabilities do not move, one move happens at a time, and drivers and cells without an endpoint cannot move.
-- Every IR cell that may move is compiled at boot and kept dormant (about half a MiB of code each). Compile on demand and cache **(P10)**.
+- Every IR cell that may move is compiled at boot and kept dormant (155–223 KiB of code each since Phase 9). Compile on demand and cache **(P10)**.
 - Splitting fused cells while they run is not built.
 
 **Sandbox host and trusted computing base (Phases 4, 8)**
@@ -333,11 +336,17 @@ Everything known to be open from Phases 3–8, in one place. Items marked **(P9)
 - Only 7 sandboxed cells fit in the 15 keys.
 - `wrpkru` cost on real hardware is unmeasured (no PKU machine at hand).
 
-**Compiler and performance (Phase 9)**
-- **(P9)** An optimising IR compiler with translation validation. Code is 10–100× slower than native and about 0.5–0.8 MiB per cell. The rustc backend keeps every value in memory (shadow stack), so each Rust layer costs hundreds of instructions.
-- **(P9)** A fused call's cost: the fused rung is 1.63× one cell, not "close to monolithic". Cross-cell inlining is not done.
-- **(P9)** Benchmark noise: cycle counts under QEMU TCG vary up to 2× with host load. Instruction counts (`-icount`) are exact but ignore kernel-transition costs, so rung comparisons use both. Real-hardware numbers are still missing.
-- Fixed at the end of Phase 8, but worth watching: a rare boot-time panic (the shell's first `attach` to the console failing with `InvalidCap`) came from the sandbox host allowing direct calls into a cell as soon as it reported ready, before its server loop had named the slots for received capabilities. Direct calls now start at the cell's first receive.
+**Compiler and performance (after Phase 9)**
+- Translation validation covers register allocation only. Instruction selection and the other lowering steps rely on differential testing; the optimiser and the rustc frontend are outside the trusted base because their output is validated again, which bounds their bugs to wrong answers inside a cell.
+- Fused calls are still 1.43× one cell, not "close to monolithic". What remains is plumbing: the fused call goes through a function pointer (so it cannot be inlined), the message is built in memory, and the server's dispatcher is large. Devirtualising and inlining across the fused pair is the next step.
+- IR code is still about 10× slower than native in cycles on the storage path (QEMU TCG). Bounds checks on every access remain (no guard regions).
+- Usage profiles: the profile format has a hot-function list, but nothing collects one.
+- The native-code cache lives in init's memory. Storing it on disk needs a file system that holds files of a few hundred KiB (FLUIDFS0 stops at 64 KiB and moves 3,840 bytes per call) and the disk stack started before the sandbox **(P10)**. Until then the TPM signature protects nothing that init's memory does not.
+- The TPM driver lives in init (about 250 lines of trusted code). The key is symmetric (HMAC), which suits a per-machine cache but cannot prove anything to another machine. Without a TPM the key is per boot, from `rdrand` or, without that, the time stamp counter.
+- The compiler digest covers `cellir`'s sources, features and toolchain. It does not cover the rustc backend, whose output the IR hash covers instead.
+- Bug reports for a trap of the cell's own thread (not a direct call) do not include the request, and a panic is reported as a host trap without its message.
+- Benchmark noise: cycle counts under QEMU TCG vary up to 2× with host load. Instruction counts (`-icount`) are exact but ignore kernel-transition costs, so rung comparisons use both. Real-hardware numbers are still missing.
+- CI had been failing since Phase 8 because QEMU's monitor socket path was too long on GitHub's runners (the fused test). Fixed in Phase 9.
 
 **Substrate and verification**
 - One CPU only (O4). The ECS batch plan is proved but runs serially.
@@ -352,6 +361,16 @@ Everything known to be open from Phases 3–8, in one place. Items marked **(P9)
 - Native-code cache signed with a TPM-held device key.
 
 **Done when:** a bug captured on one machine reproduces exactly on another from its report tuple.
+
+**Status: done (2026-12-14), measured in QEMU (TCG) only.**
+
+- **Values out of memory.** The rustc backend keeps every MIR local that is a scalar or scalar pair and whose address is never taken in IR locals instead of the shadow stack, and addresses the rest relative to the frame.
+- **Register allocation, validated.** Linear scan over seven callee-saved registers, with spill weights by loop depth and rematerialised constants. Every allocation is checked before use (liveness recomputed; no two live locals share a home; saved and zeroed registers); a rejected one falls back to memory. This is the only pass with translation validation.
+- **IR optimiser, outside the trusted base.** Inlining (small callees and single call sites), constant folding with the interpreter's arithmetic, copy coalescing, small copies and fills turned into loads and stores, dead code, CFG clean-up, unreachable functions. The supervisor validates its output again. Profiles are versioned (`v1`); the hot-function list exists in the format, but nothing collects usage profiles yet. One semantic difference: inlined calls do not count towards the call depth, so deep recursion traps later than in the interpreter.
+- **Numbers (QEMU TCG; instruction counts exact, cycles noisy).** Storage path in one cell: 23,829 → 13,240 instructions per operation. Fused: 36,984 → 18,979, so the fused rung went from 1.63× to 1.43× one cell, and is 7–8× faster than the sandbox rung in cycles. Code: 600–880 KiB → 155–223 KiB per cell. IR code is still about 10× slower than the same cell built natively (39,000 vs 3,650 cycles per operation). Compile cost per cell on the host: optimiser 20–30 ms, lowering 7–10 ms.
+- **Bug-report tuple.** An IR cell's trap prints the IR hash, compiler digest (SHA-256 of the compiler's sources, features and toolchain), CPU profile, optimisation profile (encoded, so the report alone pins it), the code hash, the trap and the request. Test (`cargo xtask bugreport`): a planted miscompilation reachable only without `lzcnt` crashes a cell on QEMU's `qemu64`; on QEMU's `Haswell` it does not happen; built pinned to the tuple, the `Haswell` machine produces the same code hash and the same crash. Both "machines" are QEMU CPU models on one host, with the same compiler binary.
+- **Native-code cache, signed by the TPM.** init drives a TPM 2.0 (TIS) itself: `TPM2_CreatePrimary` derives an HMAC key in the owner hierarchy (the same key every boot, never released), `TPM2_HMAC` signs each entry, and an entry is used only if its signature checks out. Test (`cargo xtask cache`): a planted bug crashes the sandbox host, and its four cells come back from the cache with signatures checked by the TPM (swtpm); setting up the sandbox took 716 ms instead of 1,315 ms (only lowering is skipped, the optimiser still runs). Without a TPM, the fallback key is used and labelled, and a tampered entry is refused and compiled again. The MacBook Pro has no TPM 2.0 that we know of, so it gets the fallback.
+- **Not done:** translation validation for instruction selection and the optimiser's passes (the optimiser is outside the trusted base instead); cross-cell inlining of fused calls (the call goes through a function pointer and a message built in memory, about 3,800 instructions per fused call remain); usage-profile collection; storing the cache on disk.
 
 ### Phase 10: Desktop and idle efficiency
 
@@ -382,16 +401,16 @@ In order of value and dependency: transactional system state, shadow policies, p
 
 ## Risks and open problems
 
-- **The IR compiler is the trusted core of the fast rungs.** A bug in it weakens the fused and sandbox rungs, and translation validation for an optimising compiler is still research.
+- **The IR compiler is the trusted core of the fast rungs.** A bug in it weakens the fused and sandbox rungs, and translation validation for an optimising compiler is still research. Phase 9 narrowed what is trusted to the validator, the register-allocation checker and instruction selection; instruction selection has no validator yet.
 - **The sandbox host is trusted and unverified.** It translates slots, addresses and IPC buffers for every IR cell on the sandbox rung, so a bug in it breaks isolation between those cells. It must be shrunk (ideally moving slot and address translation into the IR compiler's generated code or the substrate) and covered by tests and proofs before Phase 6 puts real drivers on it. Done at the start of Phase 6: every decision the host makes (which system calls a cell may make, how its slots and pointers are confined, which message words are copied) is now a pure function in a small crate, with Kani proofs that only listed calls pass, slot windows never overlap, accepted pointers lie inside the cell's memory and copies stay inside the IPC buffer. The host itself is still about 570 lines of trusted mechanism (copying, locks, direct calls), so its size did not really shrink. The bigger cut, having the substrate enforce each cell's slot window so the host no longer translates slots at all, is a substrate change and is left for when a driver first runs on this rung.
-- **The unoptimised compiler is slow and large.** Code is 10–100× slower than native Rust and about 510–570 KiB per cell. Adding optimisations raises the verification burden of the previous point.
+- **Compiled IR is still slower than native.** After Phase 9 code is about 10× slower than native Rust on the storage path (QEMU TCG cycles) and 155–223 KiB per cell. Further optimisation inside the trusted back end raises the verification burden of the first point; optimisations at the IR level do not.
 - **Migration state is written by hand.** Each interface serialises its own state (one page at most) for a move, and a mistake there silently loses state. Capabilities a cell holds do not move yet. A generated serialiser, or moving the cell's whole heap, is needed before the fused rung.
 - **The supervisor is the placement mechanism and is trusted.** It enforces the invariants, so a bug in it (or in the mover thread) can put hostile code next to trusted code. It should shrink and be tested like the sandbox host.
-- **Dormant sandbox instances cost memory.** Every cell that may move into the sandbox is compiled at boot and kept ready; with the unoptimised compiler that is about half a MiB of code per cell. Compiling on demand (and caching) is the fix, at the price of a slower first move.
+- **Dormant sandbox instances cost memory.** Every cell that may move into the sandbox is compiled at boot and kept ready, about 155–223 KiB of code per cell after Phase 9. Compiling on demand (and caching) is the fix, at the price of a slower first move.
 - **Paged cells trust their pager, and lose kernel undo.** A cell with a pager hands it its whole address space (as an L4 task trusts its pager), and its crashes go to the pager, which reports them and leaves the cell stopped. A capability to only the paged window, and passing crashes back to the supervisor, are needed before ordinary cells are paged.
 - **The ECS gives no parallelism yet.** The batch plan is proved, but every cell has one thread, so systems run one after another. Multicore (O4) comes first.
 - **Memory keys stop data accesses, not control-flow hijacks.** The memory-key rung assumes the compiled code's control flow is intact; a miscompile that corrupts a cell's own context, table or stack could still reach a `wrpkru`. ERIM-style gates and byte-sequence scanning are needed before the rung is relied on against hostile code, and there are only 15 keys.
-- **Fused cells share fate and an unoptimised call path.** A trap in a fused server rolls back its client's whole request, and debug output from a rolled-back request is not withdrawn. Until the Phase 9 optimiser exists, a fused call costs thousands of instructions of Rust plumbing, so the fused rung is about 1.6× one cell, not "close to monolithic".
+- **Fused cells share fate and an unoptimised call path.** A trap in a fused server rolls back its client's whole request, and debug output from a rolled-back request is not withdrawn. After the Phase 9 optimiser a fused call still costs about 3,800 instructions of plumbing, so the fused rung is about 1.4× one cell, not "close to monolithic".
 - **Splitting fused cells live** requires strict per-cell heaps and no cross-cell pointers. Theseus shows parts of this work; it is the riskiest runtime feature.
 - **Irreversible side effects limit undo.** The outbox defers most of them, but some operations can only fail cleanly, not be replayed.
 - **Timing nondeterminism:** moving boundaries changes timing and can expose races. Request logs and deterministic replay mitigate this.
@@ -422,6 +441,8 @@ The individual ingredients exist; their combination, centred on runtime-chosen b
 | Information-flow control | HiStar, Flume, Asbestos |
 | Hardware capability pointers | CHERI, ARM Morello |
 | Verified compilation | CompCert, translation validation |
+| Checked register allocation | CompCert's validated register allocation (Rideau and Leroy), Cranelift's regalloc2 checker |
+| Per-machine native-code caches | Android ART ahead-of-time compilation on the device, .NET NGen |
 | Many isolated modules in one address space | Software fault isolation (Wahbe et al.), Native Client, WebAssembly runtimes such as Wasmtime and Lucet, RLBox |
 
 New in this design:

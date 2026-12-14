@@ -109,6 +109,19 @@ xtask keys` shows a planted compiler bug's stray stores into the host and
 other cells being stopped, with only the offending cell rolled back (11%
 more instructions on the sandbox path). See `spec/cells.md` §8 and §9.
 
+**Phase 9 (optimising compiler and per-machine builds): done.** IR cells
+are optimised (inlining, folding, dead code) and register-allocated, with
+every allocation checked; only the validator, that checker and
+instruction selection are trusted, because the optimiser's output is
+validated again. Code is 155–223 KiB per cell (from 600–880) and the
+fused rung is 1.43× one cell (from 1.63×). Lowering uses the CPU's own
+extensions unless pinned. When an IR cell traps, the supervisor prints a
+bug-report tuple; `cargo xtask bugreport` captures a planted
+miscompilation on one QEMU CPU model and reproduces it, byte-identical
+code included, on another from the tuple. Compiled code is cached and
+signed with an HMAC key held in the TPM (`cargo xtask cache`, with
+swtpm; a labelled per-boot fallback without a TPM). See `spec/ir.md` §6.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -120,10 +133,10 @@ more instructions on the sandbox path). See `spec/cells.md` §8 and §9.
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
 | `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping, Bench, Pager and Pressure interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
-| `crates/cellir` | the cell IR: format, validator, reference interpreter, x86-64 compiler (spec/ir.md) |
+| `crates/cellir` | the cell IR: format, validator, reference interpreter, optimiser, checked register allocator, x86-64 compiler, SHA-256 (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
 | `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, the sandbox host, the placement policy, the pager and a memory-pressure workload |
-| `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox), and the user-mode test suite in test builds |
+| `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox, the native-code cache and its TPM key), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
 | `spec/substrate-interface.md` | substrate interface v0.4 and its implementation status |
@@ -140,6 +153,7 @@ more instructions on the sandbox path). See `spec/cells.md` §8 and §9.
   bundled EDK2 firmware is found automatically (or set `OVMF_CODE` and `OVMF_VARS`)
 - `gdb` for debugging
 - optional: Kani for `cargo xtask verify`
+- optional: `swtpm` (`apt install swtpm`) for the TPM half of `cargo xtask cache`; without it that half is skipped
 
 ## Commands
 
@@ -150,6 +164,8 @@ cargo xtask cells         # just the cells test: shell session, reboot, disk che
 cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recovery, crossing costs
 cargo xtask placement     # just the Phase 5 test: live moves between rungs under load
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
+cargo xtask bugreport     # Phase 9: a bug captured on one QEMU CPU model reproduces on another
+cargo xtask cache         # Phase 9: the TPM-signed native-code cache (uses swtpm if installed)
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output
 cargo xtask size          # substrate line count against the 10,000-line budget

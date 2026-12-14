@@ -116,10 +116,67 @@ program the differential tests generate.
 
 ## 6. Compiler
 
-`cellir::x64` compiles a valid module to x86-64 without optimising:
-every local has a stack slot, and each instruction loads its operands
-into scratch registers, computes, and stores its result. The same module
-always gives the same bytes, and the code is position-independent.
+`cellir::x64` compiles a valid module to x86-64. Since Phase 9 it does
+so in three steps: an IR-to-IR optimiser (`cellir::opt`), register
+allocation (`cellir::regalloc`) with a checker, and instruction
+selection. The same module, options and CPU profile always give the same
+bytes, and the code is position-independent.
+
+**What is trusted (decided in Phase 9).** Only the validator (§4), the
+register-allocation checker and instruction selection are trusted. The
+rustc backend (§7) and the optimiser are not: their output is IR, which
+is validated again before it is compiled, so a bug in them can make a
+cell compute the wrong answer but cannot let it reach outside its own
+memory, globals and imports. The register allocator is not trusted
+either: every allocation goes through `regalloc::check`, which recomputes
+liveness and rejects any assignment where two simultaneously live locals
+share a register or slot, a callee-saved register is not saved, or a
+local that may be read before it is written is not zeroed; on a
+rejection the function is compiled with every local in memory instead.
+This is translation validation for one pass, in the style of Rideau and
+Leroy's validated register allocation for CompCert. Instruction
+selection and the remaining lowering steps (compare-and-branch fusion,
+fall-through jumps, constant operands, frame-relative addressing) are
+covered by differential testing, not by a validator.
+
+**Optimiser (`cellir::opt`).** Deterministic passes over the IR, driven
+by a versioned `Profile` (inlining thresholds, an optional list of hot
+functions): inlining of small callees and of functions with one call
+site (exports, table entries and self-recursion excluded), constant
+folding with the interpreter's own arithmetic, copy coalescing, small
+constant-length `memory.copy` / `memory.fill` turned into loads and
+stores, dead-code removal, CFG simplification (threading, merging,
+unreachable blocks) and removal of unreachable functions. `Profile::NONE`
+turns it off. Inlined calls do not count towards the call depth, so a
+deep recursion traps `stack_exhausted` later than in the interpreter, or
+not at all; that is the only behaviour the optimiser may change.
+
+**Registers.** Locals live in `rbx`, `r12`, `r13` and `r8`–`r11`
+(callee-saved in this convention), in frame slots, or are
+rematerialised constants. Linear scan over live intervals, with spill
+weights 8^loop depth; slots are reused. `rax`, `rcx`, `rdx`, `rsi`,
+`rdi` are scratch.
+
+**CPU profiles.** `Options { optimise, cpu }`. The CPU profile names the
+extensions the compiler may use (`popcnt`, `lzcnt`, `bmi1`); the
+baseline profile uses none. The supervisor uses what the CPU has unless
+the build pins a profile (`FLUID_LOWER_CPU`, `FLUID_LOWER_OPT`).
+
+**Bug reports.** When an IR cell traps, the supervisor prints the
+report tuple: SHA-256 of the IR as shipped, the compiler digest (SHA-256
+of `cellir`'s sources, the features it was built with and `rustc -vV`,
+computed by xtask), the CPU profile, the optimisation profile (its
+encoding, so the report alone can pin it), and the SHA-256 of the
+compiled code, with the trap and the request. Built with the same
+compiler and pinned to the tuple, any machine produces the same code
+(`cargo xtask bugreport`).
+
+**Native-code cache.** Compiled code is cached under a key of the IR
+hash, compiler digest, both profiles and the fused-call links, and each
+entry is signed with an HMAC key held in the TPM (or, without one, a
+per-boot key in init's memory, labelled as a fallback). An entry is used
+only after its signature checks out. Entries live in init's memory for
+now.
 
 - **Context.** `r15` points at a `Ctx` (memory base and size, globals,
   table, host entry, depth, stack limit); `r14` caches the memory base.
@@ -133,8 +190,8 @@ always gives the same bytes, and the code is position-independent.
   function counts its depth and checks the stack pointer against the
   stack limit, so a deep recursion traps instead of running off its
   stack. A deployment with a small stack can therefore trap
-  `stack_exhausted` before depth 1024; that is the one place the
-  compiler may trap where the interpreter does not.
+  `stack_exhausted` before depth 1024; that and inlining (above) are the
+  places where compiled code may trap differently from the interpreter.
 - **Indirect calls** check the index against the table length, that the
   entry is not empty, and that its signature equals the expected one.
   Equal signatures are numbered alike so this is one comparison.
@@ -160,8 +217,9 @@ always gives the same bytes, and the code is position-independent.
   value, both memories, the restored context, the fallback and a trap
   inside the callee.
 
-Differential testing (`crates/cellir/tests/x64.rs`) runs the compiler and
-the interpreter on random valid modules: forward-only blocks and calls to
+Differential testing (`crates/cellir/tests/x64.rs`) runs the compiler
+(unoptimised, optimised, and with this CPU's profile) and the
+interpreter on random valid modules: forward-only blocks and calls to
 earlier functions, so every program terminates, with every computed value
 folded into a trace global. Results, traps, memory and globals must be
 identical. A run covers about 4,500 executions, roughly a quarter
@@ -169,6 +227,10 @@ returning normally and the rest trapping. Planted miscompiles (an
 off-by-one bounds check, a wrong shift, sign- or zero-extension swapped,
 `clz` of zero, the select condition inverted, raw instead of canonical
 signatures, the memmove direction, the growth limit) are all caught.
+Every register allocation made in the run is checked, the optimised
+module is compared with the original in the interpreter, and a planted
+allocator bug (two live locals in one register) is rejected by the
+checker.
 
 ## 7. Frontend: a rustc backend
 
@@ -179,10 +241,11 @@ pointers, no floating-point unit, panics abort) with `-Zbuild-std=core`,
 so `core` and `compiler_builtins` go through the same backend.
 
 **Lowering.** Monomorphised MIR is lowered one function at a time.
-Version 1 favours simplicity: every MIR local lives in a frame on a
-shadow stack in linear memory (global 0 is the stack pointer; the
-prologue traps if the stack would wrap or reach the first 16 bytes), and
-IR locals only carry values between loads and stores. Integer values are
+MIR locals whose address is never taken and that are scalars or scalar
+pairs live in IR locals (Phase 9); the rest live in a frame on a shadow
+stack in linear memory (global 0 is the stack pointer; the prologue
+traps if the stack would wrap or reach the first 16 bytes), addressed
+relative to the frame so loads and stores fold the offset. Integer values are
 kept zero-extended to their size; signed operations sign-extend first.
 128-bit integers live in memory and are lowered to 64-bit halves
 (division calls `compiler_builtins`). A call passes each argument by its
@@ -229,8 +292,9 @@ compiled natively, output bytes included.
 
 **Prior art.** rustc's own alternative backends (Cranelift, GCC) use the
 same `CodegenBackend` interface; this one shares no code with them.
-Lowering MIR locals to a shadow stack in linear memory mirrors what
-compilers targeting WebAssembly do.
+Lowering MIR locals to a shadow stack in linear memory, and keeping
+those whose address is never taken in registers, mirrors what compilers
+targeting WebAssembly do.
 
 ## 8. Binary format
 
@@ -247,12 +311,13 @@ never panics; it checks form only, and validation checks meaning.
 
 The supervisor is the only component that turns IR into executable code
 (decided 2026-12-14, with the rustc backend as the frontend). At load
-time it decodes, validates and compiles each placed cell, and marks the
-code `Trusted` with `VOUCH` (spec I7, O1). Compiling the Phase 4 cells
-takes about 1.5 ms each on the host and peaks at about 2.5 MiB of heap.
-The code is large because the compiler does not optimise: about 22 bytes
-of x86-64 per IR instruction, 400–475 KiB per cell (their IR is about
-110–130 KiB, mostly `core::fmt`). The host interface an IR cell imports
+time it decodes and validates each placed cell, optimises it, validates
+the result again, compiles it (or takes it from the native-code cache),
+and marks the code `Trusted` with `VOUCH` (spec I7, O1). On the host the
+optimiser takes about 20–30 ms per cell and lowering 7–10 ms, peaking at
+1.5–3.5 MiB of heap. Code is 155–223 KiB per cell after Phase 9 (it was
+400–880 KiB unoptimised; their IR is about 110–130 KiB, mostly
+`core::fmt`). The host interface an IR cell imports
 is three functions: `fluid_syscall`, `fluid_rdtsc` and `fluid_abort`;
 a module importing anything else is refused. A cell exports `_start`,
 and, through `rt::cell_main!`, `fluid_dispatch` (direct calls) and
