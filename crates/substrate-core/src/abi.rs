@@ -66,6 +66,49 @@ pub mod sys {
     /// This is how a pager cell sees page use (Phase 7): through the
     /// frame capabilities it holds, never through a global table.
     pub const PAGE_BITS: u64 = 36;
+    /// `thread_window(thread, first, size, count)`: gives the thread
+    /// `count` slot windows of `size` slots each, window `k` starting
+    /// after slot `first + k * size` of its table. A system call made with
+    /// [`windowed`]`(nr, k)` sees only window `k`, as slots `1 .. size`:
+    /// every capability it names, every capability it sends and every
+    /// slot it receives into. `count` 0 removes the windows. A windowed
+    /// call cannot change them. The sandbox host's threads get one window
+    /// per IR cell, so the substrate, not the host, keeps each cell's
+    /// slots inside its own window.
+    pub const THREAD_WINDOW: u64 = 37;
+    /// Flag in the system call number: see [`windowed`].
+    pub const WINDOWED: u64 = 1 << 8;
+
+    /// System call `nr` with its slots resolved in window `k` of the
+    /// calling thread (`InvalidSyscall` if it has no such window).
+    pub const fn windowed(nr: u64, k: u64) -> u64 {
+        nr | WINDOWED | (k & 0xffff) << 16
+    }
+}
+
+/// The table slot that slot `s` of a window names: windows start after
+/// slot `first` and hold `size - 1` slots, `1 .. size` (slot 0 stays the
+/// null slot). `None` outside the window. The substrate resolves windowed
+/// system calls with this; the sandbox host lays its windows out with it.
+pub const fn window_slot(first: u64, size: u64, s: u64) -> Option<u64> {
+    if s >= 1 && s < size { first.checked_add(s) } else { None }
+}
+
+/// The table slot that slot `s` names in window `k` of a thread whose
+/// windows are `(first, size, count)` (`sys::THREAD_WINDOW`): `None` if
+/// the thread has no window `k` or `s` is outside it.
+pub const fn thread_window_slot(window: (u64, u64, u64), k: u64, s: u64) -> Option<u64> {
+    let (first, size, count) = window;
+    if k >= count {
+        return None;
+    }
+    match k.checked_mul(size) {
+        Some(off) => match first.checked_add(off) {
+            Some(start) => window_slot(start, size, s),
+            None => None,
+        },
+        None => None,
+    }
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability
@@ -233,4 +276,48 @@ pub mod init_slots {
 /// valid, so a one-page table has `SLOT_BYTES`-sized slots 1..N.
 pub const fn cap_table_slots(pages: u64, slot_bytes: u64) -> u64 {
     pages * 4096 / slot_bytes - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows() {
+        // Slot 0 and slots at or past the size are outside.
+        assert_eq!(window_slot(256, 112, 0), None);
+        assert_eq!(window_slot(256, 112, 1), Some(257));
+        assert_eq!(window_slot(256, 112, 111), Some(367));
+        assert_eq!(window_slot(256, 112, 112), None);
+        assert_eq!(window_slot(u64::MAX, 112, 1), None);
+        // The call number keeps its low byte; the window is in bits 16..32.
+        let n = sys::windowed(sys::IDENTIFY, 3);
+        assert_eq!((n & 0xff, n & sys::WINDOWED != 0, n >> 16 & 0xffff), (sys::IDENTIFY, true, 3));
+    }
+}
+
+/// Kani proofs (`cargo xtask verify`): a windowed system call resolves
+/// every slot strictly inside its own window, so two windows of a thread
+/// never share a slot and none reaches slot `first` or below.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For the window size the sandbox host uses (112 slots) and any
+    /// first slot, count, window and slot: a symbolic size makes the
+    /// solver's multiplication too slow, as in `sandbox-core`.
+    #[kani::proof]
+    fn windows_confine() {
+        let window: (u64, u64, u64) = (kani::any(), 112, kani::any());
+        let (k, s): (u64, u64) = (kani::any(), kani::any());
+        // The call number holds a 16-bit window index.
+        kani::assume(k < 1 << 16);
+        if let Some(r) = thread_window_slot(window, k, s) {
+            let (first, size, count) = window;
+            assert!(k < count && s >= 1 && s < size);
+            // Inside window k: after its start, before the next window's.
+            let start = first as u128 + k as u128 * size as u128;
+            assert!((r as u128) > start && (r as u128) < start + size as u128);
+        }
+    }
 }

@@ -128,6 +128,11 @@ rt::interface! {
     }
 }
 
+/// Word 0 of a frame attached to the key-value cell: it crashes after
+/// taking the frame (and mapping it), before its checkpoint. Any other
+/// word is returned. Tests that a rollback drops the frame (`kv attach`).
+pub const KV_CRASH_ON_ATTACH: u64 = 0xdead_a77a;
+
 /// File-name area of the shared frame for [`Fs`] calls.
 pub const FS_NAME: u64 = 0;
 /// File-data area of the shared frame for [`Fs`] calls.
@@ -163,8 +168,11 @@ rt::interface! {
         /// trailing zeros, ones) against plain loops, and panics if they
         /// disagree: the bug-report test (Phase 9). Returns the leading
         /// zeros. A request that crashes the cell every time is replayed
-        /// three times and then quarantined (Phase 10).
+        /// eight times and then quarantined (Phase 10).
         3 Idempotent fn check(x);
+        /// Adds one to a counter and returns it: an effect that must
+        /// happen once per request (the outbox test).
+        4 Irreversible fn bump();
     }
 }
 
@@ -186,6 +194,10 @@ rt::interface! {
         /// call got (`err::QUARANTINED` if it crashed the ping cell on
         /// every try).
         5 Irreversible fn check(x);
+        /// Calls `Ping::bump`, then crashes the measuring cell unless this
+        /// is a replay; returns what `bump` returned. With the pinger's
+        /// outbox the replay does not bump again (`rt::outbox`).
+        6 Irreversible fn logged();
     }
 }
 

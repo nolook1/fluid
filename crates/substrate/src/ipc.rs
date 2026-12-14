@@ -77,7 +77,7 @@ fn transfer_caps(from: u64, to: u64, send: &[u64], slots: &[u64]) -> u64 {
     let mut n = 0;
     for (i, &idx) in send.iter().enumerate() {
         let Ok((src, c)) = object::lookup(from, idx, None, Rights::NONE) else { break };
-        let Some(dst) = object::slot_ref(dest_table, slots[i]) else { break };
+        let Some(dst) = object::own_slot(to, slots[i]).and_then(|s| object::slot_ref(dest_table, s)) else { break };
         if !crate::syscall::copy_cap(src, c, dst) {
             break;
         }

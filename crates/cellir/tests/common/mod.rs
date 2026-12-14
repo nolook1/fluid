@@ -72,6 +72,13 @@ pub fn host_cpu() -> cellir::x64::Cpu {
 /// [`run`] with explicit compiler options.
 pub fn run_with(m: &Module, f: FuncId, args: &[u64], host: &mut dyn Host, opts: &Options) -> Outcome {
     let c = compile_with(m, &[], opts);
+    // The compiler pads away forbidden byte sequences (wrpkru, syscall…).
+    if let Some((at, what)) = sandbox_core::scan(&c.code) {
+        panic!(
+            "compiled code holds {what:?} at {at:#x}: {:02x?}",
+            &c.code[at.saturating_sub(12)..(at + 8).min(c.code.len())]
+        );
+    }
     let code = mmap(c.code.len().max(1), 7);
     // SAFETY: `code` is a fresh mapping at least that long.
     unsafe { core::ptr::copy_nonoverlapping(c.code.as_ptr(), code, c.code.len()) };

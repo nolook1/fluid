@@ -181,6 +181,13 @@ pub fn thread_configure(t: u64, space: u64, table: u64, fault_ep: u64, prio: u64
     check(raw(sys::THREAD_CONFIGURE, [t, space, table, fault_ep, prio, 0]).0)
 }
 
+/// Gives thread `t` `count` slot windows of `size` slots from slot
+/// `first` of its table, for its windowed system calls
+/// (`abi::sys::THREAD_WINDOW`).
+pub fn thread_window(t: u64, first: u64, size: u64, count: u64) -> Result<(), Error> {
+    check(raw(sys::THREAD_WINDOW, [t, first, size, count, 0, 0]).0)
+}
+
 pub fn thread_start(t: u64, rip: u64, rsp: u64, arg: u64) -> Result<(), Error> {
     check(raw(sys::THREAD_START, [t, rip, rsp, arg, 0, 0]).0)
 }

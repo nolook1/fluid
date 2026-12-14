@@ -1,0 +1,12 @@
+[package]
+name = "supervisor-core"
+description = "The supervisor's decisions as pure functions: manifest parsing, the memory a cell is given, and the rules for fusing and moving cells. Host-tested and model-checked with Kani."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

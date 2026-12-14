@@ -70,7 +70,7 @@ pub fn reply_recv(ep: u64, label: u64, words: &[u64], cap_slots: &[u64]) -> Resu
     sys::check(rax).map(|_| sys::msg(out))
 }
 
-fn set_recv_slots(slots: &[u64]) {
+pub(crate) fn set_recv_slots(slots: &[u64]) {
     let b = buffer();
     b.recv_slots = [0; 4];
     for (i, s) in slots.iter().enumerate().take(4) {

@@ -28,6 +28,10 @@ pub const MEMINFO: u64 = 0x3e3f;
 /// checkpoint (copy-on-write, see `crates/init/src/supervisor.rs`).
 pub const CHECKPOINT: u64 = 16;
 pub const COMMIT: u64 = 0xc0aa17;
+/// Word 0 of the reply to [`COMMIT`] when the cell has just been rolled
+/// back to that commit: capabilities it received after it are still in
+/// its table, and the server loop drops them.
+pub const ROLLED_BACK: u64 = 0x0b0a_c4ed;
 /// I/O ports for the device the cell drives (`ports=` or `pci=`).
 pub const PORTS: u64 = 10;
 /// The device's interrupt (`irq=`), and a notification for the cell to
@@ -54,8 +58,12 @@ pub const PLACEMENT_NOTE: u64 = 19;
 /// own frames (the pager does).
 pub const OWN_TABLE: u64 = 20;
 pub const OWN_MEMORY: u64 = 21;
+/// Only in cells whose manifest says `outbox=yes`, on the address-space
+/// rung: the cell's outbox page, which outlives restarts and rollbacks
+/// (see [`crate::outbox`]).
+pub const OUTBOX: u64 = 22;
 /// First slot for capabilities the cell receives.
-pub const FIRST_FREE: u64 = 22;
+pub const FIRST_FREE: u64 = 23;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;

@@ -246,6 +246,14 @@ pub struct Instance {
     /// The cell's server loop is running (it reported ready), so the host
     /// may call its `fluid_dispatch`.
     pub serving: u64,
+    /// The cell's own thread is inside a request: it has received one and
+    /// not yet gone back to wait for the next. Direct calls into the cell
+    /// then go through its endpoint instead, so they wait for that
+    /// request to finish: two requests never interleave in one cell, and
+    /// a checkpoint never holds half of one (the mixed-state bug).
+    pub in_request: u64,
+    /// Direct calls turned away for that reason.
+    pub deferred_calls: u64,
     /// Direct calls this cell made, and the cycles the host spent on them
     /// outside the server's handler (the rung's own crossing cost).
     pub direct_calls: u64,

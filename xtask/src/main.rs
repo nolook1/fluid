@@ -21,7 +21,8 @@
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
-//! * `verify`             run the Kani model checks in `substrate-core`
+//! * `verify`             run the Kani model checks in `substrate-core`,
+//!   `sandbox-core`, `supervisor-core` and `ecs`
 //! * `ci`                 everything CI runs: fmt, clippy, size, test, gdb
 //!   check, repro (Kani runs as a separate CI job)
 //!
@@ -66,13 +67,14 @@ fn main() -> ExitCode {
         Some("bugreport") => bugreport_test(),
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
+        Some("restart") => restart_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|repro|size|verify|ci> [--release] [--check] [--window]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -834,6 +836,54 @@ fn desktop_test() -> Result {
     Ok(())
 }
 
+/// A cell restarted from scratch attaches its frames to its servers
+/// again: the shell crashes itself, natively and in the sandbox (where the
+/// attach is a direct call), and must come back and work.
+fn restart_test() -> Result {
+    eprintln!("xtask: restart test: the shell crashes and restarts from scratch; the outbox replays exactly once");
+    for sandbox in ["", "console,shell"] {
+        let mut b = Build::new(true, &["qemu-exit"]);
+        b.policy = false;
+        b.sandbox = sandbox;
+        let esp = build(&b)?;
+        let image = root().join("target").join("restart-test.img");
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        // On the address-space rung the pinger has its outbox: each
+        // `bench outbox` request bumps ping's counter and then crashes the
+        // pinger, whose replay must not bump it again.
+        let script: &[&str] = if sandbox.is_empty() {
+            &["crash", "ls", "bench outbox", "bench crash", "kv attach", "kvtest 20", "halt"]
+        } else {
+            &["crash", "ls", "halt"]
+        };
+        let (code, out) = shell_session(&esp, &image, script, None, true)?;
+        let after = out.split("fluid> crash").nth(1).unwrap_or("");
+        let rung = if sandbox.is_empty() { "address-space rung" } else { "sandbox" };
+        if code != QEMU_SUCCESS || !after.contains("readme.txt  85 bytes") || after.contains("attach console buffer") {
+            return Err(format!("restart test: the shell did not come back in the {rung} (status {code})"));
+        }
+        eprintln!("xtask: restart test: the shell crashed and came back in the {rung}");
+        if sandbox.is_empty() {
+            let clean = without_logs(&out);
+            for w in [
+                "ping counted 1 then 2; the replays did not bump again",
+                "bench: the pinger cell crashed and was restarted",
+                "kv attach: kv crashed taking a frame, rolled back, and took the next one",
+                "kvtest: 20 keys stored, updated and checked; all correct",
+            ] {
+                if !clean.contains(w) {
+                    return Err(format!("restart test: expected {w:?} in the output"));
+                }
+            }
+            eprintln!(
+                "xtask: restart test: the pinger crashed after each of two irreversible calls to ping; its \
+                 replays took ping's answers from the outbox, so ping counted 1 then 2"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Gives QEMU's monitor one command and waits for its next prompt.
 fn hmp(monitor: &Path, command: &str) -> Result {
     use std::os::unix::net::UnixStream;
@@ -1096,6 +1146,7 @@ fn sandbox_test() -> Result {
             "cat readme.txt",
             "trace cat readme.txt",
             "bench crash-ping",
+            "kv attach",
             "bench 100",
             "halt",
         ],
@@ -1110,6 +1161,7 @@ fn sandbox_test() -> Result {
         "supervisor: started cell kv (badge 5) in the sandbox",
         "supervisor: started cell pinger (badge 8) in the sandbox",
         "in the sandbox (console,kv,ping,pinger,shell)",
+        "sandbox: the substrate keeps each cell's slots inside its own window (checked)",
         "direct calls,",
         "readme.txt  85 bytes",
         "Welcome to fluid.",
@@ -1126,6 +1178,7 @@ fn sandbox_test() -> Result {
         "supervisor: cell ping crashed in the sandbox",
         "supervisor: ping restarted from its initial state",
         "bench: the ping cell crashed in the pinger's call and was restarted",
+        "kv attach: kv crashed taking a frame, rolled back, and took the next one",
         "bench: 100 calls to the ping cell",
     ] {
         if !out.contains(w) && !clean.contains(w) {
@@ -1269,6 +1322,34 @@ fn fused_test() -> Result {
 /// memory, into the host's data and into other cells; each store must
 /// fault, roll back only the store cell, and leave the others working. Then the cost of
 /// the keys on the sandbox rung's storage path, in instructions.
+/// ERIM's rule for the sandbox host's binary: every `wrpkru` (0F 01 EF)
+/// in it, at any byte offset, is followed by a check of the value
+/// written, so a hijacked jump to it cannot set other rights. Opening:
+/// `test eax, eax; jz/jnz`. Closing: `mov ecx, eax; and ecx, 3; cmp ecx,
+/// 3; je/jne` (key 0, the host's, stays shut). Returns how many there are.
+fn checked_gates(b: &Build) -> Result<usize> {
+    let host = read(&b.target_dir.join("user").join(KERNEL_TARGET).join(b.profile()).join("sandbox"))?;
+    let open = |t: &[u8]| t.len() >= 3 && t[..2] == [0x85, 0xc0] && matches!(t[2], 0x74 | 0x75);
+    let close = |t: &[u8]| {
+        t.len() >= 9 && t[..8] == [0x89, 0xc1, 0x83, 0xe1, 0x03, 0x83, 0xf9, 0x03] && matches!(t[8], 0x74 | 0x75)
+    };
+    let mut n = 0;
+    for (i, w) in host.windows(3).enumerate() {
+        if w == [0x0f, 0x01, 0xef] {
+            let tail = &host[i + 3..];
+            if !open(tail) && !close(tail) {
+                return Err(format!("memory-key test: a wrpkru at offset {i:#x} of the sandbox host is not checked"));
+            }
+            n += 1;
+        }
+    }
+    if n < 4 {
+        return Err(format!("memory-key test: only {n} wrpkru in the sandbox host; its gates are missing"));
+    }
+    eprintln!("xtask: memory-key test: all {n} wrpkru in the sandbox host are followed by a check of the value");
+    Ok(n)
+}
+
 fn keys_test() -> Result {
     eprintln!("xtask: memory-key test: a planted compiler bug stores outside the cell");
     let image = root().join("target").join("keys-test.img");
@@ -1277,6 +1358,7 @@ fn keys_test() -> Result {
     b.policy = false;
     b.sandbox = sandbox;
     let esp = build(&b)?;
+    checked_gates(&b)?;
     PKU.store(true, Ordering::Relaxed);
     ICOUNT.store(true, Ordering::Relaxed);
     disk::create(&image, &[("readme.txt", WELCOME)])?;
@@ -1386,10 +1468,10 @@ fn bugreport_test() -> Result {
     }
     // The request crashed ping once and on each of three replays, then
     // was quarantined instead of crashing it again (Phase 10).
-    if !out.contains("crashed its server 4 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
+    if !out.contains("crashed its server 9 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
         return Err("bug-report test: the crashing request was not quarantined".into());
     }
-    eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 3 times, then quarantined");
+    eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 8 times, then quarantined");
 
     // Machine B, lowering for its own CPU, does not.
     let out = session(&b, Some(B))?;
@@ -1810,6 +1892,8 @@ fn test() -> Result {
             "--package",
             "sandbox-core",
             "--package",
+            "supervisor-core",
+            "--package",
             "ecs",
         ]),
         "host tests",
@@ -1846,6 +1930,7 @@ fn test() -> Result {
     bugreport_test()?;
     cache_test()?;
     desktop_test()?;
+    restart_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }
@@ -1936,6 +2021,7 @@ fn ci() -> Result {
         ("boot-abi", None, ""),
         ("substrate-core", None, ""),
         ("sandbox-core", None, ""),
+        ("supervisor-core", None, ""),
         ("ecs", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
@@ -2006,7 +2092,7 @@ fn size() -> Result {
 fn verify() -> Result {
     // The substrate's data structures, the sandbox host's rules, and the
     // ECS batch plan.
-    for c in ["substrate-core", "sandbox-core", "ecs"] {
+    for c in ["substrate-core", "sandbox-core", "supervisor-core", "ecs"] {
         status(cargo().current_dir(root().join("crates").join(c)).arg("kani"), &format!("cargo kani ({c})"))?;
     }
     Ok(())

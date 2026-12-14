@@ -17,7 +17,23 @@ fn regs<'a>(t: u64) -> &'a mut crate::cpu::Frame {
 pub fn dispatch(t: u64) {
     let r = *regs(t);
     let (a0, a1, a2, a3, a4) = (r.rdi, r.rsi, r.rdx, r.r10, r.r8);
-    let result = match r.rax {
+    // A windowed call resolves every slot in one of the thread's windows
+    // (see `object::own_slot`); a thread without that window cannot make
+    // one.
+    let windowed = r.rax & sys::WINDOWED != 0;
+    let nr = if windowed { r.rax & 0xff } else { r.rax };
+    {
+        // SAFETY: `t` is the live, current thread.
+        let th = unsafe { object::get::<Tcb>(t) };
+        let k = r.rax >> 16 & 0xffff;
+        th.windowed = if windowed { k + 1 } else { 0 };
+        if windowed && k >= th.window.2 {
+            th.windowed = 0;
+            regs(t).rax = Error::InvalidSyscall as u64;
+            return;
+        }
+    }
+    let result = match nr {
         sys::DEBUG_PRINT => debug_print(t, a0, a1),
         sys::CALL => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, grants(&c), true)),
         sys::SEND => endpoint(t, a0, Rights::WRITE).map(|(e, c)| ipc::send(t, e, c.badge, grants(&c), false)),
@@ -108,6 +124,11 @@ pub fn dispatch(t: u64) {
         sys::IRQ_BIND => irq_bind(t, a0, a1),
         sys::VOUCH => vouch(t, a0, a1, a2, a3),
         sys::PAGE_BITS => page_bits(t, a0, a1),
+        // Only from outside a window: a windowed thread cannot widen it.
+        sys::THREAD_WINDOW if !windowed => other_thread(t, a0).map(|th| {
+            // SAFETY: `th` is a live thread.
+            unsafe { object::get::<Tcb>(th).window = (a1, a2, a3) };
+        }),
         sys::IRQ_ACK => {
             object::lookup(t, a0, Some(ObjType::Interrupt), Rights::NONE).map(|(_, c)| irq::ack(c.object as u32))
         }
@@ -115,7 +136,7 @@ pub fn dispatch(t: u64) {
     };
     match result {
         // Blocking calls set the result when they complete.
-        Ok(()) if blocks(r.rax) => {}
+        Ok(()) if blocks(nr) => {}
         Ok(()) => regs(t).rax = Error::Ok as u64,
         Err(e) => regs(t).rax = e as u64,
     }

@@ -13,6 +13,8 @@
 //! * [`in_memory`]: a pointer a cell passes is an offset into its own
 //!   memory, and the whole range must be inside it.
 //! * [`extra_words`]: the message words copied between IPC buffers.
+//! * [`scan`]: compiled cell code holds no instruction, at any byte
+//!   offset, that changes protection-key rights or enters the substrate.
 //!
 //! The Kani proofs at the end check these for every input (`cargo xtask
 //! verify`); the unit tests pin the concrete layout. What stays in the
@@ -131,7 +133,7 @@ pub fn translate(rules: [Arg; 6], a: [u64; 6], slot: impl Fn(u64) -> Option<u64>
 /// starting at host slot `base`: slot 0 (the null slot) and anything at
 /// or past `size` are outside.
 pub const fn window_slot(base: u64, size: u64, k: u64, s: u64) -> Option<u64> {
-    if s >= 1 && s < size { Some(base + k * size + s) } else { None }
+    substrate_core::abi::window_slot(base + k * size, size, s)
 }
 
 /// The offset of `len` bytes at `addr` in a memory of `size` bytes, if
@@ -158,9 +160,82 @@ pub const fn extra_words(words: u64) -> core::ops::Range<usize> {
     4..end as usize
 }
 
+/// Instructions compiled cell code must not contain at any byte offset,
+/// whether the compiler meant them or they hide inside other
+/// instructions' bytes (ERIM's binary inspection): with them, a cell
+/// whose control flow is hijacked could change its own memory-key rights
+/// or call the substrate with the host's capabilities.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Forbidden {
+    /// `wrpkru` (0F 01 EF): sets the protection-key rights.
+    Wrpkru,
+    /// `xrstor`/`xrstor64` with a memory operand (0F AE /5): can load the
+    /// PKRU register from memory.
+    Xrstor,
+    /// `syscall` (0F 05) or `sysenter` (0F 34): enters the substrate
+    /// directly, with the host thread's capabilities.
+    Syscall,
+    /// `wrfsbase`/`wrgsbase` (F3 0F AE /2, /3): would change the
+    /// segment bases the gates use.
+    WriteSegmentBase,
+}
+
+impl Forbidden {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Forbidden::Wrpkru => "wrpkru",
+            Forbidden::Xrstor => "xrstor",
+            Forbidden::Syscall => "syscall",
+            Forbidden::WriteSegmentBase => "wrfsbase",
+        }
+    }
+}
+
+/// The first forbidden instruction in `code` at any byte offset, and the
+/// offset. Byte-wise, so an instruction hidden in the middle of another
+/// (an immediate, a displacement) counts too. Prefixes before the
+/// opcode bytes do not matter: the bytes from 0F on decode the same way.
+pub fn scan(code: &[u8]) -> Option<(usize, Forbidden)> {
+    let at = |i: usize| code.get(i).copied();
+    for (i, &b) in code.iter().enumerate() {
+        if b != 0x0f {
+            continue;
+        }
+        let found = match (at(i + 1), at(i + 2)) {
+            (Some(0x01), Some(0xef)) => Some(Forbidden::Wrpkru),
+            (Some(0x05 | 0x34), _) => Some(Forbidden::Syscall),
+            // ModRM: mod != 3 (memory) with reg 5 is xrstor; with an F3
+            // prefix, mod == 3 and reg 2 or 3 is wr{fs,gs}base.
+            (Some(0xae), Some(m)) if m >> 6 != 3 && (m >> 3) & 7 == 5 => Some(Forbidden::Xrstor),
+            (Some(0xae), Some(m)) if m >> 6 == 3 && matches!((m >> 3) & 7, 2 | 3) => Some(Forbidden::WriteSegmentBase),
+            _ => None,
+        };
+        if let Some(f) = found {
+            return Some((i, f));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_instructions_are_found_anywhere() {
+        assert_eq!(scan(&[0x90, 0x0f, 0x01, 0xef]), Some((1, Forbidden::Wrpkru)));
+        // Inside an immediate: mov eax, 0x00050f00.
+        assert_eq!(scan(&[0xb8, 0x00, 0x0f, 0x05, 0x00]), Some((2, Forbidden::Syscall)));
+        assert_eq!(scan(&[0x0f, 0x34]), Some((0, Forbidden::Syscall)));
+        // xrstor [rax] (0F AE 28) and xrstor64 [rdi] (48 0F AE 2F).
+        assert_eq!(scan(&[0x0f, 0xae, 0x28]), Some((0, Forbidden::Xrstor)));
+        assert_eq!(scan(&[0x48, 0x0f, 0xae, 0x2f]), Some((1, Forbidden::Xrstor)));
+        // wrfsbase rax (F3 0F AE D0).
+        assert_eq!(scan(&[0xf3, 0x0f, 0xae, 0xd0]), Some((1, Forbidden::WriteSegmentBase)));
+        // Allowed: lfence (0F AE E8), xsave [rax] (0F AE 20), cpuid
+        // (0F A2), ud2 (0F 0B), a lone 0F at the end.
+        assert_eq!(scan(&[0x0f, 0xae, 0xe8, 0x0f, 0xae, 0x20, 0x0f, 0xa2, 0x0f, 0x0b, 0x0f]), None);
+    }
 
     #[test]
     fn offered_calls_are_exactly_those_not_refused() {

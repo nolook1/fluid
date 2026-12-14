@@ -427,7 +427,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping|outbox, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -519,6 +519,29 @@ impl Shell {
                 }
                 _ => self.out(b"kv: no key-value cell\n"),
             },
+            // Crashes the shell itself: it restarts from scratch and
+            // attaches its frames to its servers again.
+            b"crash" => panic!("crash requested"),
+            b"kv" if rest == b"attach" => {
+                // A frame whose first word makes kv crash while taking
+                // it, then the same frame with an ordinary word: the
+                // rollback must have dropped the first copy, or the second
+                // lands on it.
+                let mut k = KvClient::new(self.kv.ep);
+                let word = |w: u64| {
+                    self.fs_buf.bytes()[..8].copy_from_slice(&w.to_le_bytes());
+                };
+                word(interfaces::KV_CRASH_ON_ATTACH);
+                let first = k.attach(HEAP_FRAMES + 1);
+                word(7);
+                let second = k.attach(HEAP_FRAMES + 1);
+                self.fs_buf.bytes()[..8].fill(0);
+                self.out(match (first, second) {
+                    (Err(_), Ok(7)) => b"kv attach: kv crashed taking a frame, rolled back, and took the next one\n",
+                    (Ok(_), _) => b"kv attach: kv did not crash\n",
+                    _ => b"kv attach: kv could not take a frame after its rollback\n",
+                });
+            }
             b"kv" if rest == b"crash" => {
                 let r = self.kv.crash();
                 self.out(if r == Err(err::RESTARTED) {
@@ -536,6 +559,25 @@ impl Shell {
                 });
             }
             b"bench" if rest == b"check" => self.check(),
+            b"bench" if rest == b"outbox" => {
+                // Each request bumps ping's counter, then crashes the
+                // pinger; the replay must not bump it again.
+                let mut b = BenchClient::new(USES + 5);
+                match (b.logged(), b.logged()) {
+                    (Ok(x), Ok(y)) => {
+                        self.out(b"bench outbox: the pinger crashed after each bump; ping counted ");
+                        self.number(x);
+                        self.out(b" then ");
+                        self.number(y);
+                        self.out(if y == x + 1 {
+                            b"; the replays did not bump again\n"
+                        } else {
+                            b"; a replay bumped again\n"
+                        });
+                    }
+                    _ => self.out(b"bench outbox: failed\n"),
+                }
+            }
             b"bench" if rest == b"crash" => {
                 let r = BenchClient::new(USES + 5).crash();
                 self.out(if r == Err(err::RESTARTED) {

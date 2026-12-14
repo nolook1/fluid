@@ -10,12 +10,17 @@
 //! An IR cell cannot reach anything outside its own memory except through
 //! its imports, and this host is the only provider of them:
 //!
-//! * `fluid_syscall` makes a system call for the cell after translating
-//!   it: capability slots into the cell's window of the host's table
-//!   (anything outside the window is `InvalidCap`), addresses into the
-//!   cell's memory (bounds-checked), the cell's IPC buffer to and from the
-//!   thread's real one. Calls that would let the cell change the host
-//!   (retype, derive, threads, address spaces) are refused.
+//! * `fluid_syscall` makes a system call for the cell after checking it:
+//!   addresses are translated into the cell's memory (bounds-checked) and
+//!   the cell's IPC buffer is copied to and from the thread's real one.
+//!   Capability slots are not translated: the call goes to the substrate
+//!   as a windowed call (`abi::sys::windowed`), which resolves every slot
+//!   it names, sends or receives into in the cell's window of the host's
+//!   table, and refuses anything outside it with `InvalidCap`. Calls that
+//!   would let the cell change the host (retype, derive, threads, address
+//!   spaces) are refused. The host still translates slots itself where it
+//!   acts across windows: direct calls, which move capabilities from the
+//!   caller's window to the server's, and its attach-window bookkeeping.
 //! * A call on an endpoint whose server is another IR cell in this
 //!   sandbox does not go through the substrate at all: the host runs the
 //!   server's request handler (`fluid_dispatch`, see `rt::idl`) directly,
@@ -97,10 +102,52 @@ static KEYS: AtomicBool = AtomicBool::new(false);
 /// the import gate restores it. Host memory (key 0), so no cell reaches it.
 static mut CURRENT: [u32; sandbox::MAX_INSTANCES as usize] = [0; sandbox::MAX_INSTANCES as usize];
 
-fn wrpkru(v: u32) {
+// Every `wrpkru` in the host is followed by a check of the value it
+// wrote (ERIM's gates): compiled cell code holds no `wrpkru` of its own
+// (`sandbox_core::scan`), so code whose control flow was hijacked can
+// only jump to one of these, and the check stops it (`ud2`, a fault in
+// the host) unless the value is one the gate is meant to write. Opening
+// writes 0 and nothing else; closing must leave the host's key 0 shut.
+
+/// Opens every key, for host code.
+fn open_keys() {
     // SAFETY: only called with keys on (CR4.PKE); PKRU only limits data
-    // accesses to user pages, and the caller picks what it allows.
-    unsafe { core::arch::asm!("wrpkru", in("eax") v, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
+    // accesses to user pages.
+    unsafe {
+        core::arch::asm!(
+            "xor eax, eax",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "wrpkru",
+            "test eax, eax",
+            "jz 2f",
+            "ud2",
+            "2:",
+            out("eax") _, out("ecx") _, out("edx") _,
+            options(nostack),
+        )
+    };
+}
+
+/// Sets the keys cell code runs with: `v` must shut key 0 (the host).
+fn close_keys(v: u32) {
+    // SAFETY: as above; the check after `wrpkru` faults on a value that
+    // leaves the host open, whoever jumped there.
+    unsafe {
+        core::arch::asm!(
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "wrpkru",
+            "mov ecx, eax",
+            "and ecx, 3",
+            "cmp ecx, 3",
+            "je 2f",
+            "ud2",
+            "2:",
+            inout("eax") v => _, out("ecx") _, out("edx") _,
+            options(nostack),
+        )
+    };
 }
 
 /// The keys instance `p`'s code may use on thread `t`: its own, those of
@@ -120,7 +167,8 @@ fn allowed(p: *mut Instance, t: u64) -> u32 {
 // The import gate for the memory-key rung: open every key (eax = ecx =
 // edx = 0), run the host's import handler, then restore the PKRU the
 // handler returns in the high half of rax (the running cell's), and
-// return its status. The arguments in rdx and rcx survive the wrpkru in
+// return its status. Each `wrpkru` is checked as in `open_keys` and
+// `close_keys`. The arguments in rdx and rcx survive the wrpkru in
 // r9 and r8; rbx is pushed only to keep the stack aligned.
 core::arch::global_asm!(
     ".global fluid_bridge_gate",
@@ -132,6 +180,8 @@ core::arch::global_asm!(
     "    xor ecx, ecx",
     "    xor edx, edx",
     "    wrpkru",
+    "    test eax, eax",
+    "    jnz 9f",
     "    mov rdx, r9",
     "    mov rcx, r8",
     "    call {inner}",
@@ -140,9 +190,14 @@ core::arch::global_asm!(
     "    xor ecx, ecx",
     "    xor edx, edx",
     "    wrpkru",
+    "    mov ecx, eax",
+    "    and ecx, 3",
+    "    cmp ecx, 3",
+    "    jne 9f",
     "    mov eax, r8d",
     "    pop rbx",
     "    ret",
+    "9:  ud2",
     inner = sym bridge_keyed,
 );
 
@@ -198,6 +253,9 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     if mode == sandbox::START {
         fresh(i);
     }
+    if !WINDOWS_CHECKED.swap(true, Ordering::Relaxed) {
+        check_windows(k);
+    }
     // Recovered, but a move the supervisor started still holds.
     i.state.fetch_and(state::MOVING, Ordering::AcqRel);
     let status = match mode {
@@ -223,6 +281,29 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     crashed(p, status)
 }
 
+static WINDOWS_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Checks, once, that the substrate confines windowed system calls: a
+/// slot inside cell `k`'s window resolves to that window's capability,
+/// slots outside it and windows the thread does not have are refused,
+/// and a windowed call cannot change the windows.
+fn check_windows(k: u64) {
+    let identify = |n: u64, s: u64| sys::raw(n, [s, 0, 0, 0, 0, 0]);
+    let own = sandbox::slot(k, cell::SUPERVISOR).map(|h| identify(nr::IDENTIFY, h));
+    let inside = identify(nr::windowed(nr::IDENTIFY, k), cell::SUPERVISOR);
+    let refused = |r: (u64, [u64; 6]), e: Error| r.0 == e as u64;
+    let ok = own.is_some_and(|o| o.0 == 0 && inside.0 == 0 && o.1[..3] == inside.1[..3])
+        && refused(identify(nr::windowed(nr::IDENTIFY, k), 0), Error::InvalidCap)
+        && refused(identify(nr::windowed(nr::IDENTIFY, k), sandbox::WINDOW), Error::InvalidCap)
+        && refused(identify(nr::windowed(nr::IDENTIFY, sandbox::MAX_INSTANCES), 1), Error::InvalidSyscall)
+        && refused(sys::raw(nr::windowed(nr::THREAD_WINDOW, k), [0; 6]), Error::InvalidSyscall);
+    if ok {
+        rt::println!("sandbox: the substrate keeps each cell's slots inside its own window (checked)");
+    } else {
+        rt::println!("sandbox: the substrate does NOT confine windowed calls");
+    }
+}
+
 /// Starting (or restarting) a cell from scratch: its attach window gets
 /// its placeholder frames back, and capabilities it received are dropped.
 fn fresh(i: &mut Instance) {
@@ -245,7 +326,7 @@ fn fresh(i: &mut Instance) {
             let _ = sys::delete(h);
         }
     }
-    (i.attach_used, i.serving, i.ipc) = (0, 0, 0);
+    (i.attach_used, i.serving, i.ipc, i.in_request) = (0, 0, 0, 0);
 }
 
 #[panic_handler]
@@ -272,11 +353,11 @@ fn run(p: *mut Instance, off: u64, args: &[u64]) -> u32 {
         let outer = (*current)[t];
         (*current)[t] = pkru;
         if keys {
-            wrpkru(pkru);
+            close_keys(pkru);
         }
         let status = entry(ctx, args.as_ptr(), args.len() as u64, code + off);
         if keys {
-            wrpkru(0);
+            open_keys();
         }
         (*current)[t] = outer;
         status
@@ -469,16 +550,20 @@ fn slot(p: *mut Instance, s: u64) -> Result<u64, Fail> {
     sandbox::slot(k, s).ok_or(Fail::Refused(Error::InvalidCap))
 }
 
-/// The host slot for a slot the cell names in its IPC buffer (0 stays 0).
-fn opt_slot(p: *mut Instance, s: u64) -> Result<u64, Fail> {
-    if s == 0 { Ok(0) } else { slot(p, s) }
+/// System call `n` with the cell's slots: the substrate resolves them in
+/// the cell's window of the host's table (`abi::sys::windowed`).
+fn in_window(p: *mut Instance, n: u64) -> u64 {
+    // SAFETY: `index` never changes.
+    nr::windowed(n, unsafe { (*p).index })
 }
 
 fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
     match rule(n) {
         Rule::Pass(args) => {
-            let a = sandbox_core::translate(args, a, |s| slot(p, s).ok()).ok_or(Error::InvalidCap)?;
-            Ok(Some(sys::raw(n, a)))
+            // Slots go through as the cell named them: the substrate
+            // keeps them in its window.
+            let a = sandbox_core::translate(args, a, Some).ok_or(Error::InvalidCap)?;
+            Ok(Some(sys::raw(in_window(p, n), a)))
         }
         Rule::Print => {
             let len = a[1].min(4096);
@@ -491,9 +576,8 @@ fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done
         },
         Rule::Ipc => ipc_call(p, n, a, ipc),
         Rule::Wait => {
-            let note = slot(p, a[0])?;
             let released = release(p);
-            let r = sys::raw(n, [note, 0, 0, 0, 0, 0]);
+            let r = sys::raw(in_window(p, n), [a[0], 0, 0, 0, 0, 0]);
             if released {
                 lock(p);
             }
@@ -506,7 +590,7 @@ fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done
             // unmapped first, so the window gets its placeholder back.
             let h = slot(p, a[0])?;
             let _ = unmap_attached(p, h);
-            Ok(Some(sys::raw(n, [h, 0, 0, 0, 0, 0])))
+            Ok(Some(sys::raw(in_window(p, n), [a[0], 0, 0, 0, 0, 0])))
         }
         Rule::Refuse => Ok(None),
     }
@@ -556,7 +640,6 @@ fn unmap_attached(p: *mut Instance, h: u64) -> Done {
 /// An IPC system call through the endpoint: the cell's IPC buffer is
 /// copied to this thread's real one, with slots translated, and back.
 fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
-    let ep = slot(p, a[0])?;
     let real = sandbox::ipc_buffer(thread_index()) as *mut IpcBuffer;
     let (words, caps) = (abi::info_words(a[1]), abi::info_caps(a[1]) as usize);
     // SAFETY: `ipc` is inside the instance's memory (checked) and `real`
@@ -565,14 +648,13 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
     if matches!(n, nr::CALL | nr::SEND | nr::REPLY_RECV) {
         let w = extra_words(words);
         real.words[w.clone()].copy_from_slice(&cell_buf.words[w]);
-        for c in 0..caps.min(MAX_CAPS as usize) {
-            real.send_caps[c] = slot(p, cell_buf.send_caps[c])?;
-        }
+        // Slots as the cell named them: the substrate resolves them in
+        // its window.
+        real.send_caps[..caps.min(MAX_CAPS as usize)]
+            .copy_from_slice(&cell_buf.send_caps[..caps.min(MAX_CAPS as usize)]);
         real.passport = cell_buf.passport;
     }
-    for c in 0..MAX_CAPS as usize {
-        real.recv_slots[c] = opt_slot(p, cell_buf.recv_slots[c])?;
-    }
+    real.recv_slots = cell_buf.recv_slots;
     if matches!(n, nr::RECV | nr::REPLY_RECV) && a[0] == cell::SERVE {
         // The cell's server loop waits for requests: from now on its
         // handler can be called directly. Not earlier (at its `READY`):
@@ -581,10 +663,22 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
         // SAFETY: this thread holds the instance's lock.
         unsafe { (*p).serving = 1 };
     }
+    let serve_loop = matches!(n, nr::RECV | nr::REPLY_RECV) && a[0] == cell::SERVE;
+    if serve_loop {
+        // Between requests: direct calls may come in now.
+        // SAFETY: this thread holds the instance's lock.
+        unsafe { (*p).in_request = 0 };
+    }
     let released = release(p);
-    let r = sys::raw(n, [ep, a[1], a[2], a[3], a[4], a[5]]);
+    let r = sys::raw(in_window(p, n), a);
     if released {
         lock(p);
+    }
+    if serve_loop && r.0 == Error::Ok as u64 {
+        // A request arrived: until the loop comes back here, direct calls
+        // into the cell queue on its endpoint.
+        // SAFETY: as above.
+        unsafe { (*p).in_request = 1 };
     }
     cell_buf.words[4..].copy_from_slice(&real.words[4..]);
     cell_buf.passport = real.passport;
@@ -649,6 +743,12 @@ fn serve_directly(
     // memory are ours until it is released; the caller's IPC buffer is
     // only read.
     let (qi, from) = unsafe { (&mut *q, &*ipc) };
+    if qi.in_request != 0 {
+        // Its own thread is halfway through a request (blocked in a call
+        // it makes): this one waits on the endpoint until that is done.
+        qi.deferred_calls += 1;
+        return Ok(None);
+    }
     if qi.serving == 0
         || qi.dispatch == 0
         || qi.ipc == 0

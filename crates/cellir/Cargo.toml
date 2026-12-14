@@ -9,6 +9,11 @@ publish.workspace = true
 [lib]
 bench = false
 
+[dependencies]
+# The scan for instructions compiled code must not contain (the compiler
+# pads its output until the scan finds none).
+sandbox-core = { path = "../sandbox-core" }
+
 [features]
 # Test builds only: a planted compiler bug. The import `fluid_poke(addr,
 # value)` compiles to a store at `addr` with no bounds check, which is

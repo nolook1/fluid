@@ -175,7 +175,8 @@ impl Checkpoint {
         let mut regs = self.regs?;
         let restored = self.restore()?;
         sys::thread_abandon_reply(thread).ok()?;
-        regs[0] = 0; // the COMMIT call returns Ok
+        regs[0] = 0; // the COMMIT call returns Ok,
+        regs[3] = rt::cell::ROLLED_BACK; // with this in word 0 (rdx)
         sys::thread_write_registers(thread, &regs).ok()?;
         self.rollbacks += 1;
         Some(restored)
