@@ -123,25 +123,53 @@ fn map_bytes(
     Ok(())
 }
 
-/// What `start` set up, for recovering one cell later.
+/// What `start` set up, for recovering or moving one cell later.
 #[derive(Clone, Copy, Default)]
 pub struct Started {
     /// The host's entry point.
     pub entry: u64,
+    /// The host's capability table (each instance has a window in it).
+    pub table: u64,
     /// Instance `k`'s host thread.
     pub threads: [u64; sb::MAX_INSTANCES as usize],
+}
+
+/// Where the supervisor sees instance `k`'s record (`rt::sandbox::Instance`).
+pub const fn record_view(k: u64) -> u64 {
+    0x5000_0000 + k * PAGE
+}
+
+/// Instance `k`'s record, through the supervisor's view of it. Fields the
+/// host owns may change under it: only atomics and plain stores of
+/// fields the host does not touch meanwhile (the cell is stopped).
+pub fn record(k: usize) -> &'static mut Instance {
+    // SAFETY: `start` mapped the record's first page there, read-write, for
+    // the life of the sandbox; the record fits in that page.
+    unsafe { &mut *(record_view(k as u64) as *mut Instance) }
+}
+
+const _: () = assert!(size_of::<Instance>() as u64 <= PAGE);
+
+/// Where the supervisor maps an IR cell's pages, shadows and pristine
+/// copies: the upper half of the cell's checkpoint window, so they do not
+/// collide with its native placement's.
+const fn ir_window(id: u64) -> u64 {
+    CHECKPOINT_BASE + id * CHECKPOINT_WINDOW + CHECKPOINT_WINDOW / 2
 }
 
 /// Most pages of one IR cell that are checkpointed (memory, heap and
 /// globals).
 const MAX_SHADOWED: usize = crate::checkpoint::MAX_PAGES;
 
-/// Starts the sandbox host with `members`. `ckpts` is indexed by cell
-/// id - 1, like the supervisor's own table of cells.
+/// Starts the sandbox host with `members`, running those marked `active`;
+/// the others stay dormant (compiled and laid out, thread not started)
+/// until a placement moves them here. `ckpts` is indexed by cell id - 1,
+/// like the supervisor's own table of cells.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     host: &'static [u8],
     members: &[Member],
+    active: &[bool],
     host_id: u64,
     mem: u64,
     fault_ep: u64,
@@ -313,7 +341,15 @@ pub fn start(
         }
         // SAFETY: as above.
         let rec_bytes = unsafe { core::slice::from_raw_parts(bytes, size) };
-        map_bytes(&rec_bytes[..globals_at], info, space, mem, s, &mut |_, _| {})?;
+        let mut first = 0;
+        map_bytes(&rec_bytes[..globals_at], info, space, mem, s, &mut |f, _| {
+            if first == 0 {
+                first = f;
+            }
+        })?;
+        let view = s.take();
+        sys::derive(first, me, view, R | W, 0).map_err(e)?;
+        sys::map(slots::SELF_SPACE, view, record_view(k64), perm::READ | perm::WRITE).map_err(e)?;
         map_bytes(&rec_bytes[globals_at..], info + globals_at as u64, space, mem, s, &mut shadow)?;
         drop(rec);
 
@@ -325,13 +361,21 @@ pub fn start(
         ckpt.clear();
         for (n, &(f, v)) in shadowed[..nshadowed].iter().enumerate() {
             let (view, copy) = (s.take(), s.take());
-            let at = CHECKPOINT_BASE + member.id * CHECKPOINT_WINDOW + n as u64 * 2 * PAGE;
+            let at = ir_window(member.id) + n as u64 * 3 * PAGE;
             sys::derive(f, me, view, R | W, 0).map_err(e)?;
             sys::map(slots::SELF_SPACE, view, at, perm::READ | perm::WRITE).map_err(e)?;
             sys::retype(mem, kind::FRAME, 1, me, copy).map_err(e)?;
             sys::map(slots::SELF_SPACE, copy, at + PAGE, perm::READ | perm::WRITE).map_err(e)?;
             ckpt.add(f, v, at, at + PAGE)?;
         }
+        // Initial content, for starting it afresh when it moves here again.
+        ckpt.keep_pristine(&mut |n| {
+            let f = s.take();
+            let at = ir_window(member.id) + n as u64 * 3 * PAGE + 2 * PAGE;
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            sys::map(slots::SELF_SPACE, f, at, perm::READ | perm::WRITE).map_err(e)?;
+            Ok(at)
+        })?;
         ckpt.prime();
         if man.checkpoint {
             sys::derive(fault_ep, table, sb::SLOT_BASE + k64 * sb::WINDOW + abi::CHECKPOINT, W, member.id)
@@ -365,8 +409,13 @@ pub fn start(
         );
     }
     for (k, &t) in threads.iter().enumerate().take(members.len()) {
+        if !active.get(k).copied().unwrap_or(false) {
+            // Dormant (placed elsewhere): nothing may call into it directly.
+            record(k).state.store(sb::state::MOVING, core::sync::atomic::Ordering::Release);
+            continue;
+        }
         let arg = sb::entry_arg(k as u64, sb::START);
         sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, arg).map_err(|_| "thread start")?;
     }
-    Ok(Started { entry: elf.entry, threads })
+    Ok(Started { entry: elf.entry, table, threads })
 }

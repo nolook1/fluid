@@ -6,8 +6,19 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 10] =
-    ["console", "virtio-blk", "virtio-net", "framebuffer", "kv", "fs", "ping", "pinger", "shell", "sandbox"];
+const CELLS: [&str; 11] = [
+    "console",
+    "virtio-blk",
+    "virtio-net",
+    "framebuffer",
+    "kv",
+    "fs",
+    "ping",
+    "pinger",
+    "shell",
+    "sandbox",
+    "placement",
+];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
 const IR_CELLS: [&str; 5] = ["console", "kv", "ping", "pinger", "shell"];
 
@@ -56,4 +67,12 @@ fn main() {
         println!("cargo:rustc-env=FLUID_IR_{}={}", name.to_uppercase(), path.display());
     }
     println!("cargo:rustc-env=FLUID_SANDBOX={}", env::var("FLUID_SANDBOX").unwrap_or_default());
+    // Placement: `policy` (the placement cell moves cells at run time, the
+    // default) or `fixed`; and which cells are third-party code.
+    println!("cargo:rerun-if-env-changed=FLUID_PLACEMENT");
+    println!("cargo:rerun-if-env-changed=FLUID_THIRD_PARTY");
+    let placement = env::var("FLUID_PLACEMENT").unwrap_or_else(|_| "policy".into());
+    assert!(placement == "policy" || placement == "fixed", "FLUID_PLACEMENT must be policy or fixed");
+    println!("cargo:rustc-env=FLUID_PLACEMENT={placement}");
+    println!("cargo:rustc-env=FLUID_THIRD_PARTY={}", env::var("FLUID_THIRD_PARTY").unwrap_or_default());
 }

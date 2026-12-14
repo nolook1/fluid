@@ -67,6 +67,8 @@ rt::interface! {
         3 Idempotent fn len();
         /// The sum of all values, kept alongside the table.
         4 Idempotent fn sum();
+        /// Crashes the key-value cell (for kernel-undo and placement tests).
+        5 Irreversible fn crash();
     }
 }
 

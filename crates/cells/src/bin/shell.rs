@@ -278,7 +278,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -350,6 +350,24 @@ impl Shell {
                 rt::trace::end();
                 rt::println!("trace {id:08x}: shell ran the command in {us} us");
                 return go_on;
+            }
+            b"kv" if rest == b"stats" => match (self.kv.len(), self.kv.sum()) {
+                (Ok(len), Ok(sum)) => {
+                    self.out(b"kv: ");
+                    self.number(len);
+                    self.out(b" keys, sum ");
+                    self.number(sum);
+                    self.out(b"\n");
+                }
+                _ => self.out(b"kv: no key-value cell\n"),
+            },
+            b"kv" if rest == b"crash" => {
+                let r = self.kv.crash();
+                self.out(if r == Err(err::RESTARTED) {
+                    b"kv: the key-value cell crashed and was recovered\n"
+                } else {
+                    b"kv: the key-value cell did not crash\n"
+                });
             }
             b"bench" if rest == b"crash-ping" => {
                 let r = BenchClient::new(USES + 5).crash_server();

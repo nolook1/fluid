@@ -81,6 +81,10 @@ pub mod state {
     /// The cell's own thread is running a direct call in another cell
     /// (so the supervisor must not stop it now).
     pub const AWAY: u64 = 2;
+    /// The supervisor is moving the cell to another rung, or has moved it
+    /// away (`rt::placement`): no direct calls into it. Only the
+    /// supervisor sets and clears this bit.
+    pub const MOVING: u64 = 8;
 }
 
 /// The record is followed, on the next page boundary, by the cell's

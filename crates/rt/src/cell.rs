@@ -35,6 +35,14 @@ pub const SELF_SPACE: u64 = 13;
 /// The DMA address space its PCI device is bound to (IOMMU domain), if
 /// the machine has an IOMMU. See [`dma_address`].
 pub const IOSPACE: u64 = 14;
+/// Present only when the cell was moved here from another rung: a frame
+/// holding the state its previous placement saved (`rt::placement`).
+/// The server loop restores it before serving, then deletes it.
+pub const MIGRATE_IN: u64 = 17;
+/// Only in the placement policy cell (`placement=yes`): the supervisor's
+/// board (read-only frame) and the notification it signals on changes.
+pub const PLACEMENT_BOARD: u64 = 18;
+pub const PLACEMENT_NOTE: u64 = 19;
 /// First slot for capabilities the cell receives.
 pub const FIRST_FREE: u64 = 20;
 /// Copies of the heap frames (`heap=` pages), in address order, so the

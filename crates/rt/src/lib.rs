@@ -17,6 +17,7 @@
 pub mod cell;
 pub mod idl;
 pub mod ipc;
+pub mod placement;
 pub mod sandbox;
 pub mod sys;
 pub mod trace;

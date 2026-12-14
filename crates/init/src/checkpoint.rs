@@ -37,6 +37,9 @@ struct Page {
     view: u64,
     shadow: u64,
     dirty: bool,
+    /// Where the supervisor keeps the page's initial content, if it was
+    /// not all zero (IR cells, to start them again from scratch).
+    pristine: u64,
 }
 
 pub struct Checkpoint {
@@ -51,7 +54,7 @@ pub struct Checkpoint {
 impl Checkpoint {
     pub const fn new() -> Checkpoint {
         Checkpoint {
-            pages: [Page { frame: 0, vaddr: 0, view: 0, shadow: 0, dirty: false }; MAX_PAGES],
+            pages: [Page { frame: 0, vaddr: 0, view: 0, shadow: 0, dirty: false, pristine: 0 }; MAX_PAGES],
             count: 0,
             regs: None,
             committed: false,
@@ -80,9 +83,48 @@ impl Checkpoint {
         self.committed
     }
 
+    /// Keeps a copy of every page that is not all zero, in a page
+    /// `alloc(index)` maps for the supervisor, so `reset` can start the
+    /// cell afresh.
+    pub fn keep_pristine(
+        &mut self,
+        alloc: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    ) -> Result<(), &'static str> {
+        for (i, p) in self.pages[..self.count].iter_mut().enumerate() {
+            // SAFETY: `view` is a whole page mapped in the supervisor.
+            let page = unsafe { core::slice::from_raw_parts(p.view as *const u64, 512) };
+            if page.iter().any(|w| *w != 0) {
+                p.pristine = alloc(i)?;
+                // SAFETY: both are whole pages mapped in the supervisor.
+                unsafe { core::ptr::copy_nonoverlapping(p.view as *const u8, p.pristine as *mut u8, 4096) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts every page back to its initial content and forgets the last
+    /// commit, as if the cell had never run. The cell must be stopped.
+    pub fn reset(&mut self) -> Result<(), sys::Error> {
+        for p in &mut self.pages[..self.count] {
+            if self.committed && !p.dirty {
+                sys::protect(p.frame, perm::READ | perm::WRITE)?;
+            }
+            // SAFETY: as in `keep_pristine`.
+            unsafe {
+                match p.pristine {
+                    0 => core::ptr::write_bytes(p.view as *mut u8, 0, 4096),
+                    src => core::ptr::copy_nonoverlapping(src as *const u8, p.view as *mut u8, 4096),
+                }
+            }
+        }
+        self.committed = false;
+        self.prime();
+        Ok(())
+    }
+
     pub fn add(&mut self, frame: u64, vaddr: u64, view: u64, shadow: u64) -> Result<(), &'static str> {
         let p = self.pages.get_mut(self.count).ok_or("too many writable pages to checkpoint")?;
-        *p = Page { frame, vaddr, view, shadow, dirty: false };
+        *p = Page { frame, vaddr, view, shadow, dirty: false, pristine: 0 };
         self.count += 1;
         Ok(())
     }

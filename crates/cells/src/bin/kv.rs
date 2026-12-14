@@ -61,6 +61,35 @@ impl Kv for Table {
     fn sum(&mut self) -> Result<u64, u64> {
         Ok(self.sum)
     }
+
+    fn crash(&mut self) -> Result<u64, u64> {
+        panic!("crashing on request")
+    }
+
+    /// The table moves with the cell when it changes rung: the length and
+    /// sum, then each key and value (little-endian u64s).
+    fn save_state(&mut self, out: &mut [u8]) -> Option<usize> {
+        let need = 16 + 16 * self.len;
+        let out = out.get_mut(..need)?;
+        let words = [self.len as u64, self.sum]
+            .into_iter()
+            .chain(self.keys[..self.len].iter().zip(&self.values[..self.len]).flat_map(|(k, v)| [*k, *v]));
+        for (chunk, w) in out.chunks_exact_mut(8).zip(words) {
+            chunk.copy_from_slice(&w.to_le_bytes());
+        }
+        Some(need)
+    }
+
+    fn restore_state(&mut self, state: &[u8]) {
+        let mut words = state.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])));
+        let (Some(len), Some(sum)) = (words.next(), words.next()) else { return };
+        let len = (len as usize).min(CAPACITY);
+        for i in 0..len {
+            self.keys[i] = words.next().unwrap_or(0);
+            self.values[i] = words.next().unwrap_or(0);
+        }
+        (self.len, self.sum) = (len, sum);
+    }
 }
 
 fn main() -> ! {

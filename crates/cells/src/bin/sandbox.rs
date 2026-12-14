@@ -95,7 +95,8 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     if mode == sandbox::START {
         fresh(i);
     }
-    i.state.store(0, Ordering::Release);
+    // Recovered, but a move the supervisor started still holds.
+    i.state.fetch_and(state::MOVING, Ordering::AcqRel);
     let status = match mode {
         sandbox::RESUME if i.resume != 0 && i.resume_sp != 0 => {
             rt::println!("sandbox: {} resumes its server loop", i.name());
@@ -366,6 +367,14 @@ fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done
         nr::IRQ_BIND => raw(n, [slot(p, a[0])?, slot(p, a[1])?, 0, 0, 0, 0]),
         nr::IOSPACE_MAP => raw(n, [slot(p, a[0])?, slot(p, a[1])?, a[2], a[3], 0, 0]),
         nr::MAP => map_attached(p, a),
+        nr::UNMAP => unmap_attached(p, slot(p, a[0])?),
+        nr::DELETE => {
+            // Its own capability; a frame mapped in the attach window is
+            // unmapped first, so the window gets its placeholder back.
+            let h = slot(p, a[0])?;
+            let _ = unmap_attached(p, h);
+            raw(n, [h, 0, 0, 0, 0, 0])
+        }
         _ => Ok(None),
     }
 }
@@ -392,6 +401,23 @@ fn map_attached(p: *mut Instance, a: [u64; 6]) -> Done {
     i.attach_used |= 1 << n;
     i.attached[n as usize] = frame;
     Ok(Some((Error::Ok as u64, [at, 0, 0, 0, 0, 0])))
+}
+
+/// `unmap(frame)` for a frame `map_attached` mapped (host slot `h`): its
+/// page of the attach window gets its placeholder frame back.
+fn unmap_attached(p: *mut Instance, h: u64) -> Done {
+    // SAFETY: this thread holds the instance's lock.
+    let i = unsafe { &mut *p };
+    let n = (0..ATTACH_PAGES).find(|&n| i.attached[n as usize] == h).ok_or(Error::NotMapped)?;
+    sys::unmap(h)?;
+    let v = sandbox::memory(i.index) + i.attach_base + n * 4096;
+    let placeholder = ATTACH_SLOTS + i.index * ATTACH_PAGES + n;
+    if sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE).is_err() {
+        return Err(Fail::Stop(BAD_POINTER));
+    }
+    i.attached[n as usize] = 0;
+    i.attach_used &= !(1 << n);
+    Ok(Some((Error::Ok as u64, [0; 6])))
 }
 
 /// An IPC system call through the endpoint: the cell's IPC buffer is
@@ -488,7 +514,11 @@ fn serve_directly(
     // memory are ours until it is released; the caller's IPC buffer is
     // only read.
     let (qi, from) = unsafe { (&mut *q, &*ipc) };
-    if qi.serving == 0 || qi.dispatch == 0 || qi.ipc == 0 || qi.state.load(Ordering::Acquire) & state::BROKEN != 0 {
+    if qi.serving == 0
+        || qi.dispatch == 0
+        || qi.ipc == 0
+        || qi.state.load(Ordering::Acquire) & (state::BROKEN | state::MOVING) != 0
+    {
         return Ok(None);
     }
     let to_ptr = native(q, qi.ipc, size_of::<IpcBuffer>() as u64).map_err(Fail::Stop)? as *mut IpcBuffer;

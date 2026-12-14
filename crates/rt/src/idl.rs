@@ -149,15 +149,72 @@ fn reply(r: Result<Msg, Error>) -> Result<u64, u64> {
     }
 }
 
+/// A frame received in `slot`, mapped read-write: its address.
+fn map_frame(slot: u64) -> Option<*mut u8> {
+    crate::cell::map_attached(slot).ok().map(|a| a as usize as *mut u8)
+}
+
+/// Gives up a frame mapped with `map_frame`, and its capability.
+fn drop_frame(slot: u64) {
+    let _ = crate::sys::unmap(slot);
+    let _ = crate::sys::delete(slot);
+}
+
+/// A cell moved here from another rung: restores the state its previous
+/// placement saved (`placement::MIGRATE`), if the supervisor passed one.
+fn restore_moved(restore: &mut impl FnMut(&[u8])) {
+    let slot = crate::cell::MIGRATE_IN;
+    if crate::sys::identify(slot).is_err() {
+        return;
+    }
+    if let Some(at) = map_frame(slot) {
+        // SAFETY: a whole page mapped read-write at `at`; the length word
+        // is checked against the page before the bytes are used.
+        unsafe {
+            let len = (at as *const u64).read_unaligned() as usize;
+            if len <= crate::placement::STATE_MAX {
+                restore(core::slice::from_raw_parts(at.add(8), len));
+            }
+        }
+    }
+    drop_frame(slot);
+}
+
+/// The supervisor moves this cell to another rung: saves its state into
+/// the frame in `slot`, reports `PARKED`, and stops serving (the
+/// supervisor tears this placement down). Returns only if the
+/// supervisor called the move off.
+fn park(slot: u64, save: &mut impl FnMut(&mut [u8]) -> Option<usize>) {
+    let mut len = u64::MAX;
+    if let Some(at) = map_frame(slot) {
+        // SAFETY: a whole page mapped read-write at `at`.
+        let out = unsafe { core::slice::from_raw_parts_mut(at.add(8), crate::placement::STATE_MAX) };
+        if let Some(n) = save(out) {
+            len = n.min(crate::placement::STATE_MAX) as u64;
+        }
+        // SAFETY: as above.
+        unsafe { (at as *mut u64).write_unaligned(len) };
+    }
+    drop_frame(slot);
+    let _ = crate::sys::call(crate::cell::SUPERVISOR, crate::placement::PARKED, [len, 0, 0, 0]);
+}
+
 /// Server loop shared by every interface. `dispatch` gets the message and
-/// returns the result; `attach` gets the slot a received frame landed in.
+/// returns the result; `attach` gets the slot a received frame landed in;
+/// `save` and `restore` carry the server's state across a move to
+/// another rung (`rt::placement`).
 pub fn serve(
     ep: u64,
     first_cap_slot: u64,
     mut dispatch: impl FnMut(&Msg) -> Result<u64, u64>,
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
+    mut save: impl FnMut(&mut [u8]) -> Option<usize>,
+    mut restore: impl FnMut(&[u8]),
 ) -> ! {
+    restore_moved(&mut restore);
     let slot = core::cell::Cell::new(first_cap_slot);
+    // Requests served since the last load report to the supervisor.
+    let served = core::cell::Cell::new(0u64);
     let checkpointed = crate::sys::identify(crate::cell::CHECKPOINT).is_ok();
     let commit = || {
         if checkpointed {
@@ -177,9 +234,19 @@ pub fn serve(
             } else {
                 Err(err::INVALID)
             }
+        } else if m.label == crate::placement::MIGRATE && m.badge == 0 && m.caps == 1 {
+            // Only the supervisor holds the unbadged endpoint.
+            park(slot.get(), &mut save);
+            Err(err::INVALID)
         } else {
             dispatch(m)
         };
+        served.set(served.get() + 1);
+        if served.get() == crate::placement::LOAD_EVERY {
+            served.set(0);
+            let w = [crate::placement::LOAD_EVERY, 0, 0, 0];
+            let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::placement::LOAD, w);
+        }
         if let Some((p, t0)) = traced {
             crate::trace::served(&p, m.label, m.badge, t0);
         }
@@ -334,6 +401,17 @@ macro_rules! interface {
                 let _ = frame_slot;
                 Err($crate::idl::err::UNSUPPORTED)
             }
+            /// Built-in: write the server's state into `out` before it moves
+            /// to another rung; the number of bytes, or `None` if it does
+            /// not fit (the move is then called off). The default: no state.
+            fn save_state(&mut self, out: &mut [u8]) -> Option<usize> {
+                let _ = out;
+                Some(0)
+            }
+            /// Built-in: take the state `save_state` wrote, before serving.
+            fn restore_state(&mut self, state: &[u8]) {
+                let _ = state;
+            }
         }
 
         /// Calls the interface across an endpoint.
@@ -387,6 +465,8 @@ macro_rules! interface {
                     _ => Err($crate::idl::err::UNSUPPORTED),
                 },
                 |slot| server.borrow_mut().attach(slot),
+                |out| server.borrow_mut().save_state(out),
+                |state| server.borrow_mut().restore_state(state),
             )
         }
     };

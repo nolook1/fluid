@@ -25,6 +25,11 @@ The manifest is `key=value` lines:
 | `pci` | `vendor:device` (hex): a PCI function to drive |
 | `heap` | pages of zeroed, physically contiguous memory (at most 64) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
+| `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
+| `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
+
+A manifest cannot declare its own trust: that comes from how the cell was
+built (§6).
 
 The same source can also be built to cell IR (Phase 4, `spec/ir.md`)
 through the rustc backend; then the manifest is the module's
@@ -47,6 +52,8 @@ exactly what its manifest names, in these slots:
 | 14 | an `IoSpace` bound to its PCI device, when there is an IOMMU |
 | 15 | send-only endpoint to the supervisor, for `READY` |
 | 16 | the same, for `COMMIT`, only in cells with `checkpoint=yes` |
+| 17 | a frame holding the state it moved in with, only after a move (§6); the server loop deletes it |
+| 18, 19 | the placement board (read-only frame) and its notification, only in the policy cell (§6) |
 | 20–47 | free, for received capabilities |
 | 48– | copies of its heap frames, to attach to servers |
 
@@ -139,9 +146,10 @@ or quarantines a cell yet).
 ## 5. Placement and the sandbox rung (Phase 4)
 
 A cell's source builds two ways: native x86-64 (the address-space rung:
-its own address space, as above) and cell IR (`spec/ir.md`). Placement
-v0 is a build-time list (`FLUID_SANDBOX`, used by `cargo xtask sandbox`);
-Phase 5 replaces it with a policy cell. Placement never changes a cell's
+its own address space, as above) and cell IR (`spec/ir.md`). Where each
+cell starts is a build-time list (`FLUID_SANDBOX`); since Phase 5 a policy
+cell can move cells between the rungs while they run (§6). Placement
+never changes a cell's
 source: `rt` has an IR mode, selected by the `fluid-cell` target, in which
 system calls, the IPC buffer, `map_attached` and the clock go through
 imports.
@@ -224,7 +232,7 @@ commit survive a rollback (as for native cells). A blocking call inside a
 request releases the cell's lock, so a direct call can run between two
 halves of a request on the cell's own thread; its commit then
 checkpoints that mixed state. Demoting a crashing cell to its own address
-space is Phase 5.
+space is in §6.
 
 **Measured** under QEMU TCG (one run; cycles are host TSC cycles, so only
 the ratios mean much): a `Ping` call between two native cells over IPC
@@ -235,3 +243,81 @@ because the Phase 4 compiler does not optimise: the same call inside one
 cell costs about 1,100–1,600 cycles in IR against about 10 natively. The
 crossing mechanism is thus roughly ten times cheaper than IPC here, and
 the IR code quality, not the boundary, is now the cost to work on.
+
+## 6. Placement policy and live migration (Phase 5)
+
+Policy and mechanism are split as the design says: a **policy cell**
+(`crates/cells/src/bin/placement.rs`, an ordinary native cell with
+`placement=yes`) decides which rung each cell runs on; the supervisor
+(mechanism) moves cells and enforces the two invariants whatever the
+policy asks. A wrong or compromised policy can make the system slower,
+never unsafe. The protocol is in `crates/rt/src/placement.rs`.
+
+**Trust** comes from the build, never from the cell: `FLUID_THIRD_PARTY`
+lists cells built from third-party code; the rest of what is built into
+init is first-party. (Local code signing, a roadmap item, will replace
+the list.) A manifest may only add `secrets=yes`.
+
+**Invariants** (`placement::allowed`, checked by the supervisor at boot
+and on every move): only first-party cells share the sandbox's address
+space, so code that may be hostile stays behind a hardware boundary
+(O1); and a cell with `secrets=yes` never shares an address space. A
+cell also needs an IR build, a service endpoint and no PCI device to go
+to the sandbox. A build that lists a third-party cell in `FLUID_SANDBOX`
+gets "refused to place … in the sandbox" and the cell runs on its own.
+
+**The board.** One page the supervisor writes and the policy cell maps
+read-only (slot 18): for each cell its name, rung, trust, secrets,
+whether it has an IR build, requests served, crashes, moves and whether a
+move is in progress. Server loops report their load (`LOAD`, every 32
+requests); crashes on either rung count. The supervisor signals the
+policy's notification (slot 19) on every change and never waits for the
+policy: it only answers its `MOVE` requests (0, or a `refused` code).
+
+**Policy v1** (deliberately simple): promote a cell on the address-space
+rung to the sandbox once it has served 100 requests since its last move
+without crashing (IR clients then call it directly); demote a cell in the
+sandbox after 2 crashes since its last move, and never promote it again.
+
+**Live migration.** With dynamic placement (`FLUID_PLACEMENT=policy`, the
+default) the supervisor compiles every IR cell that may share the
+sandbox at boot, and keeps those placed elsewhere dormant there (code,
+memory and thread ready, thread not started). A move of cell C:
+
+1. The supervisor marks C `MOVING` in its sandbox record if it is there,
+   so no new direct call enters it, and hands a fresh frame to the
+   **mover**, a second thread in init that sends `MIGRATE` with the frame
+   on C's endpoint (unbadged: only the supervisor holds that capability).
+   The supervisor cannot send it itself: the send waits until C takes
+   it, and C may first need the supervisor (a checkpoint, a fault).
+2. C's server loop takes `MIGRATE` between two requests, writes its state
+   into the frame (`save_state`, an `interface!` built-in: a length word
+   and at most 4,088 bytes), and calls `PARKED`. A cell whose state does
+   not fit reports that, and the move is called off.
+3. The supervisor tears the old placement down (native: revoke its
+   memory; sandbox: stop its host thread and abandon the `PARKED` call)
+   and starts the new one with the frame in slot 17: a native cell from
+   its image, an IR cell from its initial memory (kept by the
+   checkpoint, `Checkpoint::reset`). The server loop restores the state
+   (`restore_state`) before anything else, commits it as its first
+   checkpoint, then reports ready.
+
+Requests that arrive during the move wait on C's endpoint and are served
+by the new placement; IR clients fall back from direct calls to the
+endpoint while C is `MOVING`. Clients never see the move.
+
+Measured in `cargo xtask placement` (QEMU TCG): promoting the key-value
+cell mid-`kvtest` takes 1.5–2.5 ms (its sandbox instance is already
+compiled); demoting it takes 30–35 ms, most of it loading the native
+image. Every `kvtest` check passes across both moves, and the table
+(150 keys, 2,416 bytes) arrives intact.
+
+**Limitations.** State is one page and is written by hand per interface
+(`save_state`/`restore_state`; the default carries nothing, which is
+right only for stateless servers). Capabilities a cell holds (attached
+frames, received endpoints) do not move; clients re-attach. A cell that
+never returns to its server loop cannot be moved. One move at a time.
+Cells without an endpoint (the shell) cannot move. Dormant instances cost
+their memory in the sandbox whether or not they are ever used. The
+supervisor and mover are trusted: a bug in either can break the
+invariants they enforce.

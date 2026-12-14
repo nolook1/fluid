@@ -51,13 +51,14 @@ fn main() -> ExitCode {
         Some("cells") => cells_test(),
         Some("undo") => undo_test(),
         Some("sandbox") => sandbox_test(),
+        Some("placement") => placement_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|undo|repro|size|verify|ci> [--release] [--check]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|repro|size|verify|ci> [--release] [--check]"
             );
             return ExitCode::from(2);
         }
@@ -81,6 +82,12 @@ struct Build {
     features: Vec<String>,
     /// Cells the supervisor places on the sandbox rung (comma-separated).
     sandbox: &'static str,
+    /// The placement policy cell may move cells at run time (otherwise
+    /// they stay where they start).
+    policy: bool,
+    /// Cells built from third-party code (comma-separated): never placed
+    /// in a shared address space.
+    third_party: &'static str,
     /// Workspace to build from (differs from `root()` in `repro`).
     workspace: PathBuf,
     target_dir: PathBuf,
@@ -93,6 +100,8 @@ impl Build {
             release,
             features: features.iter().map(|s| s.to_string()).collect(),
             sandbox: "",
+            policy: true,
+            third_party: "",
             target_dir: workspace.join("target"),
             workspace,
         }
@@ -111,6 +120,12 @@ impl Build {
         }
         if !self.sandbox.is_empty() {
             n.push_str("-sandbox");
+        }
+        if !self.policy {
+            n.push_str("-fixed");
+        }
+        if !self.third_party.is_empty() {
+            n.push_str("-third-party");
         }
         n
     }
@@ -146,7 +161,9 @@ fn build(b: &Build) -> Result<PathBuf> {
             .arg(&user_dir)
             .env("FLUID_CELLS_DIR", &user_out)
             .env("FLUID_IR_DIR", &ir_out)
-            .env("FLUID_SANDBOX", b.sandbox);
+            .env("FLUID_SANDBOX", b.sandbox)
+            .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
+            .env("FLUID_THIRD_PARTY", b.third_party);
         if pkg == "cells" {
             cmd.args(cells_features(b));
         }
@@ -359,7 +376,7 @@ struct Screenshot<'a> {
 fn prompts(out: &str) -> usize {
     let mut clean = String::with_capacity(out.len());
     let mut rest = out;
-    while let Some(i) = rest.find("supervisor: ") {
+    while let Some(i) = ["supervisor: ", "placement: "].iter().filter_map(|p| rest.find(p)).min() {
         clean.push_str(&rest[..i]);
         rest = match rest[i..].find('\n') {
             Some(j) => &rest[i + j + 1..],
@@ -464,7 +481,9 @@ fn shell_session(
 /// file I/O, and the application sees no failure. Reports recovery times.
 fn undo_test() -> Result {
     eprintln!("xtask: kernel-undo test: block driver crashing at random points during file I/O");
-    let esp = build(&Build::new(true, &["qemu-exit", "cells/inject-faults"]))?;
+    let mut b = Build::new(true, &["qemu-exit", "cells/inject-faults"]);
+    b.policy = false;
+    let esp = build(&b)?;
     let image = root().join("target").join("undo-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
     let (code, out) =
@@ -571,7 +590,9 @@ impl Ppm {
 
 fn cells_test() -> Result {
     eprintln!("xtask: cells test: shell, file system and block driver, each a cell in its own address space");
-    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let mut b = Build::new(true, &["qemu-exit"]);
+    b.policy = false;
+    let esp = build(&b)?;
     let image = root().join("target").join("cells-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
     let expect = |out: &str, what: &[&str]| -> Result {
@@ -702,6 +723,9 @@ fn sandbox_test() -> Result {
     // the native block driver, as in the undo test).
     let mut b = Build::new(true, &["qemu-exit", "cells/inject-faults"]);
     b.sandbox = "console,kv,ping,pinger,shell";
+    // Fixed placement: with the policy on, the injected kv crashes would
+    // demote kv out of the sandbox part way through.
+    b.policy = false;
     let esp = build(&b)?;
     let image = root().join("target").join("sandbox-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
@@ -780,6 +804,89 @@ fn sandbox_test() -> Result {
         "xtask: crossing cost per call: sandbox rung (direct call through the host) {sandbox} cycles, \
          of which {host} in the host and the rest in IR code; the same call inside one IR cell {fused} cycles \
          (QEMU TCG)"
+    );
+    Ok(())
+}
+
+/// Phase 5's "done when": the placement policy moves a cell between rungs
+/// under load without errors, and a trace shows one request across every
+/// cell it touched.
+///
+/// The key-value store starts in its own address space; the shell (an IR
+/// cell in the sandbox) loads it with `kvtest`, the policy promotes it to
+/// the sandbox mid-test, and the test still checks every key. Two crashes
+/// there demote it again, and its table moves with it. `ping` is built as
+/// third-party code, so the supervisor refuses to put it in the sandbox
+/// even though the build asks for it.
+fn placement_test() -> Result {
+    eprintln!("xtask: placement test: the policy moves the key-value cell between rungs under load");
+    let mut b = Build::new(true, &["qemu-exit"]);
+    b.sandbox = "console,ping,pinger,shell";
+    b.third_party = "ping";
+    let esp = build(&b)?;
+    let image = root().join("target").join("placement-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, out) = shell_session(
+        &esp,
+        &image,
+        &[
+            "kvtest 150",
+            "@wait supervisor: moved kv to the sandbox rung",
+            "kv stats",
+            "kv crash",
+            "kv crash",
+            "@wait supervisor: moved kv to the address-space rung",
+            "kv stats",
+            "kvtest 150",
+            "kv stats",
+            "trace cat readme.txt",
+            "bench 100",
+            "halt",
+        ],
+        None,
+        true,
+    )?;
+    let _ = fs::write(root().join("target").join("placement-test.log"), &out);
+    trace(&out, &["fs", "virtio-blk", "console"])?;
+    for w in [
+        "supervisor: refused to place ping in the sandbox: it is not first-party code",
+        "supervisor: started cell ping (badge 7)\n",
+        "placement: policy v1 running",
+        "placement: kv served",
+        "supervisor: moving kv from the address-space rung to the sandbox rung",
+        "supervisor: moved kv to the sandbox rung",
+        "kv: the key-value cell crashed and was recovered",
+        "placement: kv crashed 2 times in the sandbox: demoting it",
+        "supervisor: moving kv from the sandbox rung to the address-space rung",
+        "supervisor: moved kv to the address-space rung",
+        "bench: 100 calls to the ping cell",
+    ] {
+        if !out.contains(w) {
+            return Err(format!("placement test: expected {w:?} in the output"));
+        }
+    }
+    let ok = out.matches("kvtest: 150 keys stored, updated and checked; all correct").count();
+    if ok != 2 || out.contains("FAILURES") {
+        return Err(format!("placement test: {ok} of 2 kvtest runs were correct"));
+    }
+    // The table moved with the cell both ways: same keys and sum each time.
+    let stats: Vec<&str> = out.lines().filter(|l| l.starts_with("kv: ") && l.contains(" keys, sum ")).collect();
+    if stats.len() != 3 || stats.iter().any(|l| *l != stats[0]) || !stats[0].starts_with("kv: 150 keys") {
+        return Err(format!("placement test: the key-value table changed across moves: {stats:?}"));
+    }
+    if out.contains("supervisor: cell sandbox crashed") {
+        return Err("placement test: the sandbox host crashed".into());
+    }
+    if code != QEMU_SUCCESS {
+        return Err(format!("placement test: exited with status {code}"));
+    }
+    let moves: Vec<&str> = out.lines().filter(|l| l.starts_with("supervisor: moved kv")).collect();
+    for m in &moves {
+        eprintln!("xtask: {m}");
+    }
+    eprintln!(
+        "xtask: placement test passed: kv promoted under load and demoted after crashes, its table intact, \
+         every kvtest correct; ping kept out of the sandbox as third-party code"
     );
     Ok(())
 }
@@ -902,6 +1009,8 @@ fn test() -> Result {
         ]),
         "host tests",
     )?;
+    // The placement invariants (`rt` is otherwise only built for cells).
+    status(cargo().current_dir(root()).args(["test", "--package", "rt", "--lib"]), "rt host tests")?;
 
     eprintln!("xtask: kernel and user-mode tests under QEMU");
     let esp = build(&Build::new(true, &["ktest"]))?;
@@ -924,6 +1033,7 @@ fn test() -> Result {
     }
     cells_test()?;
     sandbox_test()?;
+    placement_test()?;
     undo_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
@@ -937,6 +1047,8 @@ fn repro() -> Result {
         release: true,
         features: vec![],
         sandbox: "console,ping,pinger",
+        policy: true,
+        third_party: "",
         workspace: ws.clone(),
         target_dir: ws.join("target/repro-a"),
     };
@@ -947,6 +1059,8 @@ fn repro() -> Result {
         release: true,
         features: vec![],
         sandbox: "console,ping,pinger",
+        policy: true,
+        third_party: "",
         target_dir: copy_dir.join("target"),
         workspace: copy_dir.clone(),
     };

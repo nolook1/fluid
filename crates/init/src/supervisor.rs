@@ -18,13 +18,16 @@
 use crate::Slots;
 use crate::checkpoint::Checkpoint;
 use boot_abi::elf::Elf;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rt::cell as abi;
+use rt::placement::{self, Board, Entry, rung};
+use rt::sandbox as sb;
 use rt::sys::{self, init_slots as slots, kind, label, perm};
 use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 10] = [
+const CELLS: [(&str, &[u8]); 11] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -35,6 +38,7 @@ const CELLS: [(&str, &[u8]); 10] = [
     ("pinger", include_bytes!(env!("FLUID_CELL_PINGER"))),
     ("shell", include_bytes!(env!("FLUID_CELL_SHELL"))),
     ("sandbox", include_bytes!(env!("FLUID_CELL_SANDBOX"))),
+    ("placement", include_bytes!(env!("FLUID_CELL_PLACEMENT"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -47,16 +51,36 @@ const IR_CELLS: [(&str, &[u8]); 5] = [
     ("shell", include_bytes!(env!("FLUID_IR_SHELL"))),
 ];
 
-/// Placement policy, v0: the cells to run on the sandbox rung, chosen at
-/// build time (`FLUID_SANDBOX`, comma-separated). Everything else runs on
-/// the address-space rung. Phase 5 replaces this with a policy cell.
+/// Where cells start (`FLUID_SANDBOX`, comma-separated, chosen at build
+/// time): those named run on the sandbox rung if the invariants allow it
+/// (`rt::placement::allowed`), everything else on the address-space rung.
 const SANDBOX: &str = env!("FLUID_SANDBOX");
 
-/// The IR image of `name`, if the placement puts it in the sandbox.
-fn placed(name: &str) -> Option<&'static [u8]> {
-    if !SANDBOX.split(',').any(|n| n == name) {
-        return None;
-    }
+/// `policy`: the placement policy cell runs and may move cells between
+/// rungs at run time (Phase 5). `fixed` (tests that need a fixed layout):
+/// cells stay where they start.
+const PLACEMENT: &str = env!("FLUID_PLACEMENT");
+
+/// Cells built from third-party source (`FLUID_THIRD_PARTY`,
+/// comma-separated). Trust comes from how a cell was built and signed,
+/// never from its own manifest: a cell cannot vouch for itself. Until
+/// local signing exists (roadmap), the build says which cells are ours.
+const THIRD_PARTY: &str = env!("FLUID_THIRD_PARTY");
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split(',').any(|n| n == name)
+}
+
+fn dynamic() -> bool {
+    PLACEMENT == "policy"
+}
+
+fn trust_of(name: &str) -> u64 {
+    if listed(THIRD_PARTY, name) { placement::trust::THIRD_PARTY } else { placement::trust::FIRST_PARTY }
+}
+
+/// The IR build of `name`, if there is one.
+fn ir_image(name: &str) -> Option<&'static [u8]> {
     IR_CELLS.iter().find(|(n, i)| *n == name && !i.is_empty()).map(|(_, i)| *i)
 }
 
@@ -85,6 +109,10 @@ pub(crate) struct Manifest<'a> {
     pub pci: Option<(u32, u32)>,
     pub heap: u64,
     pub checkpoint: bool,
+    /// It holds secrets: it never shares an address space.
+    pub secrets: bool,
+    /// It is the placement policy: it gets the board.
+    pub placement: bool,
 }
 
 fn number(s: &str) -> Result<u64, &'static str> {
@@ -115,6 +143,8 @@ pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             }
             "heap" => m.heap = number(v)?,
             "checkpoint" => m.checkpoint = v == "yes",
+            "secrets" => m.secrets = v == "yes",
+            "placement" => m.placement = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -312,31 +342,53 @@ pub(crate) fn load_elf(
 }
 
 /// Replaces the frame capability in `f` (filled, unmapped) by a trusted
-/// read+execute one in a new slot, and gives up the writable one, so that
-/// nothing can write the code any more (spec I7, O1).
+/// read+execute one in the same slot, and gives up the writable one, so
+/// that nothing can write the code any more (spec I7, O1). Uses one
+/// scratch slot, the same every time (code pages are many: slots are not
+/// reused otherwise).
 pub(crate) fn vouch(f: u64, s: &mut Slots) -> Result<u64, &'static str> {
     let me = slots::SELF_CAP_TABLE;
-    let (rx, trusted) = (s.take(), s.take());
+    let rx = match VOUCH_SCRATCH.load(Ordering::Relaxed) {
+        0 => {
+            let rx = s.take();
+            VOUCH_SCRATCH.store(rx, Ordering::Relaxed);
+            rx
+        }
+        rx => rx,
+    };
     let e = |_| "cannot vouch for code";
     sys::derive(f, me, rx, R | X, 0).map_err(e)?;
-    sys::vouch(slots::CODE_SIGNING, rx, me, trusted).map_err(e)?;
+    sys::delete(f).map_err(e)?;
     // The trusted copy stays a descendant of the cell's memory, so
     // revoking that still takes it back.
+    let r = sys::vouch(slots::CODE_SIGNING, rx, me, f).map_err(e);
     sys::delete(rx).map_err(e)?;
-    sys::delete(f).map_err(e)?;
-    Ok(trusted)
+    r.map(|()| f)
+}
+
+static VOUCH_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+/// Capabilities a native cell gets besides its manifest's: the state it
+/// moves in with, and the placement board (for the policy cell).
+#[derive(Clone, Copy, Default)]
+struct Links {
+    migrate: u64,
+    board: u64,
+    note: u64,
 }
 
 /// Loads and starts one cell, carving everything it gets from `mem` so
 /// that revoking `mem` takes all of it back. Its service endpoint (made by
 /// `register_service`) is the exception: it outlives restarts, so clients
 /// keep their capabilities.
+#[allow(clippy::too_many_arguments)]
 fn start(
     image: &'static [u8],
     id: u64,
     mem: u64,
     fault_ep: u64,
     services: &[Option<Service>],
+    links: Links,
     s: &mut Slots,
     ckpt: &mut Checkpoint,
 ) -> Result<(&'static str, u64), &'static str> {
@@ -402,6 +454,16 @@ fn start(
     sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
 
     let confined = grant(&m, 0, id, table, mem, space, fault_ep, services, s)?;
+    if links.migrate != 0 {
+        sys::derive(links.migrate, table, abi::MIGRATE_IN, R | W, 0).map_err(e)?;
+    }
+    if m.placement {
+        if links.board == 0 {
+            return Err("no placement board");
+        }
+        sys::derive(links.board, table, abi::PLACEMENT_BOARD, R, 0).map_err(e)?;
+        sys::derive(links.note, table, abi::PLACEMENT_NOTE, R, 0).map_err(e)?;
+    }
 
     let fault = s.take();
     sys::derive(fault_ep, me, fault, W, id).map_err(e)?;
@@ -484,11 +546,11 @@ fn native_manifest(image: &'static [u8]) -> Result<&'static str, &'static str> {
 /// Creates the endpoint for the service a cell provides, from init's own
 /// memory.
 fn register_service(
-    manifest: &'static str,
+    m: &Manifest<'static>,
     services: &mut [Option<Service>],
     s: &mut Slots,
 ) -> Result<(), &'static str> {
-    let Some(name) = parse(manifest)?.provides else { return Ok(()) };
+    let Some(name) = m.provides else { return Ok(()) };
     let ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, ep).map_err(|_| "out of memory")?;
     let free = services.iter_mut().find(|x| x.is_none()).ok_or("too many services")?;
@@ -504,10 +566,35 @@ pub(crate) const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 const CELL_PAGES: u64 = 192;
 /// Restarts after which a cell is left stopped.
 const MAX_RESTARTS: u32 = 1000;
+/// Pages of memory the sandbox host and its IR cells are carved from.
+const SANDBOX_PAGES: u64 = 2048;
+/// Checkpoints: a cell's address-space placement at its index, its
+/// sandbox placement at `IR_CKPT` + its index.
+const IR_CKPT: usize = 16;
+const MAX_CELLS: usize = 16;
+
+/// Where the supervisor sees the placement board, and the mover thread's
+/// IPC buffer and stack.
+const BOARD_VIEW: u64 = 0x6000_0000;
+const MOVER_IPC: u64 = 0x6001_0000;
+const MOVER_STACK: u64 = 0x6002_0000;
+const MOVER_STACK_PAGES: u64 = 4;
+
+/// Checkpoints live outside the stack (init's is 64 KiB).
+static mut CKPTS: [Checkpoint; 2 * IR_CKPT] = [const { Checkpoint::new() }; 2 * IR_CKPT];
+
+fn board() -> &'static mut Board {
+    // SAFETY: `run` maps the board frame read-write at BOARD_VIEW for good;
+    // only the supervisor's own thread uses this reference.
+    unsafe { &mut *(BOARD_VIEW as *mut Board) }
+}
 
 struct Cell {
     name: &'static str,
     image: &'static [u8],
+    /// Its service endpoint (unbadged), if it provides one.
+    endpoint: u64,
+    /// Its memory for the address-space rung: 0 until it first runs there.
     mem: u64,
     /// The slots `start` used, reused on every restart.
     first_slot: u64,
@@ -516,12 +603,30 @@ struct Cell {
     /// TSC when the cell last crashed, until it reports ready again.
     crashed_at: u64,
     thread: u64,
-    /// This is the sandbox host, holding the IR cells placed there.
-    sandbox: bool,
-    /// For the sandbox: its entry and each IR cell's thread, and how
-    /// each IR cell has been recovered.
+    /// The rung it runs on now.
+    rung: u64,
+    /// Its instance in the sandbox, if it has one (it may be dormant).
+    k: Option<usize>,
+    /// It is the placement policy.
+    policy: bool,
+    /// The frame its state moves in (0 before its first move), and the
+    /// slot of the copy sent to it.
+    migrate: u64,
+    migrate_copy: u64,
+}
+
+/// The sandbox host.
+struct Host {
+    image: &'static [u8],
+    mem: u64,
+    first_slot: u64,
+    end_slot: u64,
+    restarts: u32,
+    crashed_at: u64,
+    /// Its entry and each IR cell's thread.
     started: crate::sandbox::Started,
-    members: [Member; rt::sandbox::MAX_INSTANCES as usize],
+    /// Recovery bookkeeping of each IR cell in it.
+    members: [Member; sb::MAX_INSTANCES as usize],
 }
 
 /// Recovery bookkeeping of one IR cell in the sandbox.
@@ -532,238 +637,411 @@ struct Member {
     crashed_at: u64,
 }
 
-/// The sandbox host's index in `CELLS`, and instance `k` of the IR cell
-/// with index `index` there.
-fn member_of(index: usize) -> Option<(usize, usize)> {
-    let host = CELLS.iter().position(|(name, _)| *name == "sandbox")?;
-    let k = sandbox_members().get().iter().position(|m| m.id as usize == index + 1)?;
-    Some((host, k))
+/// A move in progress: the cell, where to, and when it started.
+#[derive(Clone, Copy)]
+struct Move {
+    index: usize,
+    to: u64,
+    t0: u64,
 }
 
-/// Per-cell recovery in the sandbox: IR cell `k` trapped. Stops its
-/// thread, fails the request it was serving, copies its memory and
-/// globals back from their shadows, and starts the thread again: back
-/// in its server loop if it has a checkpoint, from `_start` otherwise.
-fn recover_member(cell: &mut Cell, k: usize, ckpts: &mut [Checkpoint], tsc_khz: u64) {
-    let members = sandbox_members();
-    let Some(m) = members.get().get(k) else { return };
-    let (thread, t0) = (cell.started.threads[k], sys::rdtsc());
-    println!("supervisor: cell {} crashed in the sandbox", m.name);
-    let _ = sys::thread_suspend(thread);
-    let _ = sys::thread_abandon_reply(thread);
-    let st = &mut cell.members[k];
-    if st.restarts >= MAX_RESTARTS {
-        println!("supervisor: {} restarted too often; leaving it stopped", m.name);
-        return;
-    }
-    st.restarts += 1;
-    let ckpt = &mut ckpts[m.id as usize - 1];
-    let pages = ckpt.restore().unwrap_or(0);
-    let mode = if ckpt.committed() { rt::sandbox::RESUME } else { rt::sandbox::START };
-    let (top, arg) = (rt::sandbox::stack_top(k as u64) - 8, rt::sandbox::entry_arg(k as u64, mode));
-    if sys::thread_start(thread, cell.started.entry, top, arg).is_err() {
-        println!("supervisor: {} could not be restarted", m.name);
-        return;
-    }
-    let us = (sys::rdtsc() - t0) * 1000 / tsc_khz;
-    if mode == rt::sandbox::RESUME {
-        ckpt.rollbacks += 1;
-        println!(
-            "supervisor: {} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {}); \
-             the rest of the sandbox kept running",
-            m.name, ckpt.rollbacks
-        );
-    } else {
-        println!(
-            "supervisor: {} restarted from its initial state ({pages} pages restored); the rest of the sandbox \
-             kept running",
-            m.name
-        );
-        if st.crashed_at == 0 {
-            st.crashed_at = t0;
+struct Supervisor {
+    cells: [Option<Cell>; MAX_CELLS],
+    host: Option<Host>,
+    /// The host's index in `CELLS` (faults of IR cells' threads carry it).
+    host_index: usize,
+    /// The IR cells with an instance in the sandbox, running or dormant.
+    members: crate::sandbox::Members,
+    services: [Option<Service>; MAX_CELLS],
+    ckpts: &'static mut [Checkpoint; 2 * IR_CKPT],
+    fault_ep: u64,
+    links: Links,
+    /// The mover thread's notification (0: no mover, placement is fixed).
+    mover: u64,
+    moving: Option<Move>,
+    s: Slots,
+    tsc_khz: u64,
+}
+
+/// Work for the mover thread: the endpoint and the frame to send.
+static MOVE_EP: AtomicU64 = AtomicU64::new(0);
+static MOVE_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// The mover: a second thread in init that delivers `MIGRATE` to a cell's
+/// endpoint. The supervisor cannot send it itself: the send waits until
+/// the cell takes it, and the cell may first need the supervisor (a
+/// checkpoint, a fault), which would deadlock.
+extern "sysv64" fn mover(note: u64) -> ! {
+    loop {
+        if sys::wait(note).is_err() {
+            sys::yield_now();
+            continue;
         }
+        let (ep, frame) = (MOVE_EP.load(Ordering::Acquire), MOVE_FRAME.load(Ordering::Acquire));
+        // SAFETY: this thread's own IPC buffer, mapped by `spawn_mover`
+        // and used by no other thread.
+        let b = unsafe { &mut *(MOVER_IPC as *mut rt::abi::IpcBuffer) };
+        b.send_caps[0] = frame;
+        let info = rt::abi::info(placement::MIGRATE, 0, 1);
+        let _ = sys::raw(rt::abi::sys::SEND, [ep, info, 0, 0, 0, 0]);
     }
 }
 
-/// Pages of memory the sandbox host and its IR cells are carved from.
-const SANDBOX_PAGES: u64 = 2048;
-
-/// The IR cells placed in the sandbox, with their ids. (Not on the heap:
-/// it is reused whenever nothing on it is live.)
-fn sandbox_members() -> crate::sandbox::Members {
-    let mut m = crate::sandbox::Members::default();
-    for (i, (name, _)) in CELLS.iter().enumerate() {
-        if let Some(image) = placed(name)
-            && m.len < m.items.len()
-        {
-            m.items[m.len] = crate::sandbox::Member { name, image, id: i as u64 + 1 };
-            m.len += 1;
-        }
+fn refusal(code: u64) -> &'static str {
+    match code {
+        placement::refused::NOT_FIRST_PARTY => "it is not first-party code, so it stays behind a hardware boundary",
+        placement::refused::SECRETS => "it holds secrets, so it never shares an address space",
+        placement::refused::NO_IR => "it has no IR build",
+        placement::refused::BUSY => "already there, or another move is in progress",
+        _ => "invalid request",
     }
-    m
 }
 
 pub fn run(s: &mut Slots) -> ! {
+    let me = slots::SELF_CAP_TABLE;
     let fault_ep = s.take();
-    sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, fault_ep).expect("fault endpoint");
-    let mut services: [Option<Service>; 16] = Default::default();
-    let mut cells: [Option<Cell>; 16] = Default::default();
-    let mut ckpts: [Checkpoint; 16] = [const { Checkpoint::new() }; 16];
-    let sandboxed = CELLS.iter().any(|(name, _)| placed(name).is_some());
-    if sandboxed && let Err(why) = crate::heap::init(s) {
-        println!("supervisor: no heap for the IR compiler: {why}");
-    }
-    // Every service endpoint first, so that start order does not matter.
-    let mut ok = [false; 16];
-    for (i, (name, image)) in CELLS.iter().enumerate() {
-        if image.is_empty() || *name == "sandbox" {
-            continue;
-        }
-        let text = match placed(name) {
-            Some(ir) => crate::sandbox::manifest(ir),
-            None => native_manifest(image),
-        };
-        match text.and_then(|t| register_service(t, &mut services, s)) {
-            Ok(()) => ok[i] = true,
-            Err(why) => println!("supervisor: cell {name} not started: {why}"),
-        }
-    }
-    let host = CELLS.iter().position(|(name, _)| *name == "sandbox").expect("sandbox host");
-    if sandboxed && !CELLS[host].1.is_empty() {
-        let id = host as u64 + 1;
-        let mem = s.take();
-        let first_slot = s.0;
-        let members = sandbox_members();
-        let r = sys::retype(slots::MEMORY, kind::MEMORY, SANDBOX_PAGES, slots::SELF_CAP_TABLE, mem)
-            .map_err(|_| "out of memory")
-            .and_then(|_| {
-                crate::sandbox::start(CELLS[host].1, members.get(), id, mem, fault_ep, &services, s, &mut ckpts)
-            });
-        match r {
-            Ok(started) => {
-                for m in members.get() {
-                    println!("supervisor: started cell {} (badge {}) in the sandbox", m.name, m.id);
-                }
-                cells[host] = Some(Cell {
-                    name: "sandbox",
-                    image: CELLS[host].1,
-                    mem,
-                    first_slot,
-                    end_slot: s.0,
-                    restarts: 0,
-                    crashed_at: 0,
-                    thread: started.threads[0],
-                    sandbox: true,
-                    started,
-                    members: Default::default(),
-                });
+    sys::retype(slots::MEMORY, kind::ENDPOINT, 1, me, fault_ep).expect("fault endpoint");
+    // Outside every cell's range of slots, which restarts reuse.
+    VOUCH_SCRATCH.store(s.take(), Ordering::Relaxed);
+    // The board, and the notification the policy waits on.
+    let (board_frame, note) = (s.take(), s.take());
+    sys::retype(slots::MEMORY, kind::FRAME, 1, me, board_frame).expect("placement board");
+    sys::map(slots::SELF_SPACE, board_frame, BOARD_VIEW, perm::READ | perm::WRITE).expect("placement board");
+    sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, note).expect("placement notification");
+    let mut sup = Supervisor {
+        cells: Default::default(),
+        host: None,
+        host_index: CELLS.iter().position(|(name, _)| *name == "sandbox").expect("sandbox host"),
+        members: Default::default(),
+        services: Default::default(),
+        // SAFETY: the only reference to CKPTS: `run` never returns and is
+        // called once.
+        ckpts: unsafe { (&raw mut CKPTS).as_mut() }.expect("checkpoints"),
+        fault_ep,
+        links: Links { migrate: 0, board: board_frame, note },
+        mover: 0,
+        moving: None,
+        s: Slots(s.0),
+        tsc_khz: sys::tsc_khz().max(1),
+    };
+    sup.boot();
+    sup.serve()
+}
+
+impl Supervisor {
+    fn boot(&mut self) {
+        let fixed = !dynamic();
+        // The board: every cell, with what placement goes by.
+        let mut manifests: [Option<Manifest<'static>>; MAX_CELLS] = Default::default();
+        for (i, (name, image)) in CELLS.iter().enumerate() {
+            if image.is_empty() || i == self.host_index || (fixed && *name == "placement") {
+                continue;
             }
-            Err(why) => println!("supervisor: sandbox not started: {why}"),
+            let m = match native_manifest(image).and_then(parse) {
+                Ok(m) => m,
+                Err(why) => {
+                    println!("supervisor: cell {name} not started: {why}");
+                    continue;
+                }
+            };
+            let e = &mut board().cells[i];
+            let n = name.len().min(e.name.len());
+            e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+            e.trust = trust_of(name);
+            e.secrets = u64::from(m.secrets);
+            e.has_ir = u64::from(ir_image(name).is_some() && m.pci.is_none() && m.provides.is_some());
+            e.rung = rung::ADDRESS_SPACE;
+            manifests[i] = Some(m);
+        }
+        // Which cells get an instance in the sandbox, and which start there.
+        let mut active = [false; sb::MAX_INSTANCES as usize];
+        for (i, (name, _)) in CELLS.iter().enumerate() {
+            let e = board().cells[i];
+            let wanted = listed(SANDBOX, name);
+            let ir = ir_image(name);
+            if manifests[i].is_none() || ir.is_none() || !(wanted || !fixed) {
+                continue;
+            }
+            // An IR cell that provides no service can still start there;
+            // it just cannot move (it has no endpoint to be asked on).
+            let e = Entry { has_ir: 1, ..e };
+            if let Err(why) = placement::allowed(&e, rung::SANDBOX) {
+                if wanted {
+                    println!("supervisor: refused to place {name} in the sandbox: {}", refusal(why));
+                }
+                continue;
+            }
+            let m = &mut self.members;
+            if let (Some(image), true) = (ir, m.len < m.items.len()) {
+                m.items[m.len] = crate::sandbox::Member { name, image, id: i as u64 + 1 };
+                active[m.len] = wanted;
+                m.len += 1;
+            }
+        }
+        if self.members.len > 0
+            && let Err(why) = crate::heap::init(&mut self.s)
+        {
+            println!("supervisor: no heap for the IR compiler: {why}");
+        }
+        // Every service endpoint first, so that start order does not matter.
+        for i in 0..MAX_CELLS {
+            let Some(m) = &manifests[i] else { continue };
+            if let Err(why) = register_service(m, &mut self.services, &mut self.s) {
+                println!("supervisor: cell {} not started: {why}", CELLS[i].0);
+                manifests[i] = None;
+            }
+        }
+        let mut in_sandbox = [false; MAX_CELLS];
+        if self.members.len > 0 && !CELLS[self.host_index].1.is_empty() {
+            match self.start_host(&active) {
+                Ok(()) => {
+                    for (k, m) in self.members.get().iter().enumerate() {
+                        if active[k] {
+                            println!("supervisor: started cell {} (badge {}) in the sandbox", m.name, m.id);
+                            in_sandbox[m.id as usize - 1] = true;
+                        }
+                    }
+                }
+                Err(why) => {
+                    println!("supervisor: sandbox not started ({why}); its cells run in their own address spaces");
+                    self.members.len = 0;
+                }
+            }
+        }
+        for (i, m) in manifests.iter().enumerate() {
+            let Some(m) = m else { continue };
+            let (name, image) = CELLS[i];
+            let k = self.members.get().iter().position(|x| x.id as usize == i + 1);
+            let endpoint = m.provides.and_then(|p| self.services.iter().flatten().find(|x| x.name == p));
+            let cell = Cell {
+                name,
+                image,
+                endpoint: endpoint.map_or(0, |x| x.endpoint),
+                mem: 0,
+                first_slot: 0,
+                end_slot: 0,
+                restarts: 0,
+                crashed_at: 0,
+                thread: 0,
+                rung: if in_sandbox[i] { rung::SANDBOX } else { rung::ADDRESS_SPACE },
+                k,
+                policy: m.placement,
+                migrate: 0,
+                migrate_copy: 0,
+            };
+            board().cells[i].rung = cell.rung;
+            self.cells[i] = Some(cell);
+            if in_sandbox[i] {
+                continue;
+            }
+            match self.start_native(i, 0) {
+                Ok(()) => println!("supervisor: started cell {name} (badge {})", i + 1),
+                Err(why) => {
+                    println!("supervisor: cell {name} not started: {why}");
+                    self.cells[i] = None;
+                    board().cells[i] = Entry::default();
+                }
+            }
+        }
+        if !fixed && let Err(why) = self.spawn_mover() {
+            println!("supervisor: no mover thread ({why}); cells stay where they are");
+        }
+        self.changed();
+        let native = self.cells.iter().flatten().filter(|c| c.rung == rung::ADDRESS_SPACE).count();
+        if self.host.is_none() {
+            println!("supervisor: {native} cells running, each in its own address space");
+            return;
+        }
+        // "name,name,…" of the cells in the sandbox, without the heap.
+        let mut list = [0u8; 96];
+        let mut n = 0;
+        for c in self.cells.iter().flatten().filter(|c| c.rung == rung::SANDBOX) {
+            for b in (if n == 0 { "" } else { "," }).bytes().chain(c.name.bytes()) {
+                if n < list.len() {
+                    list[n] = b;
+                    n += 1;
+                }
+            }
+        }
+        let list = core::str::from_utf8(&list[..n]).unwrap_or("?");
+        let dormant = self.members.len - self.cells.iter().flatten().filter(|c| c.rung == rung::SANDBOX).count();
+        println!(
+            "supervisor: {native} cells running in their own address spaces, {} in the sandbox ({list}); placement \
+             is {}",
+            self.members.len - dormant,
+            if fixed { "fixed" } else { "dynamic" }
+        );
+        if dormant > 0 {
+            println!("supervisor: {dormant} more IR cells compiled and dormant in the sandbox, ready to move in");
         }
     }
-    for (i, (name, image)) in CELLS.iter().enumerate() {
-        if !ok[i] || placed(name).is_some() {
-            continue;
-        }
-        let id = i as u64 + 1;
-        let mem = s.take();
-        if sys::retype(slots::MEMORY, kind::MEMORY, CELL_PAGES, slots::SELF_CAP_TABLE, mem).is_err() {
-            println!("supervisor: out of memory for cell {name}");
-            continue;
-        }
-        let first_slot = s.0;
-        match start(image, id, mem, fault_ep, &services, s, &mut ckpts[i]) {
-            Ok((name, thread)) => {
-                println!("supervisor: started cell {name} (badge {id})");
-                cells[i] = Some(Cell {
-                    name,
+
+    /// Starts (or restarts) the sandbox host with every member, running
+    /// those marked `active`.
+    fn start_host(&mut self, active: &[bool]) -> Result<(), &'static str> {
+        let id = self.host_index as u64 + 1;
+        let (image, mem, first_slot) = match &self.host {
+            Some(h) => (h.image, h.mem, h.first_slot),
+            None => {
+                let mem = self.s.take();
+                sys::retype(slots::MEMORY, kind::MEMORY, SANDBOX_PAGES, slots::SELF_CAP_TABLE, mem)
+                    .map_err(|_| "out of memory")?;
+                (CELLS[self.host_index].1, mem, self.s.0)
+            }
+        };
+        let fresh = self.host.is_none();
+        let mut restart_slots = Slots(first_slot);
+        let s = if fresh { &mut self.s } else { &mut restart_slots };
+        let ckpts = &mut self.ckpts[IR_CKPT..];
+        let r =
+            crate::sandbox::start(image, self.members.get(), active, id, mem, self.fault_ep, &self.services, s, ckpts);
+        let end_slot = s.0;
+        let started = r?;
+        match &mut self.host {
+            Some(h) => h.started = started,
+            None => {
+                self.host = Some(Host {
                     image,
                     mem,
                     first_slot,
-                    end_slot: s.0,
+                    end_slot,
                     restarts: 0,
                     crashed_at: 0,
-                    thread,
-                    sandbox: false,
-                    started: Default::default(),
+                    started,
                     members: Default::default(),
-                });
+                })
             }
-            Err(why) => println!("supervisor: cell {name} not started: {why}"),
+        }
+        Ok(())
+    }
+
+    /// Starts cell `i` on the address-space rung, with the state in
+    /// `migrate` if it moves there. Its memory and slots are taken the
+    /// first time and reused after.
+    fn start_native(&mut self, i: usize, migrate: u64) -> Result<(), &'static str> {
+        let links = Links { migrate, ..self.links };
+        let Some(cell) = self.cells[i].as_mut() else { return Err("no such cell") };
+        let id = i as u64 + 1;
+        let r = if cell.mem == 0 {
+            let mem = self.s.take();
+            sys::retype(slots::MEMORY, kind::MEMORY, CELL_PAGES, slots::SELF_CAP_TABLE, mem)
+                .map_err(|_| "out of memory")?;
+            cell.mem = mem;
+            cell.first_slot = self.s.0;
+            let r = start(cell.image, id, mem, self.fault_ep, &self.services, links, &mut self.s, &mut self.ckpts[i]);
+            cell.end_slot = self.s.0;
+            r
+        } else {
+            let mut s = Slots(cell.first_slot);
+            start(cell.image, id, cell.mem, self.fault_ep, &self.services, links, &mut s, &mut self.ckpts[i])
+        };
+        cell.thread = r?.1;
+        Ok(())
+    }
+
+    /// Throws away cell `i`'s address-space placement: revoking its memory
+    /// destroys its thread, which fails the request it was serving.
+    fn stop_native(&mut self, i: usize) {
+        let Some(cell) = self.cells[i].as_mut() else { return };
+        let _ = sys::revoke(cell.mem);
+        for slot in cell.first_slot..cell.end_slot {
+            let _ = sys::delete(slot); // device frames and the fault badge copy
+        }
+        cell.thread = 0;
+        self.ckpts[i].clear();
+    }
+
+    fn spawn_mover(&mut self) -> Result<(), &'static str> {
+        let me = slots::SELF_CAP_TABLE;
+        let e = |_| "out of memory or slots";
+        let (thread, ipc_buffer, note) = (self.s.take(), self.s.take(), self.s.take());
+        sys::retype(slots::MEMORY, kind::THREAD, 1, me, thread).map_err(e)?;
+        sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, note).map_err(e)?;
+        sys::retype(slots::MEMORY, kind::FRAME, 1, me, ipc_buffer).map_err(e)?;
+        sys::map(slots::SELF_SPACE, ipc_buffer, MOVER_IPC, perm::READ | perm::WRITE).map_err(e)?;
+        for i in 0..MOVER_STACK_PAGES {
+            let f = self.s.take();
+            sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+            sys::map(slots::SELF_SPACE, f, MOVER_STACK + i * PAGE, perm::READ | perm::WRITE).map_err(e)?;
+        }
+        sys::thread_configure(thread, slots::SELF_SPACE, me, 0, CELL_PRIORITY).map_err(e)?;
+        sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
+        let top = MOVER_STACK + MOVER_STACK_PAGES * PAGE - 8;
+        sys::thread_start(thread, mover as *const () as u64, top, note).map_err(e)?;
+        self.mover = note;
+        Ok(())
+    }
+
+    /// The board changed: tell the policy.
+    fn changed(&mut self) {
+        board().version += 1;
+        let _ = sys::signal(self.links.note);
+    }
+
+    fn serve(mut self) -> ! {
+        let mut reply: Option<u64> = None;
+        loop {
+            let next = match reply.take() {
+                Some(v) => ipc::reply_recv(self.fault_ep, 0, &[v], &[]),
+                None => ipc::recv(self.fault_ep, &[]),
+            };
+            let Ok(m) = next else { continue };
+            // Faults of an IR cell's thread carry its instance above the
+            // sandbox's id (`rt::sandbox::fault_badge`).
+            let index = ((m.badge & 0xff) as usize).wrapping_sub(1);
+            reply = if index == self.host_index { self.on_host(&m) } else { self.on_cell(index, &m) };
         }
     }
-    let n = cells.iter().flatten().filter(|c| !c.sandbox).count();
-    match cells.iter().flatten().any(|c| c.sandbox) {
-        true => println!(
-            "supervisor: {n} cells running in their own address spaces, {} in the sandbox ({SANDBOX})",
-            sandbox_members().len
-        ),
-        false => println!("supervisor: {n} cells running, each in its own address space"),
-    }
-    let tsc_khz = sys::tsc_khz().max(1);
-    let mut reply = false;
-    loop {
-        let next = if reply { ipc::reply_recv(fault_ep, 0, &[], &[]) } else { ipc::recv(fault_ep, &[]) };
-        reply = false;
-        let Ok(m) = next else { continue };
-        // Faults of an IR cell's thread carry its instance above the
-        // sandbox's id (`rt::sandbox::fault_badge`).
-        let index = ((m.badge & 0xff) as usize).wrapping_sub(1);
-        if matches!(cells.get(index), Some(None)) {
-            // An IR cell in the sandbox, through its own capabilities.
-            let Some((host, k)) = member_of(index) else { continue };
-            let Some(cell) = cells[host].as_mut() else { continue };
-            if m.label == abi::COMMIT {
-                if let Err(err) = ckpts[index].commit_pages() {
-                    println!("supervisor: {}: checkpoint failed: {err:?}", CELLS[index].0);
+
+    /// A message from cell `i` (on either rung) or a fault of its thread.
+    /// Returns the reply, if the sender waits for one.
+    fn on_cell(&mut self, i: usize, m: &sys::Msg) -> Option<u64> {
+        let tsc_khz = self.tsc_khz;
+        let cell = self.cells.get_mut(i)?.as_mut()?;
+        match m.label {
+            placement::MOVE if cell.policy => return Some(self.request_move(m.words[0] as usize, m.words[1])),
+            placement::LOAD => {
+                board().cells[i].requests += m.words[0].min(placement::LOAD_EVERY);
+                self.changed();
+                return None;
+            }
+            placement::PARKED => return self.parked(i, m.words[0]),
+            abi::READY => {
+                let (crashed_at, restarts) = match (cell.rung, cell.k, self.host.as_mut()) {
+                    (rung::SANDBOX, Some(k), Some(h)) => {
+                        (core::mem::take(&mut h.members[k].crashed_at), h.members[k].restarts)
+                    }
+                    _ => (core::mem::take(&mut cell.crashed_at), cell.restarts),
+                };
+                if crashed_at != 0 {
+                    let us = (sys::rdtsc() - crashed_at) * 1000 / tsc_khz;
+                    println!("supervisor: {} recovered in {us} us (restart {restarts})", cell.name);
                 }
-                reply = true;
-            } else if m.label == abi::READY && cell.members[k].crashed_at != 0 {
-                let st = &mut cell.members[k];
-                let us = (sys::rdtsc() - st.crashed_at) * 1000 / tsc_khz;
-                println!("supervisor: {} recovered in {us} us (restart {})", CELLS[index].0, st.restarts);
-                st.crashed_at = 0;
+                return None;
             }
-            continue;
-        }
-        let Some(cell) = cells.get_mut(index).and_then(|c| c.as_mut()) else { continue };
-        if cell.sandbox && m.label == rt::sandbox::CRASHED {
-            recover_member(cell, m.words[0] as usize, &mut ckpts, tsc_khz);
-            // The cell's own thread was restarted; another thread waits.
-            reply = m.words[1] == 0;
-            continue;
-        }
-        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
-        if cell.sandbox && write_fault {
-            let addr = m.words[0];
-            if sandbox_members().get().iter().any(|x| ckpts[x.id as usize - 1].copy_on_write(addr)) {
-                reply = true;
-                continue;
+            abi::COMMIT => {
+                let r = match cell.rung {
+                    rung::SANDBOX => self.ckpts[IR_CKPT + i].commit_pages(),
+                    _ => self.ckpts[i].commit(cell.thread),
+                };
+                if let Err(err) = r {
+                    println!("supervisor: {}: checkpoint failed: {err:?}", cell.name);
+                }
+                return Some(0);
             }
+            _ => {}
         }
-        let ckpt = &mut ckpts[index];
-        if m.label == abi::COMMIT {
-            if let Err(err) = ckpt.commit(cell.thread) {
-                println!("supervisor: {}: checkpoint failed: {err:?}", cell.name);
-            }
-            reply = true;
-            continue;
+        if cell.rung == rung::SANDBOX {
+            // Its faults come through the host (`on_host`).
+            return None;
         }
+        let ckpt = &mut self.ckpts[i];
         let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
         if write_fault && ckpt.copy_on_write(m.words[0]) {
-            reply = true;
-            continue;
-        }
-        if m.label == abi::READY {
-            if cell.crashed_at != 0 {
-                let us = (sys::rdtsc() - cell.crashed_at) * 1000 / tsc_khz;
-                println!("supervisor: {} recovered in {us} us (restart {})", cell.name, cell.restarts);
-                cell.crashed_at = 0;
-            }
-            continue;
+            return Some(0);
         }
         if m.label & !0xffff != label::FAULT {
-            continue;
+            return None;
         }
         let t0 = sys::rdtsc();
         println!(
@@ -773,52 +1051,280 @@ pub fn run(s: &mut Slots) -> ! {
             m.words[0],
             m.words[1]
         );
-        if let Some(pages) = ckpt.rollback(cell.thread) {
+        let name = cell.name;
+        let rolled = ckpt.rollback(cell.thread).map(|pages| (pages, ckpt.rollbacks));
+        self.crashed(i);
+        if let Some((pages, n)) = rolled {
             let us = (sys::rdtsc() - t0) * 1000 / tsc_khz;
             println!(
-                "supervisor: {} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {})",
-                cell.name, ckpt.rollbacks
+                "supervisor: {name} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {n})"
             );
-            reply = true;
-            continue;
+            return Some(0);
         }
+        self.restart(i, t0);
+        None
+    }
+
+    /// Kernel undo, v1: throw the cell away and start it again from its
+    /// image (its checkpoint) behind the same endpoint. Revoking its memory
+    /// destroys its thread, which fails the request it was serving with
+    /// `NoReply`; the client's stub then replays or fails the request by its
+    /// IDL marking.
+    fn restart(&mut self, i: usize, t0: u64) {
+        let Some(cell) = self.cells[i].as_mut() else { return };
         if cell.restarts >= MAX_RESTARTS {
             println!("supervisor: {} restarted too often; leaving it stopped", cell.name);
-            continue;
+            return;
         }
-        restart(cell, index as u64 + 1, fault_ep, &services, &mut ckpts);
+        cell.restarts += 1;
         // A crash before the restarted cell was ready extends the same
         // recovery, so it is timed from the first crash.
         if cell.crashed_at == 0 {
             cell.crashed_at = t0;
         }
+        let name = cell.name;
+        self.stop_native(i);
+        if let Err(why) = self.start_native(i, 0) {
+            println!("supervisor: {name} could not be restarted: {why}");
+        }
     }
-}
 
-/// Kernel undo, v1: throw the cell away and start it again from its
-/// image (its checkpoint) behind the same endpoint. Revoking its memory
-/// destroys its thread, which fails the request it was serving with
-/// `NoReply`; the client's stub then replays or fails the request by its
-/// IDL marking.
-fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>], ckpts: &mut [Checkpoint]) {
-    cell.restarts += 1;
-    let _ = sys::revoke(cell.mem);
-    for slot in cell.first_slot..cell.end_slot {
-        let _ = sys::delete(slot); // device frames and the fault badge copy
+    /// Cell `i` crashed, on any rung: the policy hears of it.
+    fn crashed(&mut self, i: usize) {
+        if let Some(e) = board().cells.get_mut(i) {
+            e.crashes += 1;
+        }
+        self.changed();
     }
-    let mut s = Slots(cell.first_slot);
-    let r = if cell.sandbox {
-        crate::sandbox::start(cell.image, sandbox_members().get(), id, cell.mem, fault_ep, services, &mut s, ckpts).map(
-            |started| {
-                cell.started = started;
-                started.threads[0]
-            },
-        )
-    } else {
-        start(cell.image, id, cell.mem, fault_ep, services, &mut s, &mut ckpts[id as usize - 1]).map(|(_, t)| t)
-    };
-    match r {
-        Ok(thread) => cell.thread = thread,
-        Err(why) => println!("supervisor: {} could not be restarted: {why}", cell.name),
+
+    /// A message from the sandbox host, or a fault of one of its threads.
+    fn on_host(&mut self, m: &sys::Msg) -> Option<u64> {
+        self.host.as_ref()?;
+        if m.label == sb::CRASHED {
+            let k = m.words[0] as usize;
+            if let Some(member) = self.members.get().get(k) {
+                self.crashed(member.id as usize - 1);
+            }
+            self.recover_member(k);
+            // The cell's own thread was restarted; another thread waits.
+            return (m.words[1] == 0).then_some(0);
+        }
+        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
+        if write_fault {
+            let addr = m.words[0];
+            let ckpts = &mut self.ckpts[IR_CKPT..];
+            if self.members.get().iter().any(|x| ckpts[x.id as usize - 1].copy_on_write(addr)) {
+                return Some(0);
+            }
+        }
+        if m.label & !0xffff != label::FAULT {
+            return None;
+        }
+        let t0 = sys::rdtsc();
+        println!(
+            "supervisor: cell sandbox crashed (vector {}, address {:#x}, rip {:#x})",
+            m.label & 0xffff,
+            m.words[0],
+            m.words[1]
+        );
+        let host = self.host.as_mut()?;
+        if host.restarts >= MAX_RESTARTS {
+            println!("supervisor: sandbox restarted too often; leaving it stopped");
+            return None;
+        }
+        host.restarts += 1;
+        if host.crashed_at == 0 {
+            host.crashed_at = t0;
+        }
+        let _ = sys::revoke(host.mem);
+        for slot in host.first_slot..host.end_slot {
+            let _ = sys::delete(slot);
+        }
+        let mut active = [false; sb::MAX_INSTANCES as usize];
+        for (k, x) in self.members.get().iter().enumerate() {
+            active[k] = self.cells[x.id as usize - 1].as_ref().is_some_and(|c| c.rung == rung::SANDBOX);
+        }
+        if let Err(why) = self.start_host(&active) {
+            println!("supervisor: sandbox could not be restarted: {why}");
+        }
+        None
+    }
+
+    /// Per-cell recovery in the sandbox: IR cell `k` trapped. Stops its
+    /// thread, fails the request it was serving, copies its memory and
+    /// globals back from their shadows, and starts the thread again: back
+    /// in its server loop if it has a checkpoint, from `_start` otherwise.
+    fn recover_member(&mut self, k: usize) {
+        let Some(m) = self.members.get().get(k).copied() else { return };
+        let Some(host) = self.host.as_mut() else { return };
+        let (thread, t0) = (host.started.threads[k], sys::rdtsc());
+        println!("supervisor: cell {} crashed in the sandbox", m.name);
+        let _ = sys::thread_suspend(thread);
+        let _ = sys::thread_abandon_reply(thread);
+        let st = &mut host.members[k];
+        if st.restarts >= MAX_RESTARTS {
+            println!("supervisor: {} restarted too often; leaving it stopped", m.name);
+            return;
+        }
+        st.restarts += 1;
+        let ckpt = &mut self.ckpts[IR_CKPT + m.id as usize - 1];
+        let pages = ckpt.restore().unwrap_or(0);
+        let mode = if ckpt.committed() { sb::RESUME } else { sb::START };
+        let (top, arg) = (sb::stack_top(k as u64) - 8, sb::entry_arg(k as u64, mode));
+        if sys::thread_start(thread, host.started.entry, top, arg).is_err() {
+            println!("supervisor: {} could not be restarted", m.name);
+            return;
+        }
+        let us = (sys::rdtsc() - t0) * 1000 / self.tsc_khz;
+        if mode == sb::RESUME {
+            ckpt.rollbacks += 1;
+            println!(
+                "supervisor: {} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {}); \
+                 the rest of the sandbox kept running",
+                m.name, ckpt.rollbacks
+            );
+        } else {
+            println!(
+                "supervisor: {} restarted from its initial state ({pages} pages restored); the rest of the sandbox \
+                 kept running",
+                m.name
+            );
+            if st.crashed_at == 0 {
+                st.crashed_at = t0;
+            }
+        }
+    }
+
+    /// The policy asks to move cell `i` to rung `to`. Returns 0 if the move
+    /// started, or why not (`placement::refused`). The invariants are
+    /// checked here, whoever asks.
+    fn request_move(&mut self, i: usize, to: u64) -> u64 {
+        let r = self.check_move(i, to).and_then(|()| self.begin_move(i, to).map_err(|_| placement::refused::INVALID));
+        match r {
+            Ok(()) => 0,
+            Err(code) => {
+                let name = self.cells.get(i).and_then(|c| c.as_ref()).map_or("?", |c| c.name);
+                println!("supervisor: refused to move {name} to the {} rung: {}", rung::name(to), refusal(code));
+                code
+            }
+        }
+    }
+
+    fn check_move(&self, i: usize, to: u64) -> Result<(), u64> {
+        let cell = self.cells.get(i).and_then(|c| c.as_ref()).ok_or(placement::refused::INVALID)?;
+        if self.moving.is_some() || cell.rung == to || self.mover == 0 {
+            return Err(placement::refused::BUSY);
+        }
+        placement::allowed(&board().cells[i], to)?;
+        if to == rung::SANDBOX && (cell.k.is_none() || self.host.is_none()) {
+            return Err(placement::refused::NO_IR);
+        }
+        if cell.endpoint == 0 {
+            return Err(placement::refused::INVALID);
+        }
+        Ok(())
+    }
+
+    /// Starts moving cell `i`: asks it (through the mover) to save its
+    /// state and park. Requests that arrive meanwhile wait on its
+    /// endpoint; IR clients stop calling it directly.
+    fn begin_move(&mut self, i: usize, to: u64) -> Result<(), &'static str> {
+        let me = slots::SELF_CAP_TABLE;
+        let e = |_| "out of memory or slots";
+        let Some(cell) = self.cells[i].as_mut() else { return Err("no such cell") };
+        if cell.migrate == 0 {
+            let (f, copy) = (self.s.take(), self.s.take());
+            sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+            (cell.migrate, cell.migrate_copy) = (f, copy);
+        }
+        let _ = sys::delete(cell.migrate_copy);
+        sys::derive(cell.migrate, me, cell.migrate_copy, R | W, 0).map_err(e)?;
+        if let (rung::SANDBOX, Some(k)) = (cell.rung, cell.k) {
+            crate::sandbox::record(k).state.fetch_or(sb::state::MOVING, Ordering::AcqRel);
+        }
+        println!(
+            "supervisor: moving {} from the {} rung to the {} rung",
+            cell.name,
+            rung::name(cell.rung),
+            rung::name(to)
+        );
+        MOVE_EP.store(cell.endpoint, Ordering::Release);
+        MOVE_FRAME.store(cell.migrate_copy, Ordering::Release);
+        self.moving = Some(Move { index: i, to, t0: sys::rdtsc() });
+        board().cells[i].moving = 1;
+        self.changed();
+        sys::signal(self.mover).map_err(|_| "mover")
+    }
+
+    /// Cell `i` saved `len` bytes of state and parked: tear down where it
+    /// was and start it where it goes, with that state.
+    fn parked(&mut self, i: usize, len: u64) -> Option<u64> {
+        let mv = self.moving.filter(|m| m.index == i)?;
+        self.moving = None;
+        board().cells[i].moving = 0;
+        let cell = self.cells[i].as_mut()?;
+        let (from, name, migrate) = (cell.rung, cell.name, cell.migrate);
+        if len == u64::MAX {
+            println!("supervisor: {name} cannot move: its state does not fit in a page; it stays where it is");
+            if let (rung::SANDBOX, Some(k)) = (from, cell.k) {
+                crate::sandbox::record(k).state.fetch_and(!sb::state::MOVING, Ordering::AcqRel);
+            }
+            self.changed();
+            return Some(0);
+        }
+        match (from, cell.k, self.host.as_ref()) {
+            (rung::SANDBOX, Some(k), Some(h)) => {
+                // Its host thread waits in PARKED: stop it there. It stays
+                // MOVING, so nothing calls into it directly.
+                let t = h.started.threads[k];
+                let _ = sys::thread_suspend(t);
+                let _ = sys::thread_abandon_reply(t);
+                crate::sandbox::record(k).serving = 0;
+            }
+            _ => self.stop_native(i),
+        }
+        let mut to = mv.to;
+        if let Err(why) = self.place(i, to, migrate) {
+            println!(
+                "supervisor: {name} could not start on the {} rung ({why}); back to the {}",
+                rung::name(to),
+                rung::name(from)
+            );
+            to = from;
+            if let Err(why) = self.place(i, from, migrate) {
+                println!("supervisor: {name} could not be started again: {why}");
+            }
+        }
+        let us = (sys::rdtsc() - mv.t0) * 1000 / self.tsc_khz;
+        let cell = self.cells[i].as_mut()?;
+        cell.rung = to;
+        let e = &mut board().cells[i];
+        e.rung = to;
+        e.moves += 1;
+        self.changed();
+        println!(
+            "supervisor: moved {name} to the {} rung in {us} us, with {len} bytes of state; requests that came \
+             meanwhile waited on its endpoint",
+            rung::name(to)
+        );
+        None
+    }
+
+    /// Starts cell `i` on rung `to` with the state in frame `migrate`.
+    fn place(&mut self, i: usize, to: u64, migrate: u64) -> Result<(), &'static str> {
+        if to != rung::SANDBOX {
+            return self.start_native(i, migrate);
+        }
+        let k = self.cells[i].as_ref().and_then(|c| c.k).ok_or("no instance in the sandbox")?;
+        let host = self.host.as_ref().ok_or("no sandbox")?;
+        // Back to its initial memory, as if it had never run, then the
+        // state it moves in with.
+        self.ckpts[IR_CKPT + i].reset().map_err(|_| "cannot reset its memory")?;
+        let slot = sb::slot(k as u64, abi::MIGRATE_IN).ok_or("bad slot")?;
+        // The slot may still hold the same frame from an earlier move in.
+        let _ = sys::derive(migrate, host.started.table, slot, R | W, 0);
+        crate::sandbox::record(k).state.store(0, Ordering::Release);
+        let (top, arg) = (sb::stack_top(k as u64) - 8, sb::entry_arg(k as u64, sb::START));
+        sys::thread_start(host.started.threads[k], host.started.entry, top, arg).map_err(|_| "thread start")
     }
 }

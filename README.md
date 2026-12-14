@@ -70,6 +70,18 @@ points during `kvtest`, crashes pinger, and crashes ping inside a direct
 call, then checks the shell kept working and measures the crossing cost
 of each rung.
 
+**Phase 5 (placement and passports): done.** Requests carry a passport
+(deadline and trace ID) that follows the work from cell to cell; the
+scheduler runs the earliest deadline first within a priority, and
+`trace COMMAND` in the shell prints every cell one request touched. A
+placement policy cell moves cells between the address-space rung and the
+sandbox while they run, by load and by crashes; the supervisor enforces
+that third-party code stays behind a hardware boundary and cells with
+secrets never share an address space. `cargo xtask placement` promotes
+the key-value cell to the sandbox in the middle of a load test, demotes
+it after two crashes, and checks that its table and every request
+survived both moves. See `spec/cells.md` §6.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -81,7 +93,7 @@ of each rung.
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, x86-64 compiler (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, and the sandbox host |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, the sandbox host and the placement policy |
 | `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
@@ -104,6 +116,7 @@ cargo xtask run           # boot to the shell in QEMU, serial console on stdio (
 cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells, sandbox and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
 cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recovery, crossing costs
+cargo xtask placement     # just the Phase 5 test: live moves between rungs under load
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output

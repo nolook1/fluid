@@ -61,6 +61,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "placement"
+path = "src/bin/placement.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
 test = false
