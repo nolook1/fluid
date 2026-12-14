@@ -1,6 +1,6 @@
 # Substrate interface specification v0
 
-Status: **v0.1, implemented in Phase 1** except where §13 says otherwise.
+Status: **v0.2, implemented through Phase 2** except where §13 says otherwise.
 §13 also lists every place where the implementation narrowed this
 document; where they differ, §13 describes what the code does today.
 
@@ -54,6 +54,10 @@ These follow from the design doc and are the test for every future addition.
 | `Notification` | a word of signal bits, for interrupts and ring-buffer doorbells | retyping `Memory` |
 | `Interrupt` | the right to receive one hardware interrupt line | `InterruptControl` |
 | `InterruptControl` | the right to create `Interrupt` capabilities | boot only |
+| `IoPorts` | a range of x86 I/O ports | boot (all ports the substrate does not keep), or by splitting |
+| `DeviceMemory` | physical address space that is not RAM; makes device `Frame`s | boot only |
+| `IoSpace` | a DMA address space for one PCI device (an IOMMU domain) | retyping `Memory` |
+| `DmaControl` | the right to bind devices to `IoSpace`s | boot only |
 
 The roadmap lists address space, thread, endpoint, memory region and
 interrupt; `Frame`, `CapTable` and `Notification` are added here because
@@ -248,11 +252,35 @@ interrupt_bind(irq: CapIdx, n: CapIdx)        // delivery = signal(n) with the i
 interrupt_ack(irq: CapIdx)                     // unmask the line after the driver handled it
 ```
 
+### 7.7 Devices and DMA
+
+```
+port_in(ports: CapIdx, port: u16, width) -> u32     // port must lie in the capability's range
+port_out(ports: CapIdx, port: u16, width, value)
+ports_split(ports: CapIdx, first, count, dest, dest_index)   // a sub-range, as a child capability
+device_frame(dm: CapIdx, phys, dest, dest_index)    // a Frame over non-RAM; mapped uncached, never executable
+frame_phys(frame: CapIdx) -> phys                   // for DMA where there is no IOMMU
+iospace_bind(io: CapIdx, ctl: CapIdx, bdf: u16)     // needs DmaControl; one device per IoSpace
+iospace_map(io: CapIdx, frame: CapIdx, iova, perms) // perms ⊆ {Read, Write}; RAM frames only
+```
+
+With an IOMMU, translation is on from boot: a device that is not bound to
+an `IoSpace` can reach no memory, and a bound device can reach only frames
+mapped into its `IoSpace`. An I/O mapping is recorded in the frame
+capability exactly like a CPU mapping, so **I4 covers DMA**: `unmap`,
+`delete` and `revoke` of the frame capability remove the mapping and
+invalidate the IOMMU's caches before returning. The substrate refuses
+device frames over RAM, its own APIC registers and the IOMMU's registers
+(I2, I5). Without an IOMMU, `iospace_bind` fails with `NotSupported` and
+DMA is not confined; the supervisor reports this, and under O1 such a
+driver must be treated as trusted.
+
 ## 8. Errors
 
 `InvalidCap`, `InsufficientRights`, `InvalidArgument`, `NotEnoughMemory`,
 `SlotOccupied`, `AlreadyMapped`, `NotMapped`, `WouldViolateWX`,
-`WouldViolateIsolation`, `NoReply`,
+`WouldViolateIsolation`, `NoReply`, `NotSupported` (the hardware a call
+needs is absent),
 `Preempted` (operation made progress; retry to continue).
 
 ## 9. System-call ABI (x86-64)
@@ -267,9 +295,10 @@ registers for the reply. `rcx` and `r11` are clobbered by the instruction.
 
 The first process (the supervisor, Phase 2) receives in its `CapTable`:
 `Memory` capabilities for every `Usable` region (and reclaimed boot memory
-once released), `InterruptControl`, capabilities to its own `Thread`,
-`AddressSpace` and `CapTable`, read-only `Frame`s holding ACPI tables, and
-the boot `BootInfo`-derived description of them. Nothing else exists.
+once released), `InterruptControl`, `IoPorts`, `DeviceMemory`,
+`DmaControl`, capabilities to its own `Thread`, `AddressSpace` and
+`CapTable`, read-only `Frame`s holding ACPI tables, and the boot
+`BootInfo`-derived description of them. Nothing else exists.
 
 ## 11. Size budget
 
@@ -302,24 +331,25 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
   (for example a transaction-boundary marker in the passport) is open until
   Phase 8.
 
-## 13. Implementation status (v0.1, end of Phase 1)
+## 13. Implementation status (v0.2, end of Phase 2)
 
 | Area | Status in code |
 | --- | --- |
-| Objects | `Memory`, `Frame`, `AddressSpace`, `CapTable`, `Thread`, `Endpoint`, `Notification` implemented. `Interrupt` and `InterruptControl` **moved to Phase 2**: delivering a device interrupt to user mode needs IOAPIC routing (ACPI MADT) and device-access capabilities, which arrive with the first driver cells, and could only be tested there. |
-| Object memory | Every object lives in pages retyped from `Memory`; the substrate has no heap. Objects are page-granular. An `AddressSpace` of *n* pages holds its header, PML4 and *n − 2* page-table pages, so a process pays for its own page tables. |
-| Stale references | The substrate stores long-lived references as (address, unique id) and checks them before use, so reused memory is never mistaken for the old object. Dead objects are finalised from a work list, not by recursion. |
+| Objects | All of §3 is implemented. |
+| Object memory | Every object lives in pages retyped from `Memory`. Objects are page-granular. An `AddressSpace` of *n* pages holds its header, PML4 and *n − 2* page-table pages, and an `IoSpace` likewise holds its own I/O page tables, so a process pays for its own tables. Exceptions, both bounded: the IOMMU root table (one page) and one context table per PCI bus with a bound device. |
+| Stale references | Long-lived references are (address, unique id), checked before use. Dead objects are finalised from a work list, not by recursion. |
 | `retype` | `retype(mem, kind, size, dest_table, dest_index)`, one object per call. |
-| `derive` | `derive(src, dest_table, dest_index, rights, badge)` as specified. `Memory` capabilities cannot be derived in v0 (a copy would share the retype watermark); revoking a `Memory` capability destroys everything carved from it and resets it. |
-| `map` / `unmap` | One mapping per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` takes the frame capability (as in seL4) instead of `(space, vaddr)`. Deleting or revoking a frame capability removes its mapping (I4). `protect` is **not yet implemented**; it is needed for copy-on-write checkpoints in Phase 3. |
-| I5, I6 | Enforced: user mappings only below `USER_TOP`; writable+executable is refused. |
-| I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound, and a space with two or more threads refuses such mappings. Only the substrate sets `Trusted`, for init's boot-loaded image. The `Secret` mark is **not yet implemented**. |
-| Threads | `thread_configure(t, space, cspace, fault_ep, prio)`, `thread_start(t, rip, rsp, arg)`, `thread_suspend(t)`. Register read/write calls are not yet implemented. A thread cannot give another thread a priority above its own. 32 priorities, round-robin within a priority, 10 ms time slice. |
-| IPC | `call`, `send`, `recv`, `reply_recv`, `signal`, `wait` implemented. Messages are a label plus four words in registers. The IPC buffer (longer messages), capability transfer and the passport are **not yet implemented**; they are the first IPC work in Phase 2. A notification has at most one waiter. |
-| Shared-memory rings | Working as specified: frames mapped into two address spaces plus a notification doorbell (user test `shared_memory_ring_with_doorbell`). |
-| Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). A reply resumes the thread unchanged. |
-| Extra calls | `DEBUG_PRINT` (serial output), `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` (kind, rights and badge of a slot) are debugging aids, not part of the long-term interface. |
-| Boot state (§10) | init receives its own thread, space and table, one 8 MiB `Memory` block, and frame capabilities for its image and stack. Giving init all free memory and the boot-reclaimable regions is Phase 2 work. |
+| `derive` | As specified. `Memory` and `Interrupt` capabilities cannot be derived in v0; revoking a `Memory` capability destroys everything carved from it and resets it. |
+| `map` / `unmap` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` takes the frame capability. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. `protect` is **not yet implemented** (Phase 3). |
+| I5, I6 | Enforced. |
+| I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. Only the substrate sets `Trusted`, for init's boot-loaded image; cells loaded by the supervisor are untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
+| Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`. Register read/write calls are not yet implemented (Phase 3). 32 priorities, round-robin, 10 ms time slice. |
+| IPC | As §7.4: up to 64 words (4 in registers, the rest in the IPC buffer), up to 4 capabilities (each a `derive` into a receiver-chosen slot; needs `Grant`), and the passport, which is copied from sender to receiver. The rule that a callee may not widen a passport is **not yet checked**; nothing interprets passports yet. Replies carry words and the passport, never capabilities. A notification has at most one waiter. |
+| Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). |
+| Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI is not implemented. |
+| Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
+| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. |
+| Boot state (§10) | init receives its own thread, space and table (64 pages), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
 | Multicore | One CPU (O4 unchanged). |
-| Size (§11) | 2,459 lines counted by `cargo xtask size`, which CI fails above 10,000. |
-| Verification | Kani harnesses for the frame allocator and the derivation tree pass, and are shown to catch a seeded bug (removing the rights check). |
+| Size (§11) | 3,302 lines counted by `cargo xtask size`, which CI fails above 10,000. |
+| Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

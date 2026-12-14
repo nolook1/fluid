@@ -14,38 +14,61 @@ systems or tutorials, and there are no third-party crates.
 **Phase 0 (foundations): done.** UEFI boot in QEMU through our own loader,
 serial console, panic handler, GDB, reproducible builds, CI.
 
-**Phase 1 (minimal substrate): done**, with interrupt objects moved to
-Phase 2 (see `spec/substrate-interface.md` §13). The substrate has its own
-descriptor tables and page tables, a frame allocator, an APIC timer,
-capabilities with derive and revoke, kernel objects carved from
-user-provided memory, system calls, a preemptive round-robin scheduler and
-IPC. The first user process, init, runs the user-mode test suite: a second
-process talks to it through a badged endpoint, cannot use capabilities it
-was not given, and faults when it touches memory it has no capability for.
+**Phase 1 (minimal substrate): done.** Descriptor and page tables, frame
+allocator, APIC timer, capabilities with derive and revoke, kernel objects
+carved from user-provided memory, system calls, a preemptive scheduler and
+IPC, checked from user mode by init's test suite.
+
+**Phase 2 (cells and the address-space rung): done.** fluid boots to a
+shell. Every service is a cell in its own address space, loaded by the
+supervisor (init) from code plus a capability manifest, and holding only
+what its manifest names:
+
+```
+console  ─┐
+          ├── shell ── fs ── virtio-blk ── disk
+net? ─────┤                      (IOMMU)
+display? ─┘
+```
+
+The shell reads and writes files through the file-system cell, which uses
+the virtio block driver cell; data survives a reboot. Interfaces are
+declared once with `rt::interface!`, which generates a trait, an IPC client,
+a server loop and per-operation replay markings for kernel undo. With VT-d
+the substrate confines each driver's DMA to its own I/O space; the block
+driver checks this at boot. Also: a virtio network cell (the shell's `net`
+does an ARP exchange) and a framebuffer cell (the shell's `fb` draws a test
+pattern). Limits and narrowings are in `spec/substrate-interface.md` §13.
 
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
 | `crates/loader` | our UEFI loader with hand-written UEFI bindings |
-| `crates/substrate` | the substrate (privileged code) |
+| `crates/substrate` | the substrate (privileged code), including the VT-d IOMMU driver |
 | `crates/substrate-core` | the substrate's pure data structures (frame bitmap, capability derivation tree) and the system-call ABI; host-tested and model-checked with Kani |
-| `crates/init` | the first user process; for now the user-mode test suite |
-| `xtask` | build / run / test / debug / verify tool, standard library only |
+| `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!` |
+| `crates/interfaces` | Console, Block, Fs, Net and Display interfaces |
+| `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, fs, shell |
+| `crates/init` | the first user process: the supervisor, and the user-mode test suite in test builds |
+| `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
-| `spec/substrate-interface.md` | substrate interface v0.1 and its implementation status |
+| `spec/substrate-interface.md` | substrate interface v0.2 and its implementation status |
+| `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format |
 
 ## Requirements
 
 - Rust via rustup (the exact toolchain is pinned in `rust-toolchain.toml`)
-- `qemu-system-x86_64` and OVMF (`apt install qemu-system-x86 ovmf`)
+- `qemu-system-x86_64` (8.2 or later, with `intel-iommu`) and OVMF (`apt install qemu-system-x86 ovmf`)
 - `gdb` for debugging
 - optional: Kani for `cargo xtask verify`
 
 ## Commands
 
 ```sh
-cargo xtask run           # boot in QEMU, serial console on stdio (quit: Ctrl-A X)
-cargo xtask test          # host unit tests + in-kernel tests + panic-path test
+cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X)
+cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells test
+cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output
 cargo xtask size          # substrate line count against the 10,000-line budget
