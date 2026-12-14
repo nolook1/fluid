@@ -476,6 +476,10 @@ pub fn start(
         sys::derive(fault_ep, me, fault, W, sb::fault_badge(host_id, k64)).map_err(e)?;
         sys::thread_configure(thread, space, table, fault, sup::CELL_PRIORITY).map_err(|_| "thread configure")?;
         sys::set_ipc_buffer(thread, ipc).map_err(e)?;
+        // The substrate keeps the cells' system calls inside their
+        // windows. Every host thread gets every window: a thread runs
+        // other cells' code in direct calls.
+        sys::thread_window(thread, sb::SLOT_BASE, sb::WINDOW, sb::MAX_INSTANCES).map_err(e)?;
         threads[k] = thread;
         rt::println!(
             "supervisor: {} has {} KiB of code in the sandbox",

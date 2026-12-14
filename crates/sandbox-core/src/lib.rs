@@ -131,7 +131,7 @@ pub fn translate(rules: [Arg; 6], a: [u64; 6], slot: impl Fn(u64) -> Option<u64>
 /// starting at host slot `base`: slot 0 (the null slot) and anything at
 /// or past `size` are outside.
 pub const fn window_slot(base: u64, size: u64, k: u64, s: u64) -> Option<u64> {
-    if s >= 1 && s < size { Some(base + k * size + s) } else { None }
+    substrate_core::abi::window_slot(base + k * size, size, s)
 }
 
 /// The offset of `len` bytes at `addr` in a memory of `size` bytes, if

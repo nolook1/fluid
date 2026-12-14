@@ -1160,6 +1160,7 @@ fn sandbox_test() -> Result {
         "supervisor: started cell kv (badge 5) in the sandbox",
         "supervisor: started cell pinger (badge 8) in the sandbox",
         "in the sandbox (console,kv,ping,pinger,shell)",
+        "sandbox: the substrate keeps each cell's slots inside its own window (checked)",
         "direct calls,",
         "readme.txt  85 bytes",
         "Welcome to fluid.",

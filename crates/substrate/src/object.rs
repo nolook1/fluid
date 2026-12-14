@@ -210,6 +210,13 @@ pub struct Tcb {
     /// The energy budget left and the flags of the request the last reply
     /// to this thread answered (Phase 10; `TSC_KHZ` with 2 reads them).
     pub last_reply: (u64, u64),
+    /// The thread's slot windows, `(first, size, count)`
+    /// (`THREAD_WINDOW`), and the window of its current system call plus
+    /// one (0 for none): then every slot it names, sends from or receives
+    /// into is in that window. It stays set while the call blocks, so a
+    /// message delivered later lands in the window too.
+    pub window: (u64, u64, u64),
+    pub windowed: u64,
 }
 
 /// Slot reference of a thread's embedded IPC-buffer slot.
@@ -374,7 +381,7 @@ pub fn reap() {
 /// and rights.
 pub fn lookup(tcb: u64, index: u64, kind: Option<ObjType>, rights: Rights) -> Result<(SlotRef, Cap), Error> {
     let table = cspace_of(tcb).ok_or(Error::InvalidCap)?;
-    let r = slot_ref(table, index).ok_or(Error::InvalidCap)?;
+    let r = slot_ref(table, own_slot(tcb, index).ok_or(Error::InvalidCap)?).ok_or(Error::InvalidCap)?;
     let cap = read_cap(r).ok_or(Error::InvalidCap)?;
     if kind.is_some_and(|k| k != cap.kind) {
         return Err(Error::InvalidCap);
@@ -383,6 +390,17 @@ pub fn lookup(tcb: u64, index: u64, kind: Option<ObjType>, rights: Rights) -> Re
         return Err(Error::InsufficientRights);
     }
     Ok((r, cap))
+}
+
+/// The table slot that slot `index` of thread `tcb` names: itself, or in
+/// a windowed system call the slot of the thread's window (`None` outside).
+pub fn own_slot(tcb: u64, index: u64) -> Option<u64> {
+    // SAFETY: `tcb` is a live thread.
+    let t = unsafe { &*ptr::<Tcb>(tcb) };
+    match t.windowed {
+        0 => Some(index),
+        k => substrate_core::abi::thread_window_slot(t.window, k - 1, index),
+    }
 }
 
 pub fn cspace_of(tcb: u64) -> Option<u64> {
