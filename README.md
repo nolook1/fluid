@@ -100,6 +100,7 @@ survived both moves. See `spec/cells.md` §6.
 | `spec/substrate-interface.md` | substrate interface v0.4 and its implementation status |
 | `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format, kernel undo, placement and the sandbox rung |
 | `spec/ir.md` | the cell IR, its compiler and the rustc backend |
+| `docs/real-hardware.md` | booting fluid from a USB stick on real hardware (first target: a 2017 MacBook Pro) |
 
 ## Requirements
 
