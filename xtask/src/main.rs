@@ -362,12 +362,14 @@ fn undo_test() -> Result {
     let esp = build(&Build::new(true, &["qemu-exit", "cells/inject-faults"]))?;
     let image = root().join("target").join("undo-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
-    let (code, out) = shell_session(&esp, &image, &["stress 40", "stress 40", "cat readme.txt", "halt"], None, true)?;
+    let (code, out) =
+        shell_session(&esp, &image, &["stress 40", "kvtest 150", "stress 40", "cat readme.txt", "halt"], None, true)?;
     if code != QEMU_SUCCESS {
         return Err(format!("undo test: exited with status {code}"));
     }
     let clean = out.matches("files written, read back and removed; all correct").count();
-    if clean != 2 || out.contains("FAILURES") || !out.contains("Welcome to fluid.") {
+    let kv_ok = out.contains("kvtest: 150 keys stored, updated and checked; all correct");
+    if clean != 2 || !kv_ok || out.contains("FAILURES") || !out.contains("Welcome to fluid.") {
         return Err("undo test: the shell saw a failure".into());
     }
     let mut times: Vec<u64> = out
@@ -384,6 +386,23 @@ fn undo_test() -> Result {
     }
     times.sort_unstable();
     let median = times[times.len() / 2];
+    let mut rollbacks: Vec<u64> = out
+        .lines()
+        .filter_map(|l| l.split("kv rolled back to its last checkpoint in ").nth(1))
+        .filter_map(|r| r.split(' ').next()?.parse().ok())
+        .collect();
+    if rollbacks.len() < 5 {
+        return Err(format!("undo test: only {} key-value rollbacks", rollbacks.len()));
+    }
+    rollbacks.sort_unstable();
+    eprintln!(
+        "xtask: undo test: {} key-value cell crashes rolled back to a copy-on-write checkpoint; \
+         rollback min {} us, median {} us, max {} us",
+        rollbacks.len(),
+        rollbacks[0],
+        rollbacks[rollbacks.len() / 2],
+        rollbacks[rollbacks.len() - 1]
+    );
     eprintln!(
         "xtask: undo test passed: {crashes} driver crashes, no failure seen by the shell; {} recoveries \
          (crash to ready, including crashes during restart) min {} us, median {median} us, max {} us \
@@ -459,12 +478,12 @@ fn cells_test() -> Result {
         Ok(())
     };
     let shot = Screenshot { after: "fb: drew the test pattern", file: root().join("target").join("cells-test.ppm") };
-    let script = ["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "net", "fb", "halt"];
+    let script = ["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "net", "fb", "kvtest 150", "halt"];
     let (code, out) = shell_session(&esp, &image, &script, Some(&shot), false)?;
     expect(
         &out,
         &[
-            "supervisor: 6 cells running",
+            "supervisor: 7 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -473,6 +492,7 @@ fn cells_test() -> Result {
             "wrote 11 bytes to note.txt",
             "fluid> cat note.txt\nhello fluid\n",
             "nothing: not found",
+            "kvtest: 150 keys stored, updated and checked; all correct",
         ],
     )?;
     if code != QEMU_SUCCESS {

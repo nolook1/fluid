@@ -6,20 +6,28 @@
 
 /// The endpoint this cell serves, if its manifest says `provides=`.
 pub const SERVE: u64 = 1;
-/// Endpoints of the services listed in `uses=`, in order (up to 4). They
+/// Endpoints of the services listed in `uses=`, in order (up to
+/// [`MAX_USES`]). They
 /// carry the Grant right, so the cell can `attach` frames to them.
 pub const USES: u64 = 2;
+pub const MAX_USES: u64 = 8;
 /// Send-only endpoint to the supervisor (badged with the cell's id). The
 /// server loop sends [`READY`] on it before waiting for its first
 /// request, which is how the supervisor times recovery.
-pub const SUPERVISOR: u64 = 6;
+pub const SUPERVISOR: u64 = 15;
 pub const READY: u64 = 0x2ead;
+/// Present only in cells whose manifest says `checkpoint=yes`: the server
+/// loop calls [`COMMIT`] on it after each request, before replying. The
+/// supervisor then makes the cell's current memory and registers its
+/// checkpoint (copy-on-write, see `crates/init/src/supervisor.rs`).
+pub const CHECKPOINT: u64 = 16;
+pub const COMMIT: u64 = 0xc0aa17;
 /// I/O ports for the device the cell drives (`ports=` or `pci=`).
-pub const PORTS: u64 = 8;
+pub const PORTS: u64 = 10;
 /// The device's interrupt (`irq=`), and a notification for the cell to
 /// bind it to.
-pub const IRQ: u64 = 9;
-pub const IRQ_NOTE: u64 = 10;
+pub const IRQ: u64 = 11;
+pub const IRQ_NOTE: u64 = 12;
 /// The cell's own address space, so a server can map frames its clients
 /// attach. A cell has exactly one thread, so it may map them anywhere
 /// (spec I7).
@@ -28,7 +36,7 @@ pub const SELF_SPACE: u64 = 13;
 /// the machine has an IOMMU. See [`dma_address`].
 pub const IOSPACE: u64 = 14;
 /// First slot for capabilities the cell receives.
-pub const FIRST_FREE: u64 = 16;
+pub const FIRST_FREE: u64 = 20;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;

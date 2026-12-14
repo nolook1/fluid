@@ -1,6 +1,6 @@
 # Substrate interface specification v0
 
-Status: **v0.2, implemented through Phase 2** except where §13 says otherwise.
+Status: **v0.3, implemented through Phase 3** except where §13 says otherwise.
 §13 also lists every place where the implementation narrowed this
 document; where they differ, §13 describes what the code does today.
 
@@ -226,7 +226,11 @@ but not interpreted, so that adding deadline scheduling later is not an ABI
 break. *Open: O3.*
 
 `call` creates a one-shot reply right held by the callee. Using it twice, or
-after the caller was destroyed, returns `NoReply`.
+after the caller was destroyed, returns `NoReply`. Conversely, if the callee
+is destroyed while it holds the reply right, or its supervisor calls
+`thread_abandon_reply` on it, the caller's `call` returns `NoReply`: the
+request was not answered and may or may not have taken effect. This is
+the signal the IDL client stub uses to replay or fail a request.
 
 ### 7.5 Faults and kernel undo
 
@@ -237,8 +241,9 @@ bounds check in a sandbox-rung cell), the substrate:
 2. sends a fault message (fault kind, faulting address, instruction pointer,
    the passport of the request in flight) to the thread's fault endpoint;
 3. does nothing else. Rollback, replay and demotion are the supervisor's job,
-   using `protect` (copy-on-write checkpoints), `thread_write_registers` and
-   `map`/`unmap`.
+   using `protect` (copy-on-write checkpoints), `thread_read_registers` /
+   `thread_write_registers`, `thread_abandon_reply` and `revoke` (restart).
+   See `spec/cells.md` §4 for how the Phase 3 supervisor uses them.
 
 If the thread has no fault endpoint, it stays `Faulted` forever; the system
 continues. A fault in the substrate itself is a substrate bug and halts the
@@ -331,7 +336,7 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
   (for example a transaction-boundary marker in the passport) is open until
   Phase 8.
 
-## 13. Implementation status (v0.2, end of Phase 2)
+## 13. Implementation status (v0.3, end of Phase 3)
 
 | Area | Status in code |
 | --- | --- |
@@ -340,16 +345,16 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | Stale references | Long-lived references are (address, unique id), checked before use. Dead objects are finalised from a work list, not by recursion. |
 | `retype` | `retype(mem, kind, size, dest_table, dest_index)`, one object per call. |
 | `derive` | As specified. `Memory` and `Interrupt` capabilities cannot be derived in v0; revoking a `Memory` capability destroys everything carved from it and resets it. |
-| `map` / `unmap` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` takes the frame capability. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. `protect` is **not yet implemented** (Phase 3). |
+| `map` / `unmap` / `protect` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` and `protect(frame, perms)` take the frame capability instead of `(space, vaddr)`. `protect` switches a data mapping between read-only and read-write only; code and I/O mappings cannot be changed. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. |
 | I5, I6 | Enforced. |
 | I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. Only the substrate sets `Trusted`, for init's boot-loaded image; cells loaded by the supervisor are untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
-| Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`. Register read/write calls are not yet implemented (Phase 3). 32 priorities, round-robin, 10 ms time slice. |
+| Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`, `thread_read_registers` / `thread_write_registers` (general registers, rip, rsp and the status flags, through the caller's IPC buffer; segments and IF/IOPL cannot be changed), `thread_abandon_reply`. 32 priorities, round-robin, 10 ms time slice. |
 | IPC | As §7.4: up to 64 words (4 in registers, the rest in the IPC buffer), up to 4 capabilities (each a `derive` into a receiver-chosen slot; needs `Grant`), and the passport, which is copied from sender to receiver. The rule that a callee may not widen a passport is **not yet checked**; nothing interprets passports yet. Replies carry words and the passport, never capabilities. A notification has at most one waiter. |
 | Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). |
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI is not implemented. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
-| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. |
+| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. |
 | Boot state (§10) | init receives its own thread, space and table (64 pages), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
 | Multicore | One CPU (O4 unchanged). |
-| Size (§11) | 3,302 lines counted by `cargo xtask size`, which CI fails above 10,000. |
+| Size (§11) | 3,405 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

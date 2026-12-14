@@ -16,16 +16,18 @@
 //! enumeration covers bus 0 only.
 
 use crate::Slots;
+use crate::checkpoint::Checkpoint;
 use boot_abi::elf::Elf;
 use rt::cell as abi;
 use rt::sys::{self, init_slots as slots, kind, label, perm};
 use rt::{ipc, println};
 
-const CELLS: [&[u8]; 6] = [
+const CELLS: [&[u8]; 7] = [
     include_bytes!(env!("FLUID_CELL_CONSOLE")),
     include_bytes!(env!("FLUID_CELL_VIRTIO_BLK")),
     include_bytes!(env!("FLUID_CELL_VIRTIO_NET")),
     include_bytes!(env!("FLUID_CELL_FRAMEBUFFER")),
+    include_bytes!(env!("FLUID_CELL_KV")),
     include_bytes!(env!("FLUID_CELL_FS")),
     include_bytes!(env!("FLUID_CELL_SHELL")),
 ];
@@ -53,6 +55,7 @@ struct Manifest<'a> {
     irq: Option<u64>,
     pci: Option<(u32, u32)>,
     heap: u64,
+    checkpoint: bool,
 }
 
 fn number(s: &str) -> Result<u64, &'static str> {
@@ -82,6 +85,7 @@ fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
                 m.pci = Some((hex(ven)?, hex(dev)?));
             }
             "heap" => m.heap = number(v)?,
+            "checkpoint" => m.checkpoint = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -241,13 +245,17 @@ fn start(
     fault_ep: u64,
     services: &[Option<Service>],
     s: &mut Slots,
-) -> Result<&'static str, &'static str> {
+    ckpt: &mut Checkpoint,
+) -> Result<(&'static str, u64), &'static str> {
     let elf = Elf::parse(image).map_err(|_| "not a valid ELF executable")?;
     let m = parse(manifest(&elf)?)?;
     let me = slots::SELF_CAP_TABLE;
     let e = |_| "out of memory or slots";
 
     let (table, space, thread) = (s.take(), s.take(), s.take());
+    // Writable pages (frame slot, address), for checkpoints.
+    let mut writable = [(0u64, 0u64); crate::checkpoint::MAX_PAGES + 16];
+    let mut nw = 0;
     sys::retype(mem, kind::CAP_TABLE, TABLE_PAGES, me, table).map_err(e)?;
     sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
     sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
@@ -280,6 +288,10 @@ fn start(
                 sys::unmap(f).map_err(e)?;
             }
             sys::map(space, f, page, perms).map_err(|_| "cannot map image page")?;
+            if seg.writable() && nw < writable.len() {
+                writable[nw] = (f, page);
+                nw += 1;
+            }
         }
     }
 
@@ -287,7 +299,12 @@ fn start(
     for i in 0..STACK_PAGES {
         let f = s.take();
         sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
-        sys::map(space, f, STACK_TOP - (STACK_PAGES - i) * PAGE, perm::READ | perm::WRITE).map_err(e)?;
+        let v = STACK_TOP - (STACK_PAGES - i) * PAGE;
+        sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        if nw < writable.len() {
+            writable[nw] = (f, v);
+            nw += 1;
+        }
     }
     let ipc_buffer = s.take();
     sys::retype(mem, kind::FRAME, 1, me, ipc_buffer).map_err(e)?;
@@ -298,6 +315,24 @@ fn start(
         sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
         sys::map(space, f, abi::heap(i), perm::READ | perm::WRITE).map_err(e)?;
         sys::derive(f, table, abi::HEAP_FRAMES + i, R | W, 0).map_err(e)?;
+        if nw < writable.len() {
+            writable[nw] = (f, abi::heap(i));
+            nw += 1;
+        }
+    }
+    ckpt.clear();
+    if m.checkpoint {
+        // The supervisor's own view of each writable page, and a shadow.
+        for (k, &(f, v)) in writable[..nw].iter().enumerate() {
+            let (view, shadow) = (s.take(), s.take());
+            let at = CHECKPOINT_BASE + id * CHECKPOINT_WINDOW + k as u64 * 2 * PAGE;
+            sys::derive(f, me, view, R | W, 0).map_err(e)?;
+            sys::map(slots::SELF_SPACE, view, at, perm::READ | perm::WRITE).map_err(e)?;
+            sys::retype(mem, kind::FRAME, 1, me, shadow).map_err(e)?;
+            sys::map(slots::SELF_SPACE, shadow, at + PAGE, perm::READ | perm::WRITE).map_err(e)?;
+            ckpt.add(f, v, at, at + PAGE)?;
+        }
+        sys::derive(fault_ep, table, abi::CHECKPOINT, W, id).map_err(e)?;
     }
     sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
 
@@ -308,8 +343,8 @@ fn start(
     }
     sys::derive(fault_ep, table, abi::SUPERVISOR, W, id).map_err(e)?;
     for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
-        if i >= 4 {
-            return Err("a cell may use at most 4 services");
+        if i as u64 >= abi::MAX_USES {
+            return Err("a cell uses too many services");
         }
         // `name?` is optional: the slot stays empty if nobody provides it.
         let (want, optional) = match want.strip_suffix('?') {
@@ -349,7 +384,7 @@ fn start(
         Some(false) => println!("supervisor: {}: no IOMMU for its device; DMA is NOT confined", m.name),
         None => {}
     }
-    Ok(m.name)
+    Ok((m.name, thread))
 }
 
 /// Creates the endpoint for the service a cell provides, from init's own
@@ -363,6 +398,10 @@ fn register_service(image: &'static [u8], services: &mut [Option<Service>], s: &
     *free = Some(Service { name, endpoint: ep });
     Ok(())
 }
+
+/// Where the supervisor maps checkpointed cells' pages and shadows.
+const CHECKPOINT_BASE: u64 = 0x4000_0000;
+const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 
 /// Pages of memory each cell's objects are carved from.
 const CELL_PAGES: u64 = 192;
@@ -379,6 +418,7 @@ struct Cell {
     restarts: u32,
     /// TSC when the cell last crashed, until it reports ready again.
     crashed_at: u64,
+    thread: u64,
 }
 
 pub fn run(s: &mut Slots) -> ! {
@@ -386,6 +426,7 @@ pub fn run(s: &mut Slots) -> ! {
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, fault_ep).expect("fault endpoint");
     let mut services: [Option<Service>; 8] = Default::default();
     let mut cells: [Option<Cell>; 8] = Default::default();
+    let mut ckpts: [Checkpoint; 8] = [const { Checkpoint::new() }; 8];
     for (i, image) in CELLS.iter().enumerate() {
         if image.is_empty() {
             continue;
@@ -401,10 +442,11 @@ pub fn run(s: &mut Slots) -> ! {
             continue;
         }
         let first_slot = s.0;
-        match start(image, id, mem, fault_ep, &services, s) {
-            Ok(name) => {
+        match start(image, id, mem, fault_ep, &services, s, &mut ckpts[i]) {
+            Ok((name, thread)) => {
                 println!("supervisor: started cell {name} (badge {id})");
-                cells[i] = Some(Cell { name, image, mem, first_slot, end_slot: s.0, restarts: 0, crashed_at: 0 });
+                cells[i] =
+                    Some(Cell { name, image, mem, first_slot, end_slot: s.0, restarts: 0, crashed_at: 0, thread });
             }
             Err(why) => println!("supervisor: cell {i} not started: {why}"),
         }
@@ -412,9 +454,26 @@ pub fn run(s: &mut Slots) -> ! {
     let n = cells.iter().flatten().count();
     println!("supervisor: {n} cells running, each in its own address space");
     let tsc_khz = sys::tsc_khz().max(1);
+    let mut reply = false;
     loop {
-        let Ok(m) = ipc::recv(fault_ep, &[]) else { continue };
-        let Some(cell) = cells.get_mut((m.badge as usize).wrapping_sub(1)).and_then(|c| c.as_mut()) else { continue };
+        let next = if reply { ipc::reply_recv(fault_ep, 0, &[], &[]) } else { ipc::recv(fault_ep, &[]) };
+        reply = false;
+        let Ok(m) = next else { continue };
+        let index = (m.badge as usize).wrapping_sub(1);
+        let Some(cell) = cells.get_mut(index).and_then(|c| c.as_mut()) else { continue };
+        let ckpt = &mut ckpts[index];
+        if m.label == abi::COMMIT {
+            if let Err(err) = ckpt.commit(cell.thread) {
+                println!("supervisor: {}: checkpoint failed: {err:?}", cell.name);
+            }
+            reply = true;
+            continue;
+        }
+        let write_fault = m.label == label::FAULT | 14 && m.words[2] & 3 == 3;
+        if write_fault && ckpt.copy_on_write(m.words[0]) {
+            reply = true;
+            continue;
+        }
         if m.label == abi::READY {
             if cell.crashed_at != 0 {
                 let us = (sys::rdtsc() - cell.crashed_at) * 1000 / tsc_khz;
@@ -434,11 +493,20 @@ pub fn run(s: &mut Slots) -> ! {
             m.words[0],
             m.words[1]
         );
+        if let Some(pages) = ckpt.rollback(cell.thread) {
+            let us = (sys::rdtsc() - t0) * 1000 / tsc_khz;
+            println!(
+                "supervisor: {} rolled back to its last checkpoint in {us} us ({pages} pages restored, rollback {})",
+                cell.name, ckpt.rollbacks
+            );
+            reply = true;
+            continue;
+        }
         if cell.restarts >= MAX_RESTARTS {
             println!("supervisor: {} restarted too often; leaving it stopped", cell.name);
             continue;
         }
-        restart(cell, m.badge, fault_ep, &services);
+        restart(cell, m.badge, fault_ep, &services, ckpt);
         // A crash before the restarted cell was ready extends the same
         // recovery, so it is timed from the first crash.
         if cell.crashed_at == 0 {
@@ -452,14 +520,15 @@ pub fn run(s: &mut Slots) -> ! {
 /// destroys its thread, which fails the request it was serving with
 /// `NoReply`; the client's stub then replays or fails the request by its
 /// IDL marking.
-fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>]) {
+fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>], ckpt: &mut Checkpoint) {
     cell.restarts += 1;
     let _ = sys::revoke(cell.mem);
     for slot in cell.first_slot..cell.end_slot {
         let _ = sys::delete(slot); // device frames and the fault badge copy
     }
     let mut s = Slots(cell.first_slot);
-    if let Err(why) = start(cell.image, id, cell.mem, fault_ep, services, &mut s) {
-        println!("supervisor: {} could not be restarted: {why}", cell.name);
+    match start(cell.image, id, cell.mem, fault_ep, services, &mut s, ckpt) {
+        Ok((_, thread)) => cell.thread = thread,
+        Err(why) => println!("supervisor: {} could not be restarted: {why}", cell.name),
     }
 }

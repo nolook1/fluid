@@ -15,10 +15,11 @@ pub fn maybe_crash(point: &str, rate: u64) {
     {
         use core::sync::atomic::{AtomicU64, Ordering};
         static STATE: AtomicU64 = AtomicU64::new(0);
-        let mut x = STATE.load(Ordering::Relaxed);
-        if x == 0 {
-            x = rt::sys::rdtsc() | 1;
-        }
+        // The clock is mixed in on every draw: the state below lives in
+        // the cell's memory, which a checkpoint rollback restores, and a
+        // replayed request must not crash again just because the
+        // generator repeated itself.
+        let mut x = STATE.load(Ordering::Relaxed) ^ rt::sys::rdtsc() | 1;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;

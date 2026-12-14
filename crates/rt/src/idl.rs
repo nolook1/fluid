@@ -149,6 +149,13 @@ pub fn serve(
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
 ) -> ! {
     let mut slot = first_cap_slot;
+    let checkpointed = crate::sys::identify(crate::cell::CHECKPOINT).is_ok();
+    let commit = || {
+        if checkpointed {
+            let _ = crate::sys::call(crate::cell::CHECKPOINT, crate::cell::COMMIT, [0; 4]);
+        }
+    };
+    commit();
     let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::cell::READY, [0; 4]);
     let mut next = ipc::recv(ep, &[slot]);
     loop {
@@ -173,6 +180,9 @@ pub fn serve(
             Ok(v) => (OK, v),
             Err(e) => (ERR, e),
         };
+        // The request is complete: this state is the new checkpoint. A
+        // crash in the next request rolls back to here.
+        commit();
         next = ipc::reply_recv(ep, label, &[value], &[slot]);
     }
 }

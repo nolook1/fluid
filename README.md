@@ -40,6 +40,15 @@ driver checks this at boot. Also: a virtio network cell (the shell's `net`
 does an ARP exchange) and a framebuffer cell (the shell's `fb` draws a test
 pattern). Limits and narrowings are in `spec/substrate-interface.md` §13.
 
+**Phase 3 (kernel undo v1): done**, without the outbox. A crashed cell is
+restarted from its image behind the same endpoint, or, if it keeps state
+in memory, rolled back to a copy-on-write checkpoint taken after its last
+request. Requests in flight are replayed or cleanly failed by their IDL
+marking. `cargo xtask undo` crashes the block driver at random points
+during file I/O (and an in-memory key-value cell between two related
+updates) and checks that the shell never sees a failure; it reports the
+recovery times. See `spec/cells.md` §4.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -47,14 +56,14 @@ pattern). Limits and narrowings are in `spec/substrate-interface.md` §13.
 | `crates/substrate` | the substrate (privileged code), including the VT-d IOMMU driver |
 | `crates/substrate-core` | the substrate's pure data structures (frame bitmap, capability derivation tree) and the system-call ABI; host-tested and model-checked with Kani |
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!` |
-| `crates/interfaces` | Console, Block, Fs, Net and Display interfaces |
+| `crates/interfaces` | Console, Block, Fs, Net, Display and Kv interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, fs, shell |
-| `crates/init` | the first user process: the supervisor, and the user-mode test suite in test builds |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, shell |
+| `crates/init` | the first user process: the supervisor (loading, restart, checkpoints), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
-| `spec/substrate-interface.md` | substrate interface v0.2 and its implementation status |
-| `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format |
+| `spec/substrate-interface.md` | substrate interface v0.3 and its implementation status |
+| `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format, kernel undo |
 
 ## Requirements
 
@@ -67,8 +76,9 @@ pattern). Limits and narrowings are in `spec/substrate-interface.md` §13.
 
 ```sh
 cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X)
-cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells test
+cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
+cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output
 cargo xtask size          # substrate line count against the 10,000-line budget

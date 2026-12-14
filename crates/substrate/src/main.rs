@@ -59,7 +59,7 @@ pub unsafe extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 // Kept out of line so debuggers can stop at it (`cargo xtask gdb`).
 #[inline(never)]
 fn kmain(info: &BootInfo) -> ! {
-    kprintln!("fluid substrate {} (phase 2)", env!("CARGO_PKG_VERSION"));
+    kprintln!("fluid substrate {} (phase 3)", env!("CARGO_PKG_VERSION"));
     print_memory_summary(info);
     mm::frames::init(info);
     let madt = acpi::madt(info);

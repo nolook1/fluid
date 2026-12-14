@@ -9,6 +9,7 @@
 #![no_std]
 #![no_main]
 
+mod checkpoint;
 mod supervisor;
 mod tests;
 

@@ -192,6 +192,32 @@ pub fn iospace_map(space: u64, frame: u64, iova: u64, perms: u64) -> Result<(), 
     check(raw(sys::IOSPACE_MAP, [space, frame, iova, perms, 0, 0]).0)
 }
 
+/// Changes a data mapping of `frame` between read-only and read-write.
+pub fn protect(frame: u64, perms: u64) -> Result<(), Error> {
+    check(raw(sys::PROTECT, [frame, perms, 0, 0, 0, 0]).0)
+}
+
+/// Registers of a stopped thread, in the order rax rbx rcx rdx rsi rdi rbp
+/// r8–r15 rip rsp rflags.
+pub type Registers = [u64; 18];
+
+pub fn thread_read_registers(t: u64) -> Result<Registers, Error> {
+    check(raw(sys::THREAD_READ_REGISTERS, [t, 0, 0, 0, 0, 0]).0)?;
+    let b = crate::ipc::buffer();
+    Ok(core::array::from_fn(|i| b.words[i]))
+}
+
+pub fn thread_write_registers(t: u64, r: &Registers) -> Result<(), Error> {
+    crate::ipc::buffer().words[..18].copy_from_slice(r);
+    check(raw(sys::THREAD_WRITE_REGISTERS, [t, 0, 0, 0, 0, 0]).0)
+}
+
+/// Fails the request thread `t` is serving with `NoReply` (its client's
+/// stub then replays or fails it).
+pub fn thread_abandon_reply(t: u64) -> Result<(), Error> {
+    check(raw(sys::THREAD_ABANDON_REPLY, [t, 0, 0, 0, 0, 0]).0)
+}
+
 /// Time-stamp counter frequency in kHz, as the substrate calibrated it.
 pub fn tsc_khz() -> u64 {
     raw(sys::TSC_KHZ, [0; 6]).1[0]

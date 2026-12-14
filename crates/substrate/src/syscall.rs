@@ -63,6 +63,12 @@ pub fn dispatch(t: u64) {
             object::lookup(t, a0, Some(ObjType::Frame), Rights::NONE).map(|(_, c)| regs(t).rdi = c.object)
         }
         sys::IRQ_CREATE => irq_create(t, a0, a1, a2, a3, a4),
+        sys::PROTECT => {
+            object::lookup(t, a0, Some(ObjType::Frame), Rights::NONE).and_then(|(_, c)| vspace::protect(c, a1))
+        }
+        sys::THREAD_READ_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, false)),
+        sys::THREAD_WRITE_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, true)),
+        sys::THREAD_ABANDON_REPLY => other_thread(t, a0).map(ipc::abandon_reply),
         sys::TSC_KHZ => {
             regs(t).rdi = crate::apic::tsc_khz();
             Ok(())
@@ -258,6 +264,58 @@ fn thread_start(t: u64, thread: u64, rip: u64, rsp: u64, arg: u64) -> Result<(),
     r.rdi = arg;
     r.rflags = 0x202;
     sched::make_ready(th.object);
+    Ok(())
+}
+
+/// A thread other than the caller, through a capability with Write.
+fn other_thread(t: u64, idx: u64) -> Result<u64, Error> {
+    let (_, th) = object::lookup(t, idx, Some(ObjType::Thread), Rights::WRITE)?;
+    if th.object == t { Err(Error::InvalidArgument) } else { Ok(th.object) }
+}
+
+/// Copies a stopped thread's user registers to or from the caller's IPC
+/// buffer, words 0..19: rax rbx rcx rdx rsi rdi rbp r8–r15 rip rsp rflags.
+/// Writing cannot change privilege: segments are not touched, and only
+/// the status flags, TF and DF are taken from `rflags` (IF stays set,
+/// IOPL stays 0).
+fn thread_registers(t: u64, th: u64, write: bool) -> Result<(), Error> {
+    let buf = object::ipc_buffer(t).ok_or(Error::InvalidArgument)?;
+    let r = regs(th);
+    let fields: [&mut u64; 18] = [
+        &mut r.rax,
+        &mut r.rbx,
+        &mut r.rcx,
+        &mut r.rdx,
+        &mut r.rsi,
+        &mut r.rdi,
+        &mut r.rbp,
+        &mut r.r8,
+        &mut r.r9,
+        &mut r.r10,
+        &mut r.r11,
+        &mut r.r12,
+        &mut r.r13,
+        &mut r.r14,
+        &mut r.r15,
+        &mut r.rip,
+        &mut r.rsp,
+        &mut r.rflags,
+    ];
+    if write {
+        let (rip, rsp) = (buf.words[15], buf.words[16]);
+        if rip >= substrate_core::abi::USER_TOP || rsp >= substrate_core::abi::USER_TOP {
+            return Err(Error::InvalidArgument);
+        }
+        for (i, f) in fields.into_iter().enumerate() {
+            *f = buf.words[i];
+        }
+        // Carry, parity, adjust, zero, sign, trap, direction, overflow; IF on.
+        r.rflags = (r.rflags & 0xdd5) | 0x202;
+    } else {
+        for (i, f) in fields.into_iter().enumerate() {
+            buf.words[i] = *f;
+        }
+    }
     Ok(())
 }
 

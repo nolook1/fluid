@@ -46,6 +46,10 @@ pub mod sys {
     pub const IOSPACE_MAP: u64 = 29;
     /// Returns the time-stamp counter frequency in kHz (in `rdi`).
     pub const TSC_KHZ: u64 = 30;
+    pub const PROTECT: u64 = 31;
+    pub const THREAD_READ_REGISTERS: u64 = 32;
+    pub const THREAD_WRITE_REGISTERS: u64 = 33;
+    pub const THREAD_ABANDON_REPLY: u64 = 34;
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability

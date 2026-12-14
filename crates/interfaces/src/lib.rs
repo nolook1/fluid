@@ -58,6 +58,18 @@ rt::interface! {
     }
 }
 
+rt::interface! {
+    /// An in-memory key-value table.
+    pub trait Kv, client KvClient, serve serve_kv {
+        /// Sets `key` to `value` (re-running it gives the same table).
+        1 Replayable fn put(key, value);
+        2 Idempotent fn get(key);
+        3 Idempotent fn len();
+        /// The sum of all values, kept alongside the table.
+        4 Idempotent fn sum();
+    }
+}
+
 /// File-name area of the shared frame for [`Fs`] calls.
 pub const FS_NAME: u64 = 0;
 /// File-data area of the shared frame for [`Fs`] calls.

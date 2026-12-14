@@ -15,7 +15,7 @@ const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 
 /// Untyped memory given to init (v0: one contiguous block).
 const INIT_MEMORY_PAGES: u64 = 8192; // 32 MiB
-const INIT_STACK_PAGES: u64 = 4;
+const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts.
 const INIT_TABLE_PAGES: u64 = 64;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;

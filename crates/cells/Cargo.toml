@@ -31,6 +31,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "kv"
+path = "src/bin/kv.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "fs"
 path = "src/bin/fs.rs"
 test = false

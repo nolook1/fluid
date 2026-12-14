@@ -6,12 +6,13 @@
 
 use cells::Shared;
 use interfaces::{
-    Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient, Net, NetClient,
+    Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net,
+    NetClient,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs,net?,display?\nheap=3\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?\nheap=3\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -21,6 +22,7 @@ struct Shell {
     fs_buf: Shared,
     net: Option<(NetClient, Shared)>,
     display: DisplayClient,
+    kv: KvClient,
 }
 
 /// QEMU's user-mode network: our address and the gateway's.
@@ -189,6 +191,51 @@ impl Shell {
         }
     }
 
+    /// Puts `n` keys into the key-value cell, then checks every value, the
+    /// count and the running sum.
+    fn kvtest(&mut self, n: u64) {
+        let value = |k: u64| k * k + 7;
+        let mut failures = 0;
+        let before = self.kv.len().unwrap_or(0);
+        let t0 = rt::sys::rdtsc();
+        for k in 0..n {
+            if self.kv.put(1000 + k, value(k)).is_err() {
+                failures += 1;
+            }
+        }
+        let per_put_ns = (rt::sys::rdtsc() - t0) * 1_000_000 / rt::sys::tsc_khz().max(1) / n.max(1);
+        // Overwrite half of them, so updates are covered too.
+        for k in (0..n).step_by(2) {
+            if self.kv.put(1000 + k, value(k) + 1).is_err() {
+                failures += 1;
+            }
+        }
+        let mut sum = 0u64;
+        for k in 0..n {
+            let want = value(k) + u64::from(k % 2 == 0);
+            sum += want;
+            if self.kv.get(1000 + k) != Ok(want) {
+                failures += 1;
+            }
+        }
+        // On a fresh table the running sum must match exactly.
+        let sum_ok = self.kv.sum().is_ok_and(|s| if before == 0 { s == sum } else { s >= sum });
+        if self.kv.len() != Ok(before.max(n)) || !sum_ok {
+            failures += 1;
+        }
+        self.out(b"kvtest: ");
+        self.number(n);
+        if failures == 0 {
+            self.out(b" keys stored, updated and checked; all correct (");
+            self.number(per_put_ns / 1000);
+            self.out(b" us per put)\n");
+        } else {
+            self.out(b" keys: ");
+            self.number(failures);
+            self.out(b" FAILURES\n");
+        }
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -213,7 +260,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -267,6 +314,10 @@ impl Shell {
             }
             b"net" => self.arp(),
             b"fb" => self.fb(),
+            b"kvtest" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.kvtest(n.clamp(1, 200));
+            }
             b"stress" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.stress(n.clamp(1, 60));
@@ -302,7 +353,8 @@ fn main() -> ! {
     let mut net = NetClient::new(USES + 2);
     let net = net.attach(HEAP_FRAMES + 2).ok().map(|_| (net, Shared(heap(2))));
     let display = DisplayClient::new(USES + 3);
-    let mut sh = Shell { con, con_buf: Shared(heap(0)), fs, fs_buf: Shared(heap(1)), net, display };
+    let kv = KvClient::new(USES + 4);
+    let mut sh = Shell { con, con_buf: Shared(heap(0)), fs, fs_buf: Shared(heap(1)), net, display, kv };
     sh.out(b"\nfluid shell. Type help for commands.\n");
     let mut line = [0u8; 256];
     loop {

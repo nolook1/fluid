@@ -127,6 +127,37 @@ pub fn unmap_cap_state(cap: &Cap) {
     }
 }
 
+/// Changes a data mapping between read-only and read-write (spec §7.2
+/// `protect`), for copy-on-write checkpoints. Code mappings and I/O
+/// mappings cannot be changed; rights still bound what is allowed.
+pub fn protect(frame: Cap, perms: u64) -> Result<(), Error> {
+    if frame.aux[2] & 1 == 0 || frame.aux[2] & 4 != 0 {
+        return Err(Error::NotMapped);
+    }
+    if perms != perm::READ && perms != perm::READ | perm::WRITE {
+        return Err(Error::InvalidArgument);
+    }
+    if !frame.rights.contains(Rights((perms & 7) as u8)) {
+        return Err(Error::InsufficientRights);
+    }
+    let space = ObjRef { addr: frame.aux[0], id: frame.aux[1] };
+    let space = space.live(ObjType::AddressSpace).ok_or(Error::NotMapped)?;
+    let vaddr = frame.aux[2] & !(PAGE_SIZE - 1);
+    let e = paging::leaf_entry(&mut Walk, root_of(space), vaddr).ok_or(Error::NotMapped)?;
+    // SAFETY: `e` points into a live page table of this space.
+    unsafe {
+        let v = e.read();
+        if v & flags::NO_EXECUTE == 0 {
+            return Err(Error::InvalidArgument); // code stays as mapped
+        }
+        e.write(if perms & perm::WRITE != 0 { v | flags::WRITABLE } else { v & !flags::WRITABLE });
+    }
+    if crate::arch::read_cr3() == root_of(space) {
+        crate::arch::invlpg(vaddr);
+    }
+    Ok(())
+}
+
 pub fn unmap(frame_slot: SlotRef, frame: Cap) -> Result<(), Error> {
     if frame.aux[2] == 0 {
         return Err(Error::NotMapped);
