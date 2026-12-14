@@ -5,7 +5,8 @@
 //!
 //! * `build [--release]`  build the loader and substrate and lay out an EFI
 //!   system partition under `target/esp/<profile>/`
-//! * `run [--release]`    boot in QEMU with the serial console on stdio
+//! * `run [--release] [--window]` boot in QEMU with the serial console on
+//!   stdio (`--window`: also a display window, for the desktop)
 //! * `gdb [--release]`    boot in QEMU paused, with a GDB stub on :1234,
 //!   and start GDB with the substrate's symbols (`--check`: non-interactive
 //!   smoke test that a breakpoint in the substrate is hit)
@@ -15,6 +16,8 @@
 //!   reproduces on another from its report tuple
 //! * `cache`              Phase 9: the native-code cache, signed by a TPM
 //!   (swtpm) and by the fallback key, with a tampered entry
+//! * `desktop`            Phase 10: the desktop through its launcher and
+//!   input devices, RAM in use and idle wakeups
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
@@ -50,7 +53,7 @@ fn main() -> ExitCode {
     let release = args.iter().any(|a| a == "--release");
     let result = match args.first().map(String::as_str) {
         Some("build") => build(&Build::new(release, &[])).map(|_| ()),
-        Some("run") => run(release),
+        Some("run") => run(release, args.iter().any(|a| a == "--window")),
         Some("gdb") => gdb(release, args.iter().any(|a| a == "--check")),
         Some("test") => test(),
         Some("cells") => cells_test(),
@@ -62,13 +65,14 @@ fn main() -> ExitCode {
         Some("keys") => keys_test(),
         Some("bugreport") => bugreport_test(),
         Some("cache") => cache_test(),
+        Some("desktop") => desktop_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|repro|size|verify|ci> [--release] [--check]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -451,8 +455,13 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
 /// through the IOMMU (`iommu_platform`), which is what the virtio-blk
 /// cell drives.
 fn attach_devices(cmd: &mut Command, image: &Path) {
-    // A Bochs display for the framebuffer cell, instead of the default VGA.
+    // A Bochs display for the compositor cell, instead of the default VGA.
     cmd.args(["-vga", "none", "-device", "bochs-display"]);
+    // A keyboard and a tablet (absolute pointer) for the desktop, virtio
+    // 1.x behind the IOMMU like the other devices, with MSI-X.
+    for dev in ["virtio-keyboard-pci", "virtio-tablet-pci"] {
+        cmd.args(["-device", &format!("{dev},disable-legacy=on,iommu_platform=on")]);
+    }
     // A network card on QEMU's user-mode network (no host setup).
     cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on"]);
     cmd.arg("-drive")
@@ -462,7 +471,7 @@ fn attach_devices(cmd: &mut Command, image: &Path) {
 
 const WELCOME: &[u8] = b"Welcome to fluid. Every program you talk to here is a cell in its own address space.\n";
 
-fn run(release: bool) -> Result {
+fn run(release: bool, window: bool) -> Result {
     let esp = build(&Build::new(release, &[]))?;
     let image = root().join("target").join("disk.img");
     if !image.exists() {
@@ -472,6 +481,11 @@ fn run(release: bool) -> Result {
     eprintln!("xtask: booting; quit with Ctrl-A X");
     let mut cmd = qemu(&esp, false)?;
     cmd.args(["-serial", "mon:stdio"]);
+    if window {
+        // A window for the display, keyboard and tablet (the last
+        // `-display` wins); type `desktop` in the shell to start it.
+        cmd.args(["-display", "default"]);
+    }
     attach_devices(&mut cmd, &image);
     status(&mut cmd, "qemu")
 }
@@ -521,9 +535,13 @@ fn shell_session(
     // ESP path is not: name it after a hash of that path in /tmp.
     let tag = &sha256::hex(esp.to_string_lossy().as_bytes())[..16];
     let monitor = env::temp_dir().join(format!("fluid-{tag}.monitor.sock"));
+    let qmp = env::temp_dir().join(format!("fluid-{tag}.qmp.sock"));
     let _ = fs::remove_file(&monitor);
+    let _ = fs::remove_file(&qmp);
     cmd.args(["-serial", "stdio", "-monitor"])
         .arg(format!("unix:{},server=on,wait=off", monitor.display()))
+        .arg("-qmp")
+        .arg(format!("unix:{},server=on,wait=off", qmp.display()))
         .stdout(Stdio::piped())
         .stdin(Stdio::piped());
     attach_devices(&mut cmd, image);
@@ -544,6 +562,7 @@ fn shell_session(
     let mut printed = 0;
     let mut sent = 0;
     let mut typed = 0;
+    let mut waited = 0;
     let start = Instant::now();
     let code = loop {
         while let Ok(chunk) = rx.try_recv() {
@@ -560,11 +579,43 @@ fn shell_session(
             shot_taken = true;
         }
         // A line `@wait TEXT` sends nothing: the session goes on once TEXT
-        // has appeared in the output.
-        if let Some(w) = lines.get(sent).and_then(|l| l.strip_prefix("@wait ")) {
-            if out.contains(w) {
+        // has appeared in the output (again, after the previous `@wait`).
+        // `@hmp COMMAND` gives QEMU's monitor a command (keys), `@point X
+        // Y` moves the tablet to that pixel of an 800x600 screen and
+        // `@click` presses its left button (both through QMP, since the
+        // human monitor only moves relative mice), `@shot NAME` saves a
+        // screenshot as target/NAME.ppm, and `@sleep MS` pauses.
+        let line = lines.get(sent).copied().unwrap_or("");
+        if let Some(w) = line.strip_prefix("@wait ") {
+            if let Some(i) = out[waited..].find(w) {
+                waited += i + w.len();
                 sent += 1;
             }
+        } else if let Some(c) = line.strip_prefix("@hmp ") {
+            hmp(&monitor, c)?;
+            sent += 1;
+        } else if let Some(xy) = line.strip_prefix("@point ") {
+            let mut v = xy.split(' ').map(|n| n.parse::<u32>().unwrap_or(0));
+            let (x, y) = (v.next().unwrap_or(0) * 0x8000 / 800, v.next().unwrap_or(0) * 0x8000 / 600);
+            input_events(
+                &qmp,
+                &format!(
+                    r#"{{"type":"abs","data":{{"axis":"x","value":{x}}}}},{{"type":"abs","data":{{"axis":"y","value":{y}}}}}"#
+                ),
+            )?;
+            sent += 1;
+        } else if line == "@click" {
+            for down in [true, false] {
+                input_events(&qmp, &format!(r#"{{"type":"btn","data":{{"down":{down},"button":"left"}}}}"#))?;
+                thread::sleep(Duration::from_millis(50));
+            }
+            sent += 1;
+        } else if let Some(n) = line.strip_prefix("@shot ") {
+            screendump(&monitor, &root().join("target").join(format!("{n}.ppm")))?;
+            sent += 1;
+        } else if let Some(ms) = line.strip_prefix("@sleep ") {
+            thread::sleep(Duration::from_millis(ms.parse().unwrap_or(0)));
+            sent += 1;
         } else if sent < lines.len() && prompts(&out) > typed {
             stdin.write_all(format!("{}\r", lines[sent]).as_bytes()).map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())?;
@@ -668,6 +719,139 @@ fn undo_test() -> Result {
     Ok(())
 }
 
+/// Phase 10 "done when": a graphical desktop that idles below 400 MB.
+/// Boots, starts the desktop, opens both apps from the launcher with the
+/// virtio tablet, types into Notes with the virtio keyboard, and reads
+/// the RAM in use and the idle wakeups.
+fn desktop_test() -> Result {
+    eprintln!("xtask: desktop test: compositor, virtio keyboard and tablet, two apps started on demand");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("desktop-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let script = [
+        "desktop",
+        "@wait compositor: desktop started",
+        "@point 160 15",
+        "@click",
+        "@wait notes: window open",
+        "@hmp sendkey shift-h",
+        "@hmp sendkey i",
+        "@hmp sendkey spc",
+        "@hmp sendkey f",
+        "@hmp sendkey l",
+        "@hmp sendkey u",
+        "@hmp sendkey i",
+        "@hmp sendkey d",
+        "@hmp sendkey ret",
+        "@wait notes: line \"Hi fluid\"",
+        "@point 260 15",
+        "@click",
+        "@wait monitor: RAM in use",
+        "@sleep 500",
+        "@shot desktop-test",
+        // Idle: nothing typed or moved for ten seconds.
+        "wakeups",
+        "@sleep 10000",
+        "wakeups",
+        "halt",
+    ];
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("desktop test: exited with status {code}"));
+    }
+    for w in ["virtio-keyboard: ", "virtio-tablet: ", "started cell notes", "started cell monitor"] {
+        if !out.contains(w) {
+            return Err(format!("desktop test: expected {w:?} in the output"));
+        }
+    }
+    let readings: Vec<(u64, u64, u64)> = out
+        .lines()
+        .filter_map(|l| {
+            let r = l.split("wakeups: ").nth(1)?;
+            let n: Vec<u64> = r.split(' ').filter_map(|w| w.parse().ok()).collect();
+            (n.len() == 3).then(|| (n[0], n[1], n[2]))
+        })
+        .collect();
+    let [(t0, w0, ms0), (t1, w1, ms1)] = readings[..] else {
+        return Err("desktop test: no wakeup readings".into());
+    };
+    let secs = (ms1 - ms0) as f64 / 1000.0;
+    let (ticks, woke) = (t1 - t0, w1 - w0);
+    let used = out
+        .split("monitor: RAM in use ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next()?.parse::<u64>().ok())
+        .ok_or("desktop test: no RAM reading")?;
+    // Usable RAM in use leaves out the substrate's image and the boot
+    // memory the substrate never reclaims; count both for the upper bound.
+    let after = |key: &str, unit: &str| -> u64 {
+        out.split(key).nth(1).and_then(|r| r.split(unit).next()?.trim().rsplit(' ').next()?.parse().ok()).unwrap_or(0)
+    };
+    let reclaimable = after("usable, ", " MiB reclaimable") * 1024;
+    let image = after("reclaimable after boot, image ", " KiB");
+    let all = used + reclaimable + image;
+    eprintln!(
+        "xtask: desktop test: with the desktop and both apps open, {} MiB of usable RAM in use; {} MiB counting \
+         the substrate image ({image} KiB) and boot memory not reclaimed ({} MiB) (QEMU, 256 MiB guest)",
+        used / 1024,
+        all / 1024,
+        reclaimable / 1024
+    );
+    eprintln!(
+        "xtask: desktop test: idle for {secs:.1} s: {woke} wakeups ({:.1} per second) and {ticks} timer ticks, \
+         including typing the second reading's command (QEMU TCG)",
+        woke as f64 / secs
+    );
+    if all / 1024 >= 400 {
+        return Err("desktop test: the desktop uses 400 MiB or more".into());
+    }
+    eprintln!("xtask: desktop test passed");
+    Ok(())
+}
+
+/// Gives QEMU's monitor one command and waits for its next prompt.
+fn hmp(monitor: &Path, command: &str) -> Result {
+    use std::os::unix::net::UnixStream;
+    let mut m = UnixStream::connect(monitor).map_err(|e| format!("monitor: {e}"))?;
+    m.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    m.write_all(format!("{command}\n").as_bytes()).map_err(|e| e.to_string())?;
+    // The banner and first prompt, then the command's own prompt.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 512];
+    while seen.windows(6).filter(|w| w == b"(qemu)").count() < 2 {
+        match m.read(&mut buf) {
+            Ok(n @ 1..) => seen.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// Sends input events (QMP `input-send-event`, JSON objects separated by
+/// commas) and waits for QEMU to take them.
+fn input_events(qmp: &Path, events: &str) -> Result {
+    use std::os::unix::net::UnixStream;
+    let mut m = UnixStream::connect(qmp).map_err(|e| format!("qmp: {e}"))?;
+    m.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let cmd = format!(
+        "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{events}]}}}}\n"
+    );
+    m.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    // The greeting, then one reply per command.
+    let mut seen = String::new();
+    let mut buf = [0u8; 512];
+    while seen.matches("\"return\"").count() + seen.matches("\"error\"").count() < 2 {
+        match m.read(&mut buf) {
+            Ok(n @ 1..) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => break,
+        }
+    }
+    if seen.contains("\"error\"") {
+        return Err(format!("qmp: {}", seen.trim()));
+    }
+    Ok(())
+}
+
 /// Asks QEMU's monitor for a screenshot (PPM) and waits until it is written.
 fn screendump(monitor: &Path, file: &Path) -> Result {
     use std::os::unix::net::UnixStream;
@@ -753,7 +937,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 13 cells running",
+            "supervisor: 15 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -773,24 +957,25 @@ fn cells_test() -> Result {
         "xtask: crossing cost per call: address-space rung (IPC between two cells) {native} cycles; \
          the same call inside one native cell {local} cycles"
     );
-    // The framebuffer cell's pattern, as the virtual display shows it:
-    // background, then red, green and blue bars at the shell's positions.
+    // The shell's pattern, as the virtual display shows it (the
+    // compositor before the desktop starts): background, then red, green
+    // and blue bars at the shell's positions.
     let img = Ppm::parse(&read(&shot.file)?).ok_or("cells test: bad screenshot")?;
-    if (img.width, img.height) != (640, 480) {
-        return Err(format!("cells test: display is {}x{}, expected 640x480", img.width, img.height));
+    if (img.width, img.height) != (800, 600) {
+        return Err(format!("cells test: display is {}x{}, expected 800x600", img.width, img.height));
     }
-    let bar = 640 / 4;
-    let expect_px = [(10, 10, [0x10, 0x18, 0x30]), (bar / 4 + bar / 2, 240, [255, 0, 0])];
+    let (bar, mid) = (800 / 4, 300);
+    let expect_px = [(10, 10, [0x10, 0x18, 0x30]), (bar / 4 + bar / 2, mid, [255, 0, 0])];
     let more = [
-        (bar / 4 + (bar + bar / 4) + bar / 2, 240, [0, 255, 0]),
-        (bar / 4 + 2 * (bar + bar / 4) + bar / 2, 240, [0, 0, 255]),
+        (bar / 4 + (bar + bar / 4) + bar / 2, mid, [0, 255, 0]),
+        (bar / 4 + 2 * (bar + bar / 4) + bar / 2, mid, [0, 0, 255]),
     ];
     for (x, y, rgb) in expect_px.iter().chain(more.iter()) {
         if img.rgb(*x, *y) != *rgb {
             return Err(format!("cells test: pixel ({x}, {y}) is {:?}, expected {rgb:?}", img.rgb(*x, *y)));
         }
     }
-    eprintln!("xtask: cells test: screenshot shows the framebuffer cell's test pattern");
+    eprintln!("xtask: cells test: screenshot shows the shell's test pattern");
     eprintln!("xtask: cells test: rebooting with the same disk");
     let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"], None, false)?;
     expect(&out, &["note.txt  11 bytes", "fluid> cat note.txt\nhello fluid\n"])?;
@@ -1619,6 +1804,7 @@ fn test() -> Result {
     keys_test()?;
     bugreport_test()?;
     cache_test()?;
+    desktop_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

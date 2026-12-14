@@ -53,6 +53,19 @@ pub fn dispatch(t: u64) {
             out.rdi = c.kind as u64;
             out.rsi = c.rights.0 as u64;
             out.rdx = c.badge;
+            // Memory: its size and how much has been carved out of it.
+            if c.kind == ObjType::Memory {
+                out.r10 = c.extra;
+                out.r8 = c.aux[0];
+                out.r9 = crate::mm::frames::total() << 32 | crate::mm::frames::free_count();
+            }
+            // An MSI interrupt: what the driver programs into its device.
+            if c.kind == ObjType::Interrupt
+                && let Some(v) = irq::msi_vector(c.object as u32)
+            {
+                out.r10 = crate::apic::msi_address();
+                out.r8 = v;
+            }
         }),
         sys::SET_IPC_BUFFER => set_ipc_buffer(t, a0, a1),
         sys::PORT_IN => ports(t, a0, a1, a2).map(|(p, w)| regs(t).rdi = irq::port_in(p, w)),
@@ -69,6 +82,11 @@ pub fn dispatch(t: u64) {
         sys::THREAD_READ_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, false)),
         sys::THREAD_WRITE_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, true)),
         sys::THREAD_ABANDON_REPLY => other_thread(t, a0).map(ipc::abandon_reply),
+        sys::TSC_KHZ if a0 == 1 => {
+            regs(t).rdi = crate::timer::ticks();
+            regs(t).rsi = crate::timer::wakeups();
+            Ok(())
+        }
         sys::TSC_KHZ => {
             regs(t).rdi = crate::apic::tsc_khz();
             Ok(())
@@ -419,7 +437,8 @@ fn irq_create(t: u64, ctl: u64, line: u64, flags: u64, table: u64, index: u64) -
     if object::read_cap(dst).is_some() {
         return Err(Error::SlotOccupied);
     }
-    let input = irq::claim(line as u32, flags & 1 != 0).ok_or(Error::InvalidArgument)?;
+    let input = if flags & 2 != 0 { irq::claim_msi() } else { irq::claim(line as u32, flags & 1 != 0) }
+        .ok_or(Error::InvalidArgument)?;
     let new = Cap::new(ObjType::Interrupt, input as u64, Rights::ALL);
     cap::insert_child(&mut object::Slots, src, dst, new).map_err(|_| Error::SlotOccupied)
 }

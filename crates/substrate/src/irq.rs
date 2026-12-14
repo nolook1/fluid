@@ -4,6 +4,13 @@
 //! to a notification makes each interrupt a `signal`. The input stays
 //! masked from delivery until the driver acknowledges it, so a level-
 //! triggered device cannot storm the CPU.
+//!
+//! Message-signalled interrupts (Phase 10) use inputs `MAX_GSI..` and the
+//! vectors from `apic::MSI_BASE`. They are edge-triggered and cannot be
+//! masked here (the device's own MSI-X vector control does that); each
+//! one is a `signal`, which coalesces. Without interrupt remapping a
+//! device can write any vector, so an MSI capability confines the
+//! driver's intent, not a malicious device (see `iommu`).
 
 use crate::apic::{self, MAX_GSI};
 use crate::object::{self, ObjRef};
@@ -20,7 +27,8 @@ struct Line {
 }
 
 const FREE: Line = Line { claimed: false, note: ObjRef::NONE, badge: 0 };
-static LINES: SpinLock<[Line; MAX_GSI]> = SpinLock::new([FREE; MAX_GSI]);
+const INPUTS: usize = MAX_GSI + apic::MSI_COUNT;
+static LINES: SpinLock<[Line; INPUTS]> = SpinLock::new([FREE; INPUTS]);
 
 /// The boot memory map, kept to refuse device frames over RAM.
 static MAP: AtomicPtr<MemoryRegion> = AtomicPtr::new(core::ptr::null_mut());
@@ -45,12 +53,30 @@ pub fn claim(line: u32, isa: bool) -> Option<u32> {
     Some(input)
 }
 
+/// Claims a free MSI input. Returns the input; its vector is
+/// [`msi_vector`].
+pub fn claim_msi() -> Option<u32> {
+    let mut lines = LINES.lock();
+    let m = (MAX_GSI..INPUTS).find(|&i| !lines[i].claimed)?;
+    lines[m] = Line { claimed: true, note: ObjRef::NONE, badge: 0 };
+    Some(m as u32)
+}
+
+/// The MSI data word (the vector) for an MSI input, or `None` for an
+/// I/O APIC input.
+pub fn msi_vector(input: u32) -> Option<u64> {
+    let m = (input as usize).checked_sub(MAX_GSI).filter(|&m| m < apic::MSI_COUNT)?;
+    Some(u64::from(apic::MSI_BASE) + m as u64)
+}
+
 /// The capability for `input` was deleted.
 pub fn release(input: u32) {
     if let Some(l) = LINES.lock().get_mut(input as usize) {
         *l = FREE;
     }
-    apic::set_masked(input, true);
+    if (input as usize) < MAX_GSI {
+        apic::set_masked(input, true);
+    }
 }
 
 /// Binds an input to a notification and unmasks it.
@@ -60,11 +86,15 @@ pub fn bind(input: u32, note: ObjRef, badge: u64) {
     l.note = note;
     l.badge = badge;
     drop(lines);
-    apic::set_masked(input, false);
+    if (input as usize) < MAX_GSI {
+        apic::set_masked(input, false);
+    }
 }
 
 pub fn ack(input: u32) {
-    apic::set_masked(input, false);
+    if (input as usize) < MAX_GSI {
+        apic::set_masked(input, false);
+    }
 }
 
 /// Called from the interrupt entry for vectors `IRQ_BASE..IRQ_BASE + 24`.
@@ -73,6 +103,18 @@ pub fn handle(vector: u64) {
     apic::set_masked(input, true);
     apic::eoi();
     let l = LINES.lock().get(input as usize).copied();
+    if let Some(l) = l
+        && let Some(n) = l.note.live(ObjType::Notification)
+    {
+        crate::ipc::signal(n, l.badge);
+    }
+}
+
+/// Called from the interrupt entry for vectors `MSI_BASE..MSI_BASE + MSI_COUNT`.
+pub fn handle_msi(vector: u64) {
+    apic::eoi();
+    let input = MAX_GSI + (vector - u64::from(apic::MSI_BASE)) as usize;
+    let l = LINES.lock().get(input).copied();
     if let Some(l) = l
         && let Some(n) = l.note.live(ObjType::Notification)
     {

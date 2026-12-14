@@ -110,6 +110,8 @@ Work is scheduled by the deadline of the user action that caused it, and idle co
 
 **Idle means near zero.** Cells are event-driven, not threads: an idle cell has no stack and no running thread. Its code pages can be dropped (reloadable from the native-code cache) and its state compressed. Services start on demand, and the UI uses a native toolkit rather than embedded web engines. The target is a graphical desktop idling in roughly 200–400 MB.
 
+Status after Phase 10: the substrate's timer runs only while a thread runs (tickless idle), and nothing in the desktop polls, so an untouched desktop in QEMU took one wakeup and no timer ticks in 10 seconds. Apps start on demand from the launcher. Dropping idle cells' code pages and compressing their state are not built yet.
+
 ## Policy layer: ECS
 
 Everything above the substrate is structured as an entity-component system, giving one uniform model for OS policy and real speedups where the OS manages millions of similar objects.
@@ -355,8 +357,8 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 
 **Substrate and verification**
 - One CPU only (O4). The ECS batch plan is proved but runs serially.
-- Interrupt remapping is off, MSI is not implemented, and AMD-Vi is missing.
-- init does not yet receive all free memory and the ACPI tables. The `Secret` mark (I7) is not implemented.
+- Interrupt remapping is off and AMD-Vi is missing. MSI works since Phase 10 (16 vectors, MSI-X entry 0 per device), but without remapping a device can send any vector it is programmed with.
+- init receives the largest free run of RAM since Phase 10, but not other runs or the ACPI tables, and the 52 MiB of boot memory (QEMU) is never reclaimed. The `Secret` mark (I7) is not implemented.
 - Full proofs of the substrate have not started (Kani harnesses only), and the IR semantics are not mechanised.
 
 ### Phase 9: Optimising compiler and per-machine builds
@@ -385,6 +387,13 @@ Everything known to be open from Phases 3–9, in one place. Items marked **(P10
 - From the optimisation review (2026-12-14), in this order: placement changes deferred away from frame and input deadlines; quarantine of requests that crash a cell deterministically, with capped replays; frames handed over between cells instead of copied (compositor buffers first, then the file system, block and pager paths); lowering a fused group as one unit; bounds checks removed where proven. Dirty-only checkpoints follow once the mixed-state checkpoint bug is fixed.
 
 **Done when:** a graphical desktop idles below 400 MB of RAM.
+
+**Status: done-when met (2026-12-14), in QEMU (TCG) only; the rest of the phase is in progress.**
+
+- **Desktop.** A compositor cell owns the display and draws windows with title bars, a pointer and a top bar with a launcher; windows are raised by clicking and moved by dragging. Two input driver cells (virtio keyboard and tablet, behind the IOMMU) use MSI-X, which the substrate now supports. Two apps, Notes (a text area) and Monitor (RAM in use and cells running), are cells that start on demand when their launcher button is clicked (about 0.6 ms each to start under QEMU). An app's window is its own heap pages, attached to the compositor; the compositor signals the app's notification when it has an event, so an idle app sleeps. The toolkit is about 230 lines: surfaces, a 5×7 font scaled by two, buttons and a text area.
+- **Idle.** The substrate's timer runs only while a thread runs. Test (`cargo xtask desktop`): the launcher is clicked through QMP, text typed with the virtio keyboard and checked, both apps open, then nothing for 10 seconds: 1 wakeup from idle and 0 timer ticks (the wakeup is the serial line delivering the next shell command).
+- **Memory.** With the desktop and both apps open, 33 MiB of usable RAM is in use. Counting the substrate's image (7 MiB) and boot memory the substrate never reclaims (52 MiB), 92 MiB. This is far below the 400 MB target, but the comparison is not like-for-like: there is no font rendering beyond a bitmap font, no images, no GPU, no audio and two tiny apps, and five IR cells sit compiled and dormant in the sandbox. Init now gets the largest free run of RAM (159 MiB of a 256 MiB guest) instead of a fixed 32 MiB.
+- **Not done yet in this phase:** audio; dropping idle cells' code pages; energy budgets in passports; the review items (placement deferred away from input deadlines, capped replays and quarantine, frame handover, lowering a fused group as one unit, proven bounds-check removal). The desktop runs only in QEMU: the MacBook Pro needs the parked USB HID work first.
 
 ### Phase 11: Security hardening
 
@@ -419,6 +428,7 @@ In order of value and dependency: transactional system state, shadow policies, p
 - **Memory keys stop data accesses, not control-flow hijacks.** The memory-key rung assumes the compiled code's control flow is intact; a miscompile that corrupts a cell's own context, table or stack could still reach a `wrpkru`. ERIM-style gates and byte-sequence scanning are needed before the rung is relied on against hostile code, and there are only 15 keys.
 - **Fused cells share fate and an unoptimised call path.** A trap in a fused server rolls back its client's whole request, and debug output from a rolled-back request is not withdrawn. After the Phase 9 optimiser a fused call still costs about 3,800 instructions of plumbing, so the fused rung is about 1.4× one cell, not "close to monolithic".
 - **Splitting fused cells live** requires strict per-cell heaps and no cross-cell pointers. Theseus shows parts of this work; it is the riskiest runtime feature. Lowering a fused group as one unit makes it harder: code inlined across the cells must be de-optimised (as HotSpot does) before the group can split, and a split in the middle of a request needs a safe point.
+- **The compositor sees every window.** It reads every app's surface and decides what is on screen, so it is trusted with what the user sees and types; a compromised compositor can spoof any window. Keeping it small, and a trusted path for prompts that does not go through it (Phase 11), are the mitigations.
 - **Handing frames over instead of copying** needs every interface that moves bulk data to transfer ownership, and kernel undo must know who owns a frame at each checkpoint.
 - **Irreversible side effects limit undo.** The outbox defers most of them, but some operations can only fail cleanly, not be replayed.
 - **Timing nondeterminism:** moving boundaries changes timing and can expose races. Request logs and deterministic replay mitigate this.

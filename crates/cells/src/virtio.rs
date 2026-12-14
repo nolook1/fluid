@@ -39,6 +39,9 @@ const QUEUE_NOTIFY_OFF: u64 = 0x1e;
 const QUEUE_DESC: u64 = 0x20;
 const QUEUE_DRIVER: u64 = 0x28;
 const QUEUE_DEVICE: u64 = 0x30;
+const CONFIG_MSIX_VECTOR: u64 = 0x10;
+const QUEUE_MSIX_VECTOR: u64 = 0x1a;
+const NO_VECTOR: u16 = 0xffff;
 
 fn cfg8(off: u64) -> u8 {
     // SAFETY: the configuration-space copy is a read-only page mapped by
@@ -57,6 +60,8 @@ pub struct Device {
     notify_mult: u64,
     /// The device-specific configuration structure.
     pub device: u64,
+    /// Queues signal MSI-X vector 0 (`use_msix`).
+    msix: core::cell::Cell<bool>,
 }
 
 fn rd<T>(a: u64) -> T {
@@ -72,6 +77,10 @@ fn wr<T>(a: u64, v: T) {
 
 pub fn read_config<T>(dev: &Device, off: u64) -> T {
     rd(dev.device + off)
+}
+
+pub fn write_config<T>(dev: &Device, off: u64, v: T) {
+    wr(dev.device + off, v)
 }
 
 /// One split virtqueue in three heap pages (descriptors, driver ring,
@@ -129,7 +138,7 @@ impl Device {
         if common == 0 || notify == 0 {
             return Err("not a virtio 1.x device");
         }
-        let d = Device { common, notify, notify_mult: mult, device };
+        let d = Device { common, notify, notify_mult: mult, device, msix: core::cell::Cell::new(false) };
         wr::<u8>(common + DEVICE_STATUS, 0);
         while rd::<u8>(common + DEVICE_STATUS) != 0 {
             core::hint::spin_loop();
@@ -154,6 +163,40 @@ impl Device {
         Ok(d)
     }
 
+    /// Interrupts instead of polling (Phase 10): programs MSI-X table
+    /// entry 0 with the cell's MSI interrupt (`irq=msi` in the manifest;
+    /// the supervisor has enabled MSI-X) and has every queue set up after
+    /// this signal it. Configuration changes signal nothing.
+    pub fn use_msix(&self) -> Result<(), &'static str> {
+        let (addr, data) = sys::msi_target(cell::IRQ).map_err(|_| "no MSI interrupt (irq=msi)")?;
+        let mut p = u64::from(cfg8(0x34)) & !3;
+        let mut table = 0;
+        for _ in 0..48 {
+            if p == 0 {
+                break;
+            }
+            if cfg8(p) == 0x11 {
+                let t = u64::from(cfg32(p + 4));
+                let (bar, off) = (t & 7, t & !7);
+                if bar < 6 && off < cell::BAR_MAX_PAGES * 4096 {
+                    table = DEVICE_BASE + bar * BAR_WINDOW + off;
+                }
+                break;
+            }
+            p = u64::from(cfg8(p + 1)) & !3;
+        }
+        if table == 0 {
+            return Err("device has no usable MSI-X table");
+        }
+        wr::<u32>(table, addr as u32);
+        wr::<u32>(table + 4, (addr >> 32) as u32);
+        wr::<u32>(table + 8, data as u32);
+        wr::<u32>(table + 12, 0); // unmasked
+        wr::<u16>(self.common + CONFIG_MSIX_VECTOR, NO_VECTOR);
+        self.msix.set(true);
+        Ok(())
+    }
+
     /// Sets up queue `index` in heap pages `first..first + 3` (whose frame
     /// copies are in `HEAP_FRAMES + first..`), at most `max` entries.
     pub fn queue(&self, index: u16, first: u64, max: u16) -> Result<Queue, &'static str> {
@@ -172,6 +215,12 @@ impl Device {
         wr::<u64>(c + QUEUE_DESC, dma[0]);
         wr::<u64>(c + QUEUE_DRIVER, dma[1]);
         wr::<u64>(c + QUEUE_DEVICE, dma[2]);
+        if self.msix.get() {
+            wr::<u16>(c + QUEUE_MSIX_VECTOR, 0);
+            if rd::<u16>(c + QUEUE_MSIX_VECTOR) != 0 {
+                return Err("device refused the MSI-X vector");
+            }
+        }
         let notify_at = self.notify + u64::from(rd::<u16>(c + QUEUE_NOTIFY_OFF)) * self.notify_mult;
         wr::<u16>(c + QUEUE_ENABLE, 1);
         Ok(Queue {

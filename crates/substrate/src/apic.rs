@@ -154,6 +154,11 @@ pub fn start_timer(period_ms: u32) {
     write(REG_TIMER_INITIAL, ticks_per_ms().saturating_mul(period_ms));
 }
 
+/// Stops the timer (no interrupt until it is started again).
+pub fn stop_timer() {
+    write(REG_TIMER_INITIAL, 0);
+}
+
 /// Acknowledges the interrupt being handled.
 pub fn eoi() {
     write(REG_EOI, 0);
@@ -166,6 +171,15 @@ use crate::sync::SpinLock;
 /// First IDT vector used for I/O APIC inputs; input `g` uses `IRQ_BASE + g`.
 pub const IRQ_BASE: u8 = 48;
 pub const MAX_GSI: usize = 24;
+/// Vectors for message-signalled interrupts (MSI / MSI-X): slot `m` uses
+/// `MSI_BASE + m`.
+pub const MSI_BASE: u8 = 72;
+pub const MSI_COUNT: usize = 16;
+
+/// The MSI address that targets this CPU (physical destination mode).
+pub fn msi_address() -> u64 {
+    0xfee0_0000 | u64::from(read(0x20) >> 24) << 12
+}
 
 struct IoApic {
     /// Number of redirection entries (0 = no I/O APIC found).

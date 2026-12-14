@@ -27,11 +27,11 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 15] = [
+const CELLS: [(&str, &[u8]); 19] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
-    ("framebuffer", include_bytes!(env!("FLUID_CELL_FRAMEBUFFER"))),
+    ("compositor", include_bytes!(env!("FLUID_CELL_COMPOSITOR"))),
     ("kv", include_bytes!(env!("FLUID_CELL_KV"))),
     ("fs", include_bytes!(env!("FLUID_CELL_FS"))),
     ("ping", include_bytes!(env!("FLUID_CELL_PING"))),
@@ -43,6 +43,10 @@ const CELLS: [(&str, &[u8]); 15] = [
     ("pressure", include_bytes!(env!("FLUID_CELL_PRESSURE"))),
     ("ramdisk", include_bytes!(env!("FLUID_CELL_RAMDISK"))),
     ("store", include_bytes!(env!("FLUID_CELL_STORE"))),
+    ("virtio-keyboard", include_bytes!(env!("FLUID_CELL_VIRTIO_KEYBOARD"))),
+    ("virtio-tablet", include_bytes!(env!("FLUID_CELL_VIRTIO_TABLET"))),
+    ("notes", include_bytes!(env!("FLUID_CELL_NOTES"))),
+    ("monitor", include_bytes!(env!("FLUID_CELL_MONITOR"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -104,11 +108,15 @@ const STACK_TOP: u64 = 0x0000_7000_0000_0000;
 const TABLE_PAGES: u64 = 4;
 /// Most pages a manifest's `memory=` may ask for.
 const MAX_MEMORY: u64 = 512;
+/// Most extra slots a manifest's `slots=` may ask for.
+const MAX_SLOTS: u64 = 1024;
 
 /// Table pages for a cell: room for two slots per page of `memory=`
-/// (a cell makes frames from it and may map each twice).
-fn table_pages(memory: u64) -> u64 {
-    TABLE_PAGES + (2 * memory).div_ceil(48)
+/// (a cell makes frames from it and may map each twice), and the extra
+/// slots it asks for with `slots=` (a compositor receives every page of
+/// its clients' surfaces).
+fn table_pages(m: &Manifest) -> u64 {
+    TABLE_PAGES + (2 * m.memory + m.slots).div_ceil(48)
 }
 const SPACE_PAGES: u64 = 24;
 pub(crate) const CELL_PRIORITY: u64 = 10;
@@ -119,6 +127,9 @@ pub(crate) const W: u8 = 2;
 pub(crate) const X: u8 = 4;
 const GRANT: u8 = 8;
 
+/// `irq=msi` in a manifest.
+pub(crate) const IRQ_MSI: u64 = u64::MAX;
+
 /// A parsed manifest.
 #[derive(Default)]
 pub(crate) struct Manifest<'a> {
@@ -126,17 +137,29 @@ pub(crate) struct Manifest<'a> {
     pub provides: Option<&'a str>,
     pub uses: &'a str,
     pub ports: Option<(u64, u64)>,
+    /// An ISA line, or [`IRQ_MSI`] (`irq=msi`: a message-signalled
+    /// interrupt the driver programs into its device).
     pub irq: Option<u64>,
-    pub pci: Option<(u32, u32)>,
+    pub pci: Option<(u32, u32, u32)>,
     pub heap: u64,
     pub checkpoint: bool,
     /// It holds secrets: it never shares an address space.
     pub secrets: bool,
     /// It is the placement policy: it gets the board.
     pub placement: bool,
+    /// `start=demand`: registered at boot, started only when a launcher
+    /// asks (Phase 10, on-demand services).
+    pub demand: bool,
+    /// `launcher=yes`: may ask the supervisor to start `start=demand` cells.
+    pub launcher: bool,
+    /// `notify=yes`: gets a notification at `IRQ_NOTE` without an
+    /// interrupt (to sleep on, e.g. for window events).
+    pub notify: bool,
     /// Pages of untyped memory it gets for its own objects (`memory=`),
     /// with its own table to make them in.
     pub memory: u64,
+    /// Extra capability slots (`slots=`), for frames it is handed.
+    pub slots: u64,
     /// The service its page faults go to (`pager=`), instead of the
     /// supervisor.
     pub pager: Option<&'a str>,
@@ -162,17 +185,28 @@ pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
                 let (first, count) = v.split_once('+').ok_or("ports= wants first+count")?;
                 m.ports = Some((number(first)?, number(count)?));
             }
-            "irq" => m.irq = Some(number(v.strip_prefix("isa:").ok_or("irq= supports isa:N only")?)?),
+            "irq" if v == "msi" => m.irq = Some(IRQ_MSI),
+            "irq" => m.irq = Some(number(v.strip_prefix("isa:").ok_or("irq= supports isa:N or msi")?)?),
             "pci" => {
-                let (ven, dev) = v.split_once(':').ok_or("pci= wants vendor:device")?;
+                // `vendor:device`, or `vendor:device#n` for the n-th such
+                // function (two virtio input devices share an id).
+                let (id, nth) = match v.split_once('#') {
+                    Some((id, n)) => (id, number(n)? as u32),
+                    None => (v, 0),
+                };
+                let (ven, dev) = id.split_once(':').ok_or("pci= wants vendor:device")?;
                 let hex = |s| u32::from_str_radix(s, 16).map_err(|_| "bad pci id");
-                m.pci = Some((hex(ven)?, hex(dev)?));
+                m.pci = Some((hex(ven)?, hex(dev)?, nth));
             }
             "heap" => m.heap = number(v)?,
             "checkpoint" => m.checkpoint = v == "yes",
             "secrets" => m.secrets = v == "yes",
             "placement" => m.placement = v == "yes",
+            "start" => m.demand = v == "demand",
+            "launcher" => m.launcher = v == "yes",
+            "notify" => m.notify = v == "yes",
             "memory" => m.memory = number(v)?,
+            "slots" => m.slots = number(v)?,
             "pager" => m.pager = Some(v),
             _ => return Err("unknown manifest key"),
         }
@@ -180,7 +214,7 @@ pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     if m.name.is_empty() || m.heap > abi::HEAP_MAX {
         return Err("manifest needs a name and at most HEAP_MAX heap pages");
     }
-    if m.memory > MAX_MEMORY {
+    if m.memory > MAX_MEMORY || m.slots > MAX_SLOTS {
         return Err("manifest asks for more memory= than a cell may have");
     }
     Ok(m)
@@ -278,11 +312,16 @@ struct Device {
 
 /// Finds a function on bus 0, sizes its BARs, and enables memory and I/O
 /// decoding and bus mastering.
-fn pci_device(vendor: u32, device: u32) -> Result<Device, &'static str> {
+fn pci_device(vendor: u32, device: u32, nth: u32) -> Result<Device, &'static str> {
+    let mut seen = 0;
     for dev in 0..32u32 {
         for func in 0..8u32 {
             let bdf = dev << 3 | func;
             if pci_read(bdf, 0) != device << 16 | vendor {
+                continue;
+            }
+            seen += 1;
+            if seen <= nth {
                 continue;
             }
             let cmd = pci_read(bdf, 4) & 0xffff;
@@ -321,6 +360,28 @@ fn pci_device(vendor: u32, device: u32) -> Result<Device, &'static str> {
         }
     }
     Err("PCI device not found")
+}
+
+/// Turns on MSI-X for a device (its configuration space is the
+/// supervisor's to write) and turns off its legacy interrupt line. Every
+/// table entry starts masked; the driver programs and unmasks its own
+/// (`rt::sys::msi_target`).
+fn enable_msix(bdf: u32) -> Result<(), &'static str> {
+    let mut p = pci_read(bdf, 0x34) & 0xfc;
+    for _ in 0..48 {
+        if p == 0 {
+            break;
+        }
+        let head = pci_read(bdf, p);
+        if head & 0xff == 0x11 {
+            let control = (head >> 16 | 0x8000) & !0x4000; // enable, unmask the function
+            pci_write(bdf, p, head & 0xffff | control << 16);
+            pci_write(bdf, 4, pci_read(bdf, 4) & 0xffff | 1 << 10); // INTx off
+            return Ok(());
+        }
+        p = head >> 8 & 0xfc;
+    }
+    Err("irq=msi, but the device has no MSI-X")
 }
 
 /// Gives a driver cell its device: a copy of the configuration space,
@@ -493,7 +554,7 @@ fn start(
     // Writable pages (frame slot, address), for checkpoints.
     let mut writable = [(0u64, 0u64); crate::checkpoint::MAX_PAGES + 16];
     let mut nw = 0;
-    sys::retype(mem, kind::CAP_TABLE, table_pages(m.memory), me, table).map_err(e)?;
+    sys::retype(mem, kind::CAP_TABLE, table_pages(&m), me, table).map_err(e)?;
     sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
     sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
 
@@ -620,19 +681,32 @@ pub(crate) fn grant(
         }
     }
     let mut confined = None;
-    if let Some((ven, dev)) = m.pci {
+    let mut bdf = None;
+    if let Some((ven, dev, nth)) = m.pci {
         if base != 0 {
             return Err("PCI devices are not offered on the sandbox rung yet");
         }
-        let d = pci_device(ven, dev)?;
+        let d = pci_device(ven, dev, nth)?;
         confined = Some(grant_device(&d, mem, space, table, s)?);
+        bdf = Some(d.bdf);
     }
     if let Some((first, count)) = m.ports {
         sys::ports_split(slots::IO_PORTS, first, count, table, base + abi::PORTS).map_err(|_| "ports refused")?;
     }
     if let Some(line) = m.irq {
-        sys::irq_create(slots::INTERRUPT_CONTROL, line, true, table, base + abi::IRQ)
-            .map_err(|_| "interrupt refused")?;
+        if line == IRQ_MSI {
+            let bdf = bdf.ok_or("irq=msi needs a PCI device")?;
+            sys::irq_create_msi(slots::INTERRUPT_CONTROL, table, base + abi::IRQ).map_err(|_| "no MSI vector free")?;
+            enable_msix(bdf)?;
+        } else {
+            sys::irq_create(slots::INTERRUPT_CONTROL, line, true, table, base + abi::IRQ)
+                .map_err(|_| "interrupt refused")?;
+        }
+        let n = s.take();
+        sys::retype(mem, kind::NOTIFICATION, 1, me, n).map_err(e)?;
+        sys::derive(n, table, base + abi::IRQ_NOTE, R | W, 0).map_err(e)?;
+    }
+    if m.notify && m.irq.is_none() {
         let n = s.take();
         sys::retype(mem, kind::NOTIFICATION, 1, me, n).map_err(e)?;
         sys::derive(n, table, base + abi::IRQ_NOTE, R | W, 0).map_err(e)?;
@@ -661,7 +735,7 @@ fn register_service(
 }
 
 /// Where the supervisor maps checkpointed cells' pages and shadows.
-pub(crate) const CHECKPOINT_BASE: u64 = 0x4000_0000;
+pub(crate) const CHECKPOINT_BASE: u64 = 0x1_0000_0000;
 pub(crate) const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 
 /// Pages of memory each cell's objects are carved from.
@@ -672,8 +746,8 @@ const MAX_RESTARTS: u32 = 1000;
 const SANDBOX_PAGES: u64 = 2048;
 /// Checkpoints: a cell's address-space placement at its index, its
 /// sandbox placement at `IR_CKPT` + its index.
-const IR_CKPT: usize = 16;
-const MAX_CELLS: usize = 16;
+const IR_CKPT: usize = MAX_CELLS;
+const MAX_CELLS: usize = rt::placement::MAX_CELLS;
 
 /// Where the supervisor sees the placement board, and the mover thread's
 /// IPC buffer and stack.
@@ -711,6 +785,9 @@ struct Cell {
     k: Option<usize>,
     /// It is the placement policy.
     policy: bool,
+    /// `start=demand` and `launcher=yes` (see `Manifest`).
+    demand: bool,
+    launcher: bool,
     /// The frame its state moves in (0 before its first move), and the
     /// slot of the copy sent to it.
     migrate: u64,
@@ -940,12 +1017,18 @@ impl Supervisor {
                 rung: if in_sandbox[i] { rung::SANDBOX } else { rung::ADDRESS_SPACE },
                 k,
                 policy: m.placement,
+                demand: m.demand,
+                launcher: m.launcher,
                 migrate: 0,
                 migrate_copy: 0,
             };
             board().cells[i].rung = cell.rung;
             self.cells[i] = Some(cell);
             if in_sandbox[i] {
+                continue;
+            }
+            if m.demand {
+                println!("supervisor: cell {name} (badge {}) starts on demand", i + 1);
                 continue;
             }
             match self.start_native(i, 0) {
@@ -967,7 +1050,7 @@ impl Supervisor {
             println!("supervisor: no mover thread ({why}); cells stay where they are");
         }
         self.changed();
-        let native = self.cells.iter().flatten().filter(|c| c.rung == rung::ADDRESS_SPACE).count();
+        let native = self.cells.iter().flatten().filter(|c| c.rung == rung::ADDRESS_SPACE && c.thread != 0).count();
         if self.host.is_none() {
             println!("supervisor: {native} cells running, each in its own address space");
             return;
@@ -1117,7 +1200,7 @@ impl Supervisor {
         let r = if cell.mem == 0 {
             let mem = self.s.take();
             let m = native_manifest(cell.image).and_then(parse)?;
-            let pages = CELL_PAGES + m.memory + table_pages(m.memory) - TABLE_PAGES;
+            let pages = CELL_PAGES + m.memory + table_pages(&m) - TABLE_PAGES;
             sys::retype(slots::MEMORY, kind::MEMORY, pages, slots::SELF_CAP_TABLE, mem).map_err(|_| "out of memory")?;
             cell.mem = mem;
             cell.first_slot = self.s.0;
@@ -1165,6 +1248,49 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Starts a `start=demand` cell named by up to 8 bytes in `word`
+    /// (little-endian, NUL-padded). 0: started; 1: already running;
+    /// 2: no such cell, or it cannot start.
+    fn launch(&mut self, word: u64) -> u64 {
+        let bytes = word.to_le_bytes();
+        let n = bytes.iter().position(|&b| b == 0).unwrap_or(8);
+        let Ok(want) = core::str::from_utf8(&bytes[..n]) else { return 2 };
+        let Some(i) = CELLS.iter().position(|c| c.0 == want) else { return 2 };
+        match self.cells[i].as_ref() {
+            Some(c) if c.demand && c.thread == 0 => {}
+            Some(c) if c.demand => return 1,
+            _ => return 2,
+        }
+        let t0 = sys::rdtsc();
+        match self.start_native(i, 0) {
+            Ok(()) => {
+                let us = (sys::rdtsc() - t0) * 1000 / self.tsc_khz.max(1);
+                println!("supervisor: started cell {want} (badge {}) on demand in {us} us", i + 1);
+                0
+            }
+            Err(why) => {
+                println!("supervisor: cell {want} could not start: {why}");
+                2
+            }
+        }
+    }
+
+    /// Memory use, for the system monitor: `what` 0 is RAM in use (bytes
+    /// allocated by the substrate, less what init holds but has not handed
+    /// out), 1 total RAM, 2 cells running, 3 the part of 0 that init
+    /// handed out (cells, their tables and copies; the rest is the
+    /// substrate, its tables and init's own image).
+    fn meminfo(&self, what: u64) -> u64 {
+        let Ok((size, used, total, free)) = sys::memory_usage(slots::MEMORY) else { return 0 };
+        match what {
+            0 => (total - free) * PAGE - (size - used),
+            1 => total * PAGE,
+            2 => self.cells.iter().flatten().filter(|c| c.thread != 0 || c.rung == rung::SANDBOX).count() as u64,
+            3 => used,
+            _ => 0,
+        }
+    }
+
     /// The board changed: tell the policy.
     fn changed(&mut self) {
         board().version += 1;
@@ -1199,6 +1325,8 @@ impl Supervisor {
                 return None;
             }
             placement::PARKED => return self.parked(i, m.words[0]),
+            abi::LAUNCH if cell.launcher => return Some(self.launch(m.words[0])),
+            abi::MEMINFO => return Some(self.meminfo(m.words[0])),
             abi::READY => {
                 let (crashed_at, restarts) = match (cell.rung, cell.k, self.host.as_mut()) {
                     (rung::SANDBOX, Some(k), Some(h)) => {

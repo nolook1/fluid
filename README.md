@@ -38,7 +38,7 @@ a server loop and per-operation replay markings for kernel undo. With VT-d
 the substrate confines each driver's DMA to its own I/O space; the block
 driver checks this at boot. Also: a virtio network cell (the shell's `net`
 does an ARP exchange) and a framebuffer cell (the shell's `fb` draws a test
-pattern). Limits and narrowings are in `spec/substrate-interface.md` §13.
+pattern; the compositor serves it since Phase 10). Limits and narrowings are in `spec/substrate-interface.md` §13.
 
 **Phase 3 (kernel undo v1): done**, without the outbox. A crashed cell is
 restarted from its image behind the same endpoint, or, if it keeps state
@@ -122,6 +122,16 @@ code included, on another from the tuple. Compiled code is cached and
 signed with an HMAC key held in the TPM (`cargo xtask cache`, with
 swtpm; a labelled per-boot fallback without a TPM). See `spec/ir.md` §6.
 
+**Phase 10 (desktop and idle efficiency): desktop done, rest in
+progress.** A compositor cell draws windows, a pointer and a launcher;
+virtio keyboard and tablet driver cells use MSI-X; Notes and Monitor are
+app cells started on demand from the launcher. The substrate's timer
+stops when the processor is idle. `cargo xtask desktop` clicks the
+launcher, types into Notes, and measures: 33 MiB of usable RAM in use
+(92 MiB counting the substrate image and unreclaimed boot memory) and one
+wakeup in 10 idle seconds, in QEMU. `desktop` in the shell starts it
+(`cargo xtask run --window` shows it in a QEMU window). See `spec/cells.md` §10.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -135,7 +145,7 @@ swtpm; a labelled per-boot fallback without a TPM). See `spec/ir.md` §6.
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, optimiser, checked register allocator, x86-64 compiler, SHA-256 (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, the sandbox host, the placement policy, the pager and a memory-pressure workload |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, compositor, virtio-keyboard, virtio-tablet, notes, monitor, kv, fs, ping, pinger, shell, the sandbox host, the placement policy, the pager and a memory-pressure workload |
 | `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox, the native-code cache and its TPM key), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
@@ -158,7 +168,7 @@ swtpm; a labelled per-boot fallback without a TPM). See `spec/ir.md` §6.
 ## Commands
 
 ```sh
-cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X)
+cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X); --window for the desktop
 cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells, sandbox and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
 cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recovery, crossing costs
@@ -166,6 +176,7 @@ cargo xtask placement     # just the Phase 5 test: live moves between rungs unde
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask bugreport     # Phase 9: a bug captured on one QEMU CPU model reproduces on another
 cargo xtask cache         # Phase 9: the TPM-signed native-code cache (uses swtpm if installed)
+cargo xtask desktop       # Phase 10: the desktop, launcher, input, RAM in use and idle wakeups
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output
 cargo xtask size          # substrate line count against the 10,000-line budget

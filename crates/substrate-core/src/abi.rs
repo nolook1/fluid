@@ -44,7 +44,9 @@ pub mod sys {
     pub const PORTS_SPLIT: u64 = 27;
     pub const IOSPACE_BIND: u64 = 28;
     pub const IOSPACE_MAP: u64 = 29;
-    /// Returns the time-stamp counter frequency in kHz (in `rdi`).
+    /// Returns the time-stamp counter frequency in kHz (in `rdi`). With
+    /// `rdi` = 1: timer ticks so far in `rdi`, and in `rsi` interrupts
+    /// that woke the idle processor (Phase 10, for measuring idle).
     pub const TSC_KHZ: u64 = 30;
     pub const PROTECT: u64 = 31;
     pub const THREAD_READ_REGISTERS: u64 = 32;

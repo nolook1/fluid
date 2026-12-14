@@ -21,14 +21,18 @@ The manifest is `key=value` lines:
 | `provides` | the service it serves on its endpoint |
 | `uses` | services it calls, comma-separated, in slot order; `name?` is optional |
 | `ports` | `first+count`: an I/O port range |
-| `irq` | `isa:N`: a legacy interrupt line |
-| `pci` | `vendor:device` (hex): a PCI function to drive |
+| `irq` | `isa:N`: a legacy interrupt line; `msi`: a message-signalled interrupt (MSI-X entry 0 of its PCI device, Phase 10) |
+| `pci` | `vendor:device` (hex): a PCI function to drive; `vendor:device#n` for the n-th such function |
 | `heap` | pages of zeroed, physically contiguous memory (at most 64) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 | `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
 | `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
 | `memory` | `N`: pages of untyped memory and its own table, to make frames itself (at most 512; the pager, §7) |
 | `pager` | `SERVICE`: its page faults go to that service instead of the supervisor (§7) |
+| `start` | `demand`: registered at boot but started only when a launcher asks (§10) |
+| `launcher` | `yes`: may ask the supervisor to start `start=demand` cells (§10) |
+| `notify` | `yes`: gets a notification in slot 12 without an interrupt, to sleep on (§10) |
+| `slots` | `N`: extra capability slots for frames it is handed (at most 1024; the compositor, §10) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -49,7 +53,7 @@ exactly what its manifest names, in these slots:
 | 1 | the endpoint it serves (`provides`), receive rights |
 | 2–9 | endpoints of the services it uses, send and grant rights, badged with the cell's id |
 | 10 | I/O ports (`ports`, or the device's I/O BAR) |
-| 11, 12 | the interrupt and a notification to bind it to (`irq`) |
+| 11, 12 | the interrupt and a notification to bind it to (`irq`); slot 12 alone with `notify=yes` |
 | 13 | its own address space (to map frames clients attach) |
 | 14 | an `IoSpace` bound to its PCI device, when there is an IOMMU |
 | 15 | send-only endpoint to the supervisor, for `READY` |
@@ -504,3 +508,44 @@ runtimes such as Wasmtime use MPK to pack more instances into one address
 space. What is specific here is that the key boundary is one rung of the
 isolation ladder, under a verified IR's own checks, and that a key fault
 recovers only the offending cell through kernel undo.
+
+## 10. The desktop (Phase 10)
+
+**Cells.** The compositor owns the display (it replaced the framebuffer
+cell and still serves `Display`, so `fb` in the shell works) and serves
+`Compositor`. Two input drivers, `virtio-keyboard` and `virtio-tablet`
+(virtio 1.x, behind the IOMMU, one MSI-X vector each), turn device events
+into `Compositor::input` calls with the raw evdev triple. Apps are cells
+too: `notes` and `monitor` use `display` and say `start=demand`.
+
+**Windows.** An app attaches its surface (heap frames, in order) and its
+notification to the compositor, then calls `open(w | h << 16, title)`.
+The compositor maps the frames read-only, composes windows bottom to top
+into the damaged rectangle only (title bars, a focused window on top, a
+pointer drawn last), and queues events per window: `KEY` (a character,
+US layout), `BUTTON` (down or up at a window point), `CLOSE`. It signals
+the app's notification when it queues one; `event()` returns the next
+or `NOT_FOUND`. An app therefore sleeps in `wait` until something
+happens to its window. `present(rect)` asks the compositor to copy what
+the app drew. Dragging a title bar moves a window; clicking raises it.
+
+**Launching.** The compositor is the only `launcher=yes` cell: a click
+on the top bar sends `LAUNCH` with the app's name (8 bytes) to the
+supervisor, which starts a `start=demand` cell in under a millisecond
+under QEMU and replies 0 (started), 1 (already running) or 2 (refused).
+`MEMINFO` (any cell) returns RAM in use, total RAM, cells running, or
+the part init handed out.
+
+**Idle.** Nothing in the desktop has a timer. The substrate stops its
+own timer when the processor goes idle (tickless idle), so an untouched
+desktop takes interrupts only from devices. `wakeups` in the shell
+prints the timer ticks and wakeups from idle since boot.
+
+**Limits.** A client that restarts and attaches a new surface replaces
+its old window; one that crashes keeps its last frame on screen until it
+does. The compositor's received-capability counter only grows, so
+about 500 surface pages can be attached over its lifetime before it must
+be restarted. The compositor is trusted with what every window shows,
+and there is no trusted path for prompts yet (Phase 11). Surfaces are
+shared frames that the app keeps writing while the compositor reads
+them (no handover yet), so a fast app can tear its own window.

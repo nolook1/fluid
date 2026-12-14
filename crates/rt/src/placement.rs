@@ -41,7 +41,7 @@ pub mod trust {
 }
 
 /// Most cells on the board (the supervisor's table of cells).
-pub const MAX_CELLS: usize = 16;
+pub const MAX_CELLS: usize = 24;
 
 /// One cell on the board. Written by the supervisor only.
 #[repr(C)]

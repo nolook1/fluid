@@ -6,8 +6,9 @@
 
 use cells::Shared;
 use interfaces::{
-    Bench, BenchClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient,
-    Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient, pager,
+    Bench, BenchClient, Compositor, CompositorClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA,
+    FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient,
+    pager,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
@@ -128,6 +129,29 @@ impl Shell {
         self.out(b"x");
         self.number(h);
         self.out(b" display\n");
+    }
+
+    /// Timer ticks and wakeups from idle since boot, with the time, so
+    /// two readings give the idle wakeup rate.
+    fn wakeups(&mut self) {
+        let (ticks, woke) = rt::sys::idle_counters();
+        let ms = rt::sys::rdtsc() / rt::sys::tsc_khz().max(1);
+        self.out(b"wakeups: ");
+        self.number(ticks);
+        self.out(b" timer ticks, ");
+        self.number(woke);
+        self.out(b" wakeups from idle, at ");
+        self.number(ms);
+        self.out(b" ms\n");
+    }
+
+    /// Starts the graphical desktop, if the display is a compositor.
+    fn desktop(&mut self) {
+        let mut c = CompositorClient::new(self.display.ep);
+        match c.desktop() {
+            Ok(_) => self.out(b"desktop: started; the launcher is on the top bar\n"),
+            Err(_) => self.out(b"desktop: the display has no desktop\n"),
+        }
     }
 
     /// Writes `n` files of different sizes, reads each back and checks it,
@@ -371,7 +395,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -425,6 +449,8 @@ impl Shell {
             }
             b"net" => self.arp(),
             b"fb" => self.fb(),
+            b"desktop" => self.desktop(),
+            b"wakeups" => self.wakeups(),
             b"kvtest" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.kvtest(n.clamp(1, 200));

@@ -181,6 +181,7 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
         if t == 0 {
             t = pick();
             if t == 0 {
+                crate::timer::needed(false);
                 if !from_idle {
                     idle_frame(frame);
                 }
@@ -194,6 +195,7 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
             block(t, ThreadState::Inactive);
             continue;
         };
+        crate::timer::needed(true);
         frame.copy_from(&tcb(t).regs);
         if crate::arch::pku() {
             crate::arch::wrpkru(tcb(t).pkru as u32);

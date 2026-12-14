@@ -49,12 +49,68 @@ rt::interface! {
 }
 
 rt::interface! {
-    /// A linear framebuffer, 32-bit pixels 0x00RRGGBB.
+    /// A linear framebuffer, 32-bit pixels 0x00RRGGBB. Served by the
+    /// compositor (Phase 10), whose own interface begins with these two
+    /// operations, so a `DisplayClient` can call it.
     pub trait Display, client DisplayClient, serve serve_display {
         /// `width | height << 16 | bits_per_pixel << 32`.
         1 Idempotent fn info();
         /// Fills the rectangle at `x | y << 16`, size `w | h << 16`.
         2 Replayable fn fill(xy, wh, color);
+    }
+}
+
+rt::interface! {
+    /// The desktop (Phase 10): windows over the display, and the input
+    /// that goes to them. A client attaches its surface (frames, in order:
+    /// `w * h` pixels of 0x00RRGGBB, rows packed) and then a notification,
+    /// and opens a window over them; the compositor signals the
+    /// notification when the window has events, so an idle client sleeps.
+    pub trait Compositor, client CompositorClient, serve serve_compositor {
+        /// As `Display::info`.
+        1 Idempotent fn info();
+        /// As `Display::fill`: draws on the desktop background.
+        2 Replayable fn fill(xy, wh, color);
+        /// From an input driver: one evdev event. Not replayed: a key
+        /// pressed twice is not the same as once.
+        3 Irreversible fn input(kind, code, value);
+        /// Opens a window of `w | h << 16` pixels over the attached
+        /// surface, titled by up to 16 bytes in `t0`, `t1`. Returns its id.
+        4 Irreversible fn open(wh, t0, t1);
+        /// The client drew the rectangle `x | y << 16`, `w | h << 16` of its
+        /// surface: show it.
+        5 Idempotent fn present(xy, wh);
+        /// The next event for the caller's window ([`event`]), or
+        /// `NOT_FOUND`.
+        6 Irreversible fn event();
+        /// Starts the desktop: the top bar and the launcher.
+        7 Idempotent fn desktop();
+        /// How the compositor is doing: `redraws | events << 32`.
+        8 Idempotent fn stats();
+    }
+}
+
+/// Events from the compositor to a window: `kind << 56 | a << 32 | b`.
+pub mod event {
+    /// A key: `a` is the character (8 backspace, 10 enter), `b` 1.
+    pub const KEY: u64 = 1;
+    /// The pointer button went down (`b` = 1) or up (0) at a point in the
+    /// window: `a` = `x | y << 12`.
+    pub const BUTTON: u64 = 2;
+    /// The window was asked to close.
+    pub const CLOSE: u64 = 3;
+
+    pub const fn pack(kind: u64, a: u64, b: u64) -> u64 {
+        kind << 56 | (a & 0xff_ffff) << 32 | (b & 0xffff_ffff)
+    }
+    pub const fn kind(e: u64) -> u64 {
+        e >> 56
+    }
+    pub const fn a(e: u64) -> u64 {
+        e >> 32 & 0xff_ffff
+    }
+    pub const fn b(e: u64) -> u64 {
+        e & 0xffff_ffff
     }
 }
 
