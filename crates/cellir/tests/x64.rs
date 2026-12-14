@@ -417,3 +417,44 @@ fn differential() {
     eprintln!("differential: {} returned, {} trapped", stats[0], stats[1]);
     assert!(stats[0] > 500 && stats[1] > 500, "both outcomes must be well covered: {stats:?}");
 }
+
+/// The sandbox host (`rt::sandbox`) fills in the same context the
+/// compiled code reads.
+#[test]
+fn sandbox_context_layout_matches() {
+    use cellir::x64::Ctx;
+    use core::mem::{offset_of, size_of};
+    use rt::sandbox::Ctx as Host;
+    assert_eq!(size_of::<Host>(), size_of::<Ctx>());
+    let pairs = [
+        (offset_of!(Host, mem_base), offset_of!(Ctx, mem_base)),
+        (offset_of!(Host, mem_size), offset_of!(Ctx, mem_size)),
+        (offset_of!(Host, globals), offset_of!(Ctx, globals)),
+        (offset_of!(Host, table), offset_of!(Ctx, table)),
+        (offset_of!(Host, host), offset_of!(Ctx, host)),
+        (offset_of!(Host, saved_rsp), offset_of!(Ctx, saved_rsp)),
+        (offset_of!(Host, result), offset_of!(Ctx, result)),
+        (offset_of!(Host, depth), offset_of!(Ctx, depth)),
+        (offset_of!(Host, stack_limit), offset_of!(Ctx, stack_limit)),
+        (offset_of!(Host, mem_max_pages), offset_of!(Ctx, mem_max_pages)),
+    ];
+    for (h, c) in pairs {
+        assert_eq!(h, c);
+    }
+    assert_eq!(size_of::<cellir::x64::Entry>(), 16);
+    use cellir::x64::code;
+    let names = rt::sandbox::trap::NAMES;
+    for (c, t) in [
+        (code::UNREACHABLE, Trap::Unreachable),
+        (code::OUT_OF_BOUNDS, Trap::OutOfBounds),
+        (code::DIV_BY_ZERO, Trap::DivByZero),
+        (code::OVERFLOW, Trap::Overflow),
+        (code::BAD_INDIRECT, Trap::BadIndirect),
+        (code::SIG_MISMATCH, Trap::SigMismatch),
+        (code::STACK_EXHAUSTED, Trap::StackExhausted),
+    ] {
+        assert_eq!(cellir::x64::trap_of(c, 0), Some(t));
+        assert!(!names[c as usize].is_empty());
+    }
+    assert_eq!(code::HOST, rt::sandbox::trap::HOST);
+}

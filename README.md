@@ -49,27 +49,42 @@ during file I/O (and an in-memory key-value cell between two related
 updates) and checks that the shell never sees a failure; it reports the
 recovery times. See `spec/cells.md` §4.
 
+**Phase 4 (cell IR and the sandbox rung): done.** Cells can ship as our
+own IR (`spec/ir.md`): a typed, bounds-checked format with a written
+semantics, a reference interpreter, and a non-optimising x86-64 compiler
+tested against it. A rustc backend of our own builds the cells' unchanged
+Rust source (and `core`) into IR. At load time the supervisor compiles
+it, vouches for the code with a `CodeSigning` capability (the substrate
+only lets vouched code share an address space), and runs the cells
+together in one sandbox host. Calls between IR cells there become direct
+calls; calls to other cells still use IPC. `cargo xtask sandbox` runs the
+console driver as an IR cell (the shell works through it unchanged,
+before and after a deliberate crash restarts the sandbox) and measures
+what a call costs on each rung. See `spec/cells.md` §5.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
 | `crates/loader` | our UEFI loader with hand-written UEFI bindings |
 | `crates/substrate` | the substrate (privileged code), including the VT-d IOMMU driver |
 | `crates/substrate-core` | the substrate's pure data structures (frame bitmap, capability derivation tree) and the system-call ABI; host-tested and model-checked with Kani |
-| `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!` |
-| `crates/interfaces` | Console, Block, Fs, Net, Display and Kv interfaces |
+| `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
+| `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping and Bench interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, x86-64 compiler (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, shell |
-| `crates/init` | the first user process: the supervisor (loading, restart, checkpoints), and the user-mode test suite in test builds |
+| `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, ping, pinger, shell, and the sandbox host |
+| `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
-| `spec/substrate-interface.md` | substrate interface v0.3 and its implementation status |
-| `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format, kernel undo |
+| `spec/substrate-interface.md` | substrate interface v0.4 and its implementation status |
+| `spec/cells.md` | cell format v0, the supervisor's grants, the IDL wire format, kernel undo, placement and the sandbox rung |
+| `spec/ir.md` | the cell IR, its compiler and the rustc backend |
 
 ## Requirements
 
-- Rust via rustup (the exact toolchain is pinned in `rust-toolchain.toml`)
+- Rust via rustup (the exact toolchain is pinned in `rust-toolchain.toml`), and the
+  rustc backend's pinned nightly: `cd codegen && rustup toolchain install`
 - `qemu-system-x86_64` (8.2 or later, with `intel-iommu`) and OVMF (`apt install qemu-system-x86 ovmf`)
 - `gdb` for debugging
 - optional: Kani for `cargo xtask verify`
@@ -78,8 +93,9 @@ recovery times. See `spec/cells.md` §4.
 
 ```sh
 cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X)
-cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells and undo tests
+cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells, sandbox and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
+cargo xtask sandbox       # just the sandbox test: console, ping and pinger as IR cells, crossing costs
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output

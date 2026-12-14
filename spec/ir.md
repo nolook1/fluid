@@ -1,9 +1,10 @@
 # Cell IR, version 1
 
-Status: **Phase 4, in progress.** The format, validator, reference
-interpreter and the x86-64 compiler are implemented in `crates/cellir`;
-the rustc backend (`codegen/`) builds real Rust programs into IR; the
-sandbox rung is not built yet.
+Status: **implemented in Phase 4.** The format, validator, reference
+interpreter and the x86-64 compiler are in `crates/cellir`; the rustc
+backend (`codegen/`) builds the cells' unchanged Rust source into IR; the
+supervisor compiles IR at load time and runs it on the sandbox rung
+(`spec/cells.md` §5).
 
 ## 1. Purpose
 
@@ -31,6 +32,7 @@ A module has:
 | data | bytes copied into memory when the module is instantiated |
 | table | function indices for indirect calls; an entry may be empty |
 | exports | named functions |
+| custom sections | named bytes the IR does not interpret, such as `fluid.manifest` |
 
 Functions are numbered imports first, then the module's own functions.
 
@@ -182,8 +184,16 @@ stack at `[0, 64 KiB)`, then data, then the heap), assigns table slots
 (slot 0 is the null function pointer), turns undefined functions into
 imports, and validates the result.
 
-**Not supported yet** (such functions compile to a trap; set
-`FLUID_CG_VERBOSE=1` to list them): floating point, inline assembly,
+Statics of the cell's own crate in a `.fluid_*` link section become
+custom sections named `fluid.*` (this is how `rt::manifest!` reaches the
+supervisor). Blocks that are unreachable once constants such as
+`ub_checks()` are known are not lowered, as rustc's own collector skips
+them. LLVM intrinsics behind `core::arch` are refused, except the
+`pause` hint, which does nothing.
+
+**Not supported yet** (such functions compile to a trap; the linker warns
+when one is reachable from the cell's exports, and `FLUID_CG_VERBOSE=1`
+lists them all): floating point, inline assembly,
 coroutines, thread locals, 128-bit multiplication with overflow, enums
 with niche layouts and explicit discriminants, and trait upcasting. A
 failed assertion (bounds, overflow) traps instead of calling the panic
@@ -206,13 +216,27 @@ compilers targeting WebAssembly do.
 Magic `00 66 69 72` (`\0fir`), version byte `01`, then, each as a count
 followed by its items: signatures, imports, globals, the memory limits
 (two integers, no count), data, table (`0` = empty, `k+1` = function
-`k`), exports, functions. Integers are unsigned LEB128, at most 64 bits;
+`k`), exports, functions, custom sections (a name and bytes each). Integers are unsigned LEB128, at most 64 bits;
 names and data are a length and bytes. Instruction and terminator opcodes
 follow the order of §3 (see `encode.rs`). The decoder checks every count
 against the bytes left before allocating, rejects trailing bytes, and
 never panics; it checks form only, and validation checks meaning.
 
-## 9. Prior art
+## 9. Running IR cells
+
+The supervisor is the only component that turns IR into executable code
+(decided 2026-12-14, with the rustc backend as the frontend). At load
+time it decodes, validates and compiles each placed cell, and marks the
+code `Trusted` with `VOUCH` (spec I7, O1). Compiling the Phase 4 cells
+takes about 1.5 ms each on the host and peaks at about 2.5 MiB of heap.
+The code is large because the compiler does not optimise: about 22 bytes
+of x86-64 per IR instruction, 400–475 KiB per cell (their IR is about
+110–130 KiB, mostly `core::fmt`). The host interface an IR cell imports
+is three functions: `fluid_syscall`, `fluid_rdtsc` and `fluid_abort`;
+a module importing anything else is refused. See `spec/cells.md` §5 for
+the sandbox host and direct calls.
+
+## 10. Prior art
 
 The model is close to WebAssembly's (one bounds-checked linear memory,
 typed signatures, checked indirect calls, 64 KiB pages) on purpose, so

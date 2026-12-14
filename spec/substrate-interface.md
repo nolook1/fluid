@@ -317,10 +317,14 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 - **O1 Who may vouch for code.** Decided: the substrate enforces I7 itself.
   Mechanism: a `Trusted` bit on `Frame` capabilities, which rights-only-shrink
   derivation can clear but never set, and a `Secret` mark on address spaces.
-  Still open: which capability may set `Trusted` in the first place. The
-  likely answer is the IR verifier/compiler cell, holding a boot-granted
-  `CodeSigning` capability, which ties the sandbox and fused rungs' safety to
-  that compiler (as the design doc's risks section already says).
+  Decided in Phase 4 (2026-12-14): only the holder of the boot-granted
+  `CodeSigning` capability may set `Trusted`, through `vouch`, and init's
+  supervisor holds it because it is the component that compiles IR at load
+  time. This ties the sandbox (and later fused) rungs' safety to the
+  supervisor and the IR compiler, as the design doc's risks section
+  already says. Still open: moving the compiler and the capability into a
+  separate, smaller cell so the supervisor no longer needs it, and code
+  signing for IR delivered from outside the boot image.
 - **O2 Verification tool.** Kani now model-checks the frame allocator (I2)
   and the capability derivation tree (I3) in `substrate-core`, in CI.
   Verus for full proofs once the interface stabilises after Phase 5, as the
@@ -336,7 +340,7 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
   (for example a transaction-boundary marker in the passport) is open until
   Phase 8.
 
-## 13. Implementation status (v0.3, end of Phase 3)
+## 13. Implementation status (v0.4, end of Phase 4)
 
 | Area | Status in code |
 | --- | --- |
@@ -347,14 +351,14 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | `derive` | As specified. `Memory` and `Interrupt` capabilities cannot be derived in v0; revoking a `Memory` capability destroys everything carved from it and resets it. |
 | `map` / `unmap` / `protect` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` and `protect(frame, perms)` take the frame capability instead of `(space, vaddr)`. `protect` switches a data mapping between read-only and read-write only; code and I/O mappings cannot be changed. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. |
 | I5, I6 | Enforced. |
-| I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. Only the substrate sets `Trusted`, for init's boot-loaded image; cells loaded by the supervisor are untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
+| I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. The substrate sets `Trusted` for init's boot-loaded image; `vouch(code_signing, frame, table, index)` (Phase 4) sets it on a read+execute copy of a frame that is not writable, for whoever holds `CodeSigning` (init's supervisor, for the code its IR compiler writes and for the sandbox host built into init). The supervisor then deletes its own writable capability to the frame, so nothing can write vouched code; the substrate does not check that last step itself (it cannot see whether another, writable capability to the same frame survives). Native cells loaded by the supervisor stay untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
 | Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`, `thread_read_registers` / `thread_write_registers` (general registers, rip, rsp and the status flags, through the caller's IPC buffer; segments and IF/IOPL cannot be changed), `thread_abandon_reply`. 32 priorities, round-robin, 10 ms time slice. |
 | IPC | As §7.4: up to 64 words (4 in registers, the rest in the IPC buffer), up to 4 capabilities (each a `derive` into a receiver-chosen slot; needs `Grant`), and the passport, which is copied from sender to receiver. The rule that a callee may not widen a passport is **not yet checked**; nothing interprets passports yet. Replies carry words and the passport, never capabilities. A notification has at most one waiter. |
 | Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). |
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI is not implemented. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
-| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. |
-| Boot state (§10) | init receives its own thread, space and table (64 pages), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
+| Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode. `VOUCH` (Phase 4) is described under I7. |
+| Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4), one 32 MiB `Memory` block, `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack. Giving init all free memory and the ACPI tables is still to do. |
 | Multicore | One CPU (O4 unchanged). |
-| Size (§11) | 3,405 lines counted by `cargo xtask size`, which CI fails above 10,000. |
+| Size (§11) | 3,437 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

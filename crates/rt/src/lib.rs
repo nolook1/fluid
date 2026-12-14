@@ -17,6 +17,7 @@
 pub mod cell;
 pub mod idl;
 pub mod ipc;
+pub mod sandbox;
 pub mod sys;
 
 pub use substrate_core::abi;

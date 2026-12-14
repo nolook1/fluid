@@ -43,6 +43,24 @@ test = false
 bench = false
 
 [[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "pinger"
+path = "src/bin/pinger.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sandbox"
+path = "src/bin/sandbox.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
 test = false

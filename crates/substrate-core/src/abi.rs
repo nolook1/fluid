@@ -50,6 +50,10 @@ pub mod sys {
     pub const THREAD_READ_REGISTERS: u64 = 32;
     pub const THREAD_WRITE_REGISTERS: u64 = 33;
     pub const THREAD_ABANDON_REPLY: u64 = 34;
+    /// `vouch(code_signing, frame, table, index)`: places a `Trusted`
+    /// read+execute copy of `frame` (which must be read+execute and not
+    /// writable) at `index` of `table` (spec I7, O1).
+    pub const VOUCH: u64 = 35;
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability
@@ -159,6 +163,8 @@ pub mod kind {
     pub const INTERRUPT: u64 = 8;
     pub const INTERRUPT_CONTROL: u64 = 9;
     pub const IO_SPACE: u64 = 12;
+    pub const DMA_CONTROL: u64 = 13;
+    pub const CODE_SIGNING: u64 = 14;
 }
 
 /// Message labels the substrate itself generates.
@@ -191,10 +197,13 @@ pub mod init_slots {
     pub const DEVICE_MEMORY: u64 = 7;
     /// Binds PCI devices to I/O spaces (IOMMU domains).
     pub const DMA_CONTROL: u64 = 8;
+    /// Marks frames `Trusted` (`VOUCH`): the supervisor uses it for the
+    /// code its IR compiler writes (spec I7, O1).
+    pub const CODE_SIGNING: u64 = 9;
     /// First of the read+execute frame capabilities for init's own code
     /// and read-only data, in address order; the count is passed in `rsi`
     /// at entry and the first mapped address in `rdx`.
-    pub const IMAGE_FRAMES: u64 = 9;
+    pub const IMAGE_FRAMES: u64 = 10;
 }
 
 /// `(pages of the CapTable object, usable slots)` for `RETYPE` of a cap

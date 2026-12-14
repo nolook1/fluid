@@ -17,7 +17,7 @@ const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 const INIT_MEMORY_PAGES: u64 = 8192; // 32 MiB
 const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts.
-const INIT_TABLE_PAGES: u64 = 64;
+const INIT_TABLE_PAGES: u64 = 128;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 
@@ -50,6 +50,7 @@ pub fn create() {
     put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
     put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 46, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
     put(t, init_slots::DMA_CONTROL, Cap::new(ObjType::DmaControl, 0, Rights::ALL));
+    put(t, init_slots::CODE_SIGNING, Cap::new(ObjType::CodeSigning, 0, Rights::ALL));
 
     // Image: one frame capability per page, in address order. Code and
     // read-only data were loaded by the substrate from the boot volume, so

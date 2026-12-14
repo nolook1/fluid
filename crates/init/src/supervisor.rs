@@ -22,40 +22,67 @@ use rt::cell as abi;
 use rt::sys::{self, init_slots as slots, kind, label, perm};
 use rt::{ipc, println};
 
-const CELLS: [&[u8]; 7] = [
-    include_bytes!(env!("FLUID_CELL_CONSOLE")),
-    include_bytes!(env!("FLUID_CELL_VIRTIO_BLK")),
-    include_bytes!(env!("FLUID_CELL_VIRTIO_NET")),
-    include_bytes!(env!("FLUID_CELL_FRAMEBUFFER")),
-    include_bytes!(env!("FLUID_CELL_KV")),
-    include_bytes!(env!("FLUID_CELL_FS")),
-    include_bytes!(env!("FLUID_CELL_SHELL")),
+/// Every cell built into init, as a native executable (the address-space
+/// rung). A cell's id (its badge) is its position here plus one.
+const CELLS: [(&str, &[u8]); 10] = [
+    ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
+    ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
+    ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
+    ("framebuffer", include_bytes!(env!("FLUID_CELL_FRAMEBUFFER"))),
+    ("kv", include_bytes!(env!("FLUID_CELL_KV"))),
+    ("fs", include_bytes!(env!("FLUID_CELL_FS"))),
+    ("ping", include_bytes!(env!("FLUID_CELL_PING"))),
+    ("pinger", include_bytes!(env!("FLUID_CELL_PINGER"))),
+    ("shell", include_bytes!(env!("FLUID_CELL_SHELL"))),
+    ("sandbox", include_bytes!(env!("FLUID_CELL_SANDBOX"))),
 ];
 
+/// The same cells' source built to IR (the sandbox rung), for those that
+/// have been.
+const IR_CELLS: [(&str, &[u8]); 3] = [
+    ("console", include_bytes!(env!("FLUID_IR_CONSOLE"))),
+    ("ping", include_bytes!(env!("FLUID_IR_PING"))),
+    ("pinger", include_bytes!(env!("FLUID_IR_PINGER"))),
+];
+
+/// Placement policy, v0: the cells to run on the sandbox rung, chosen at
+/// build time (`FLUID_SANDBOX`, comma-separated). Everything else runs on
+/// the address-space rung. Phase 5 replaces this with a policy cell.
+const SANDBOX: &str = env!("FLUID_SANDBOX");
+
+/// The IR image of `name`, if the placement puts it in the sandbox.
+fn placed(name: &str) -> Option<&'static [u8]> {
+    if !SANDBOX.split(',').any(|n| n == name) {
+        return None;
+    }
+    IR_CELLS.iter().find(|(n, i)| *n == name && !i.is_empty()).map(|(_, i)| *i)
+}
+
 /// Window in init's own space used to fill a cell's pages.
-const SCRATCH: u64 = 0x3000_0000;
+pub(crate) const SCRATCH: u64 = 0x3000_0000;
 const STACK_PAGES: u64 = 16;
 const STACK_TOP: u64 = 0x0000_7000_0000_0000;
 const TABLE_PAGES: u64 = 4;
 const SPACE_PAGES: u64 = 24;
-const CELL_PRIORITY: u64 = 10;
-const PAGE: u64 = 4096;
+pub(crate) const CELL_PRIORITY: u64 = 10;
+pub(crate) const PAGE: u64 = 4096;
 
-const R: u8 = 1;
-const W: u8 = 2;
+pub(crate) const R: u8 = 1;
+pub(crate) const W: u8 = 2;
+pub(crate) const X: u8 = 4;
 const GRANT: u8 = 8;
 
 /// A parsed manifest.
 #[derive(Default)]
-struct Manifest<'a> {
-    name: &'a str,
-    provides: Option<&'a str>,
-    uses: &'a str,
-    ports: Option<(u64, u64)>,
-    irq: Option<u64>,
-    pci: Option<(u32, u32)>,
-    heap: u64,
-    checkpoint: bool,
+pub(crate) struct Manifest<'a> {
+    pub name: &'a str,
+    pub provides: Option<&'a str>,
+    pub uses: &'a str,
+    pub ports: Option<(u64, u64)>,
+    pub irq: Option<u64>,
+    pub pci: Option<(u32, u32)>,
+    pub heap: u64,
+    pub checkpoint: bool,
 }
 
 fn number(s: &str) -> Result<u64, &'static str> {
@@ -66,7 +93,7 @@ fn number(s: &str) -> Result<u64, &'static str> {
     r.map_err(|_| "bad number in manifest")
 }
 
-fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
+pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     let mut m = Manifest::default();
     for line in text.lines().filter(|l| !l.is_empty()) {
         let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
@@ -223,17 +250,81 @@ fn grant_device(d: &Device, mem: u64, space: u64, table: u64, s: &mut Slots) -> 
     }
 }
 
-struct Service {
-    name: &'static str,
-    endpoint: u64,
+pub(crate) struct Service {
+    pub name: &'static str,
+    pub endpoint: u64,
 }
 
 fn page_range(start: u64, end: u64) -> impl Iterator<Item = u64> {
     (boot_abi::align_down(start, PAGE)..boot_abi::align_up(end, PAGE)).step_by(PAGE as usize)
 }
 
-/// Loads and starts one cell. `id` is its badge on the fault endpoint and
-/// on every endpoint it uses.
+/// Copies each page of an ELF image through the scratch window into a new
+/// frame from `mem` and maps it into `space` with its segment's
+/// permissions; `writable(frame, address)` hears of every writable page.
+/// Code pages are vouched for (spec I7) if `trusted`: only for the
+/// sandbox host, which is built into init like the supervisor itself.
+/// Otherwise they are executable only because the cell's space has a
+/// single thread.
+pub(crate) fn load_elf(
+    elf: &Elf<'_>,
+    mem: u64,
+    space: u64,
+    s: &mut Slots,
+    trusted: bool,
+    writable: &mut dyn FnMut(u64, u64),
+) -> Result<(), &'static str> {
+    let me = slots::SELF_CAP_TABLE;
+    let e = |_| "out of memory or slots";
+    for seg in elf.load_segments() {
+        if seg.vaddr + seg.mem_size > abi::HEAP_BASE {
+            return Err("segment outside the cell image area");
+        }
+        let data = elf.segment_data(&seg);
+        let perms = perm::READ
+            | if seg.writable() { perm::WRITE } else { 0 }
+            | if seg.executable() { perm::EXECUTE } else { 0 };
+        for page in page_range(seg.vaddr, seg.vaddr + seg.mem_size) {
+            let f = s.take();
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            let lo = page.max(seg.vaddr);
+            let hi = (page + PAGE).min(seg.vaddr + data.len() as u64);
+            if lo < hi {
+                sys::map(slots::SELF_SPACE, f, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
+                let src = &data[(lo - seg.vaddr) as usize..(hi - seg.vaddr) as usize];
+                // SAFETY: the frame is mapped read-write at SCRATCH and
+                // `lo - page + src.len()` is at most one page.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), (SCRATCH + lo - page) as *mut u8, src.len());
+                }
+                sys::unmap(f).map_err(e)?;
+            }
+            let f = if trusted && seg.executable() { vouch(f, s)? } else { f };
+            sys::map(space, f, page, perms).map_err(|_| "cannot map image page")?;
+            if seg.writable() {
+                writable(f, page);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the frame capability in `f` (filled, unmapped) by a trusted
+/// read+execute one in a new slot, and gives up the writable one, so that
+/// nothing can write the code any more (spec I7, O1).
+pub(crate) fn vouch(f: u64, s: &mut Slots) -> Result<u64, &'static str> {
+    let me = slots::SELF_CAP_TABLE;
+    let (rx, trusted) = (s.take(), s.take());
+    let e = |_| "cannot vouch for code";
+    sys::derive(f, me, rx, R | X, 0).map_err(e)?;
+    sys::vouch(slots::CODE_SIGNING, rx, me, trusted).map_err(e)?;
+    // The trusted copy stays a descendant of the cell's memory, so
+    // revoking that still takes it back.
+    sys::delete(rx).map_err(e)?;
+    sys::delete(f).map_err(e)?;
+    Ok(trusted)
+}
+
 /// Loads and starts one cell, carving everything it gets from `mem` so
 /// that revoking `mem` takes all of it back. Its service endpoint (made by
 /// `register_service`) is the exception: it outlives restarts, so clients
@@ -260,40 +351,12 @@ fn start(
     sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
     sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
 
-    // Image: copy each page through the scratch window, then map it into
-    // the cell with its segment's permissions. The frames are not Trusted,
-    // so code pages are executable only because the cell's space will
-    // have a single thread (I7).
-    for seg in elf.load_segments() {
-        if seg.vaddr + seg.mem_size > abi::HEAP_BASE {
-            return Err("segment outside the cell image area");
+    load_elf(&elf, mem, space, s, false, &mut |f, page| {
+        if nw < writable.len() {
+            writable[nw] = (f, page);
+            nw += 1;
         }
-        let data = elf.segment_data(&seg);
-        let perms = perm::READ
-            | if seg.writable() { perm::WRITE } else { 0 }
-            | if seg.executable() { perm::EXECUTE } else { 0 };
-        for page in page_range(seg.vaddr, seg.vaddr + seg.mem_size) {
-            let f = s.take();
-            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
-            let lo = page.max(seg.vaddr);
-            let hi = (page + PAGE).min(seg.vaddr + data.len() as u64);
-            if lo < hi {
-                sys::map(slots::SELF_SPACE, f, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
-                let src = &data[(lo - seg.vaddr) as usize..(hi - seg.vaddr) as usize];
-                // SAFETY: the frame is mapped read-write at SCRATCH and
-                // `lo - page + src.len()` is at most one page.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), (SCRATCH + lo - page) as *mut u8, src.len());
-                }
-                sys::unmap(f).map_err(e)?;
-            }
-            sys::map(space, f, page, perms).map_err(|_| "cannot map image page")?;
-            if seg.writable() && nw < writable.len() {
-                writable[nw] = (f, page);
-                nw += 1;
-            }
-        }
-    }
+    })?;
 
     // Stack, IPC buffer, heap.
     for i in 0..STACK_PAGES {
@@ -336,43 +399,7 @@ fn start(
     }
     sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
 
-    // Endpoints.
-    if let Some(name) = m.provides {
-        let svc = services.iter().flatten().find(|x| x.name == name).ok_or("service endpoint missing")?;
-        sys::derive(svc.endpoint, table, abi::SERVE, R | W, 0).map_err(e)?;
-    }
-    sys::derive(fault_ep, table, abi::SUPERVISOR, W, id).map_err(e)?;
-    for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
-        if i as u64 >= abi::MAX_USES {
-            return Err("a cell uses too many services");
-        }
-        // `name?` is optional: the slot stays empty if nobody provides it.
-        let (want, optional) = match want.strip_suffix('?') {
-            Some(w) => (w, true),
-            None => (want, false),
-        };
-        match services.iter().flatten().find(|x| x.name == want) {
-            Some(svc) => sys::derive(svc.endpoint, table, abi::USES + i as u64, W | GRANT, id).map_err(e)?,
-            None if optional => {}
-            None => return Err("uses a service nobody provides"),
-        }
-    }
-
-    // Devices.
-    let mut confined = None;
-    if let Some((ven, dev)) = m.pci {
-        let d = pci_device(ven, dev)?;
-        confined = Some(grant_device(&d, mem, space, table, s)?);
-    }
-    if let Some((first, count)) = m.ports {
-        sys::ports_split(slots::IO_PORTS, first, count, table, abi::PORTS).map_err(|_| "ports refused")?;
-    }
-    if let Some(line) = m.irq {
-        sys::irq_create(slots::INTERRUPT_CONTROL, line, true, table, abi::IRQ).map_err(|_| "interrupt refused")?;
-        let n = s.take();
-        sys::retype(mem, kind::NOTIFICATION, 1, me, n).map_err(e)?;
-        sys::derive(n, table, abi::IRQ_NOTE, R | W, 0).map_err(e)?;
-    }
+    let confined = grant(&m, 0, id, table, mem, space, fault_ep, services, s)?;
 
     let fault = s.take();
     sys::derive(fault_ep, me, fault, W, id).map_err(e)?;
@@ -387,11 +414,79 @@ fn start(
     Ok((m.name, thread))
 }
 
+/// Gives a cell what its manifest asks for: its service endpoint, the
+/// endpoints it uses (badged with `id`), its device, ports and interrupt.
+/// Slots are the `rt::cell` layout plus `base` (a window of the sandbox
+/// host's table for an IR cell). Returns whether the device's DMA is
+/// confined, if it has one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grant(
+    m: &Manifest<'_>,
+    base: u64,
+    id: u64,
+    table: u64,
+    mem: u64,
+    space: u64,
+    fault_ep: u64,
+    services: &[Option<Service>],
+    s: &mut Slots,
+) -> Result<Option<bool>, &'static str> {
+    let me = slots::SELF_CAP_TABLE;
+    let e = |_| "out of memory or slots";
+    if let Some(name) = m.provides {
+        let svc = services.iter().flatten().find(|x| x.name == name).ok_or("service endpoint missing")?;
+        sys::derive(svc.endpoint, table, base + abi::SERVE, R | W, 0).map_err(e)?;
+    }
+    sys::derive(fault_ep, table, base + abi::SUPERVISOR, W, id).map_err(e)?;
+    for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
+        if i as u64 >= abi::MAX_USES {
+            return Err("a cell uses too many services");
+        }
+        // `name?` is optional: the slot stays empty if nobody provides it.
+        let (want, optional) = match want.strip_suffix('?') {
+            Some(w) => (w, true),
+            None => (want, false),
+        };
+        match services.iter().flatten().find(|x| x.name == want) {
+            Some(svc) => sys::derive(svc.endpoint, table, base + abi::USES + i as u64, W | GRANT, id).map_err(e)?,
+            None if optional => {}
+            None => return Err("uses a service nobody provides"),
+        }
+    }
+    let mut confined = None;
+    if let Some((ven, dev)) = m.pci {
+        if base != 0 {
+            return Err("PCI devices are not offered on the sandbox rung yet");
+        }
+        let d = pci_device(ven, dev)?;
+        confined = Some(grant_device(&d, mem, space, table, s)?);
+    }
+    if let Some((first, count)) = m.ports {
+        sys::ports_split(slots::IO_PORTS, first, count, table, base + abi::PORTS).map_err(|_| "ports refused")?;
+    }
+    if let Some(line) = m.irq {
+        sys::irq_create(slots::INTERRUPT_CONTROL, line, true, table, base + abi::IRQ)
+            .map_err(|_| "interrupt refused")?;
+        let n = s.take();
+        sys::retype(mem, kind::NOTIFICATION, 1, me, n).map_err(e)?;
+        sys::derive(n, table, base + abi::IRQ_NOTE, R | W, 0).map_err(e)?;
+    }
+    Ok(confined)
+}
+
+/// The manifest of a cell's native image.
+fn native_manifest(image: &'static [u8]) -> Result<&'static str, &'static str> {
+    manifest(&Elf::parse(image).map_err(|_| "not a valid ELF executable")?)
+}
+
 /// Creates the endpoint for the service a cell provides, from init's own
 /// memory.
-fn register_service(image: &'static [u8], services: &mut [Option<Service>], s: &mut Slots) -> Result<(), &'static str> {
-    let elf = Elf::parse(image).map_err(|_| "not a valid ELF executable")?;
-    let Some(name) = parse(manifest(&elf)?)?.provides else { return Ok(()) };
+fn register_service(
+    manifest: &'static str,
+    services: &mut [Option<Service>],
+    s: &mut Slots,
+) -> Result<(), &'static str> {
+    let Some(name) = parse(manifest)?.provides else { return Ok(()) };
     let ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, ep).map_err(|_| "out of memory")?;
     let free = services.iter_mut().find(|x| x.is_none()).ok_or("too many services")?;
@@ -419,40 +514,119 @@ struct Cell {
     /// TSC when the cell last crashed, until it reports ready again.
     crashed_at: u64,
     thread: u64,
+    /// This is the sandbox host, holding the IR cells placed there.
+    sandbox: bool,
+}
+
+/// Pages of memory the sandbox host and its IR cells are carved from.
+const SANDBOX_PAGES: u64 = 2048;
+
+/// The IR cells placed in the sandbox, with their ids. (Not on the heap:
+/// it is reused whenever nothing on it is live.)
+fn sandbox_members() -> crate::sandbox::Members {
+    let mut m = crate::sandbox::Members::default();
+    for (i, (name, _)) in CELLS.iter().enumerate() {
+        if let Some(image) = placed(name)
+            && m.len < m.items.len()
+        {
+            m.items[m.len] = crate::sandbox::Member { name, image, id: i as u64 + 1 };
+            m.len += 1;
+        }
+    }
+    m
 }
 
 pub fn run(s: &mut Slots) -> ! {
     let fault_ep = s.take();
     sys::retype(slots::MEMORY, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, fault_ep).expect("fault endpoint");
-    let mut services: [Option<Service>; 8] = Default::default();
-    let mut cells: [Option<Cell>; 8] = Default::default();
-    let mut ckpts: [Checkpoint; 8] = [const { Checkpoint::new() }; 8];
-    for (i, image) in CELLS.iter().enumerate() {
-        if image.is_empty() {
+    let mut services: [Option<Service>; 16] = Default::default();
+    let mut cells: [Option<Cell>; 16] = Default::default();
+    let mut ckpts: [Checkpoint; 16] = [const { Checkpoint::new() }; 16];
+    let sandboxed = CELLS.iter().any(|(name, _)| placed(name).is_some());
+    if sandboxed && let Err(why) = crate::heap::init(s) {
+        println!("supervisor: no heap for the IR compiler: {why}");
+    }
+    // Every service endpoint first, so that start order does not matter.
+    let mut ok = [false; 16];
+    for (i, (name, image)) in CELLS.iter().enumerate() {
+        if image.is_empty() || *name == "sandbox" {
+            continue;
+        }
+        let text = match placed(name) {
+            Some(ir) => crate::sandbox::manifest(ir),
+            None => native_manifest(image),
+        };
+        match text.and_then(|t| register_service(t, &mut services, s)) {
+            Ok(()) => ok[i] = true,
+            Err(why) => println!("supervisor: cell {name} not started: {why}"),
+        }
+    }
+    let host = CELLS.iter().position(|(name, _)| *name == "sandbox").expect("sandbox host");
+    if sandboxed && !CELLS[host].1.is_empty() {
+        let id = host as u64 + 1;
+        let mem = s.take();
+        let first_slot = s.0;
+        let members = sandbox_members();
+        let r = sys::retype(slots::MEMORY, kind::MEMORY, SANDBOX_PAGES, slots::SELF_CAP_TABLE, mem)
+            .map_err(|_| "out of memory")
+            .and_then(|_| crate::sandbox::start(CELLS[host].1, members.get(), id, mem, fault_ep, &services, s));
+        match r {
+            Ok(thread) => {
+                for m in members.get() {
+                    println!("supervisor: started cell {} (badge {}) in the sandbox", m.name, m.id);
+                }
+                cells[host] = Some(Cell {
+                    name: "sandbox",
+                    image: CELLS[host].1,
+                    mem,
+                    first_slot,
+                    end_slot: s.0,
+                    restarts: 0,
+                    crashed_at: 0,
+                    thread,
+                    sandbox: true,
+                });
+            }
+            Err(why) => println!("supervisor: sandbox not started: {why}"),
+        }
+    }
+    for (i, (name, image)) in CELLS.iter().enumerate() {
+        if !ok[i] || placed(name).is_some() {
             continue;
         }
         let id = i as u64 + 1;
         let mem = s.take();
         if sys::retype(slots::MEMORY, kind::MEMORY, CELL_PAGES, slots::SELF_CAP_TABLE, mem).is_err() {
-            println!("supervisor: out of memory for cell {i}");
-            continue;
-        }
-        if let Err(why) = register_service(image, &mut services, s) {
-            println!("supervisor: cell {i} not started: {why}");
+            println!("supervisor: out of memory for cell {name}");
             continue;
         }
         let first_slot = s.0;
         match start(image, id, mem, fault_ep, &services, s, &mut ckpts[i]) {
             Ok((name, thread)) => {
                 println!("supervisor: started cell {name} (badge {id})");
-                cells[i] =
-                    Some(Cell { name, image, mem, first_slot, end_slot: s.0, restarts: 0, crashed_at: 0, thread });
+                cells[i] = Some(Cell {
+                    name,
+                    image,
+                    mem,
+                    first_slot,
+                    end_slot: s.0,
+                    restarts: 0,
+                    crashed_at: 0,
+                    thread,
+                    sandbox: false,
+                });
             }
-            Err(why) => println!("supervisor: cell {i} not started: {why}"),
+            Err(why) => println!("supervisor: cell {name} not started: {why}"),
         }
     }
-    let n = cells.iter().flatten().count();
-    println!("supervisor: {n} cells running, each in its own address space");
+    let n = cells.iter().flatten().filter(|c| !c.sandbox).count();
+    match cells.iter().flatten().any(|c| c.sandbox) {
+        true => println!(
+            "supervisor: {n} cells running in their own address spaces, {} in the sandbox ({SANDBOX})",
+            sandbox_members().len
+        ),
+        false => println!("supervisor: {n} cells running, each in its own address space"),
+    }
     let tsc_khz = sys::tsc_khz().max(1);
     let mut reply = false;
     loop {
@@ -527,8 +701,13 @@ fn restart(cell: &mut Cell, id: u64, fault_ep: u64, services: &[Option<Service>]
         let _ = sys::delete(slot); // device frames and the fault badge copy
     }
     let mut s = Slots(cell.first_slot);
-    match start(cell.image, id, cell.mem, fault_ep, services, &mut s, ckpt) {
-        Ok((_, thread)) => cell.thread = thread,
+    let r = if cell.sandbox {
+        crate::sandbox::start(cell.image, sandbox_members().get(), id, cell.mem, fault_ep, services, &mut s)
+    } else {
+        start(cell.image, id, cell.mem, fault_ep, services, &mut s, ckpt).map(|(_, t)| t)
+    };
+    match r {
+        Ok(thread) => cell.thread = thread,
         Err(why) => println!("supervisor: {} could not be restarted: {why}", cell.name),
     }
 }

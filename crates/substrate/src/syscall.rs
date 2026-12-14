@@ -82,6 +82,7 @@ pub fn dispatch(t: u64) {
             crate::iommu::map(s.object, slot, f, a2, a3)
         }),
         sys::IRQ_BIND => irq_bind(t, a0, a1),
+        sys::VOUCH => vouch(t, a0, a1, a2, a3),
         sys::IRQ_ACK => {
             object::lookup(t, a0, Some(ObjType::Interrupt), Rights::NONE).map(|(_, c)| irq::ack(c.object as u32))
         }
@@ -194,6 +195,22 @@ fn derive(t: u64, src: u64, dest_table: u64, dest_index: u64, rights: u64, badge
             cap::CapError::InsufficientRights => Error::InsufficientRights,
             _ => Error::InvalidArgument,
         })?;
+    take_ref(&new);
+    Ok(())
+}
+
+/// Spec I7, O1: only the holder of the `CodeSigning` capability may mark
+/// code as trusted.
+fn vouch(t: u64, signing: u64, frame: u64, dest_table: u64, dest_index: u64) -> Result<(), Error> {
+    object::lookup(t, signing, Some(ObjType::CodeSigning), Rights::NONE)?;
+    let (sslot, _) = object::lookup(t, frame, Some(ObjType::Frame), Rights::NONE)?;
+    let (_, tcap) = object::lookup(t, dest_table, Some(ObjType::CapTable), Rights::WRITE)?;
+    let dest = object::slot_ref(tcap.object, dest_index).ok_or(Error::InvalidArgument)?;
+    let new = cap::vouch(&mut object::Slots, sslot, dest).map_err(|e| match e {
+        cap::CapError::SlotOccupied => Error::SlotOccupied,
+        cap::CapError::InsufficientRights => Error::InsufficientRights,
+        _ => Error::InvalidArgument,
+    })?;
     take_ref(&new);
     Ok(())
 }

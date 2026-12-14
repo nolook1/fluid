@@ -7,11 +7,22 @@ use substrate_core::abi::{self, IpcBuffer, Passport, sys as nr};
 /// This thread's IPC buffer. Every cell's buffer is mapped at
 /// [`abi::INIT_IPC_BUFFER`] (the supervisor sets it up the same way the
 /// substrate does for init).
+#[cfg(not(target_arch = "x86"))]
 pub fn buffer() -> &'static mut IpcBuffer {
     // SAFETY: the page at this address is the thread's IPC buffer, mapped
     // read-write for the life of the cell; cells are single-threaded, so
     // no other reference to it is live while one returned here is used.
     unsafe { &mut *(abi::INIT_IPC_BUFFER as *mut IpcBuffer) }
+}
+
+/// An IR cell's IPC buffer is in its own memory; the sandbox host copies
+/// it to and from the real one around each system call.
+#[cfg(target_arch = "x86")]
+pub fn buffer() -> &'static mut IpcBuffer {
+    static mut BUFFER: IpcBuffer = unsafe { core::mem::zeroed() };
+    // SAFETY: as above: one thread runs the cell's code at a time (the
+    // host serialises direct calls with the cell's own thread).
+    unsafe { &mut *(&raw mut BUFFER) }
 }
 
 fn load(words: &[u64], caps: &[u64]) -> (u64, [u64; 4]) {

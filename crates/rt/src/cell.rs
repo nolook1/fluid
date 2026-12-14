@@ -73,6 +73,17 @@ pub fn dma_address(slot: u64, iova: u64) -> Result<u64, crate::sys::Error> {
 }
 
 /// Maps a frame received in `slot` read-write and returns its address.
+/// In an IR cell the sandbox host picks the address, inside the cell's
+/// memory, and returns it.
+#[cfg(target_arch = "x86")]
+pub fn map_attached(slot: u64) -> Result<u64, crate::sys::Error> {
+    let rw = substrate_core::abi::perm::READ | substrate_core::abi::perm::WRITE;
+    let (rax, r) = crate::sys::raw(crate::sys::sys::MAP, [SELF_SPACE, slot, 0, rw, 0, 0]);
+    crate::sys::check(rax).map(|_| r[0])
+}
+
+/// Maps a frame received in `slot` read-write and returns its address.
+#[cfg(not(target_arch = "x86"))]
 pub fn map_attached(slot: u64) -> Result<u64, crate::sys::Error> {
     let vaddr = ATTACH_BASE + slot * 4096;
     crate::sys::map(SELF_SPACE, slot, vaddr, substrate_core::abi::perm::READ | substrate_core::abi::perm::WRITE)
@@ -104,22 +115,38 @@ macro_rules! manifest {
 
 /// Entry point and panic handler for a cell: `cell_main!(main)` where
 /// `fn main() -> !`.
+///
+/// An IR cell also exports `fluid_dispatch`, through which the sandbox
+/// host calls the cell's server loop directly when its client is an IR
+/// cell in the same sandbox (see [`crate::idl::dispatch_direct`]).
 #[macro_export]
 macro_rules! cell_main {
     ($main:path) => {
+        #[cfg(not(target_arch = "x86"))]
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text.entry")]
         extern "sysv64" fn _start() -> ! {
             $main()
         }
 
+        #[cfg(target_arch = "x86")]
+        #[unsafe(no_mangle)]
+        extern "C" fn _start() {
+            $main()
+        }
+
+        #[cfg(target_arch = "x86")]
+        #[unsafe(no_mangle)]
+        extern "C" fn fluid_dispatch(label: u64, w0: u64, w1: u64, w2: u64, w3: u64, info: u64, badge: u64) -> u64 {
+            $crate::idl::dispatch_direct(label, [w0, w1, w2, w3], info, badge)
+        }
+
         #[panic_handler]
         fn panic(info: &core::panic::PanicInfo) -> ! {
             $crate::println!("\npanic in cell: {info}");
-            // An invalid-opcode fault goes to the supervisor, which decides
-            // what happens to the cell.
-            // SAFETY: `ud2` only raises #UD; nothing after it runs.
-            unsafe { core::arch::asm!("ud2", options(noreturn)) }
+            // An invalid-opcode fault (or, in an IR cell, a trap) goes to
+            // the supervisor, which decides what happens to the cell.
+            $crate::sys::abort()
         }
     };
 }

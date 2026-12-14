@@ -149,6 +149,11 @@ pub fn decode(bytes: &[u8]) -> Result<Module, Error> {
         }
         m.funcs.push(Func { sig, locals, blocks });
     }
+    for _ in 0..i.count(2)? {
+        let name = i.bytes()?;
+        let bytes = i.bytes()?;
+        m.custom.push(Custom { name, bytes });
+    }
     if i.at != bytes.len() {
         return Err(i.err("trailing bytes"));
     }

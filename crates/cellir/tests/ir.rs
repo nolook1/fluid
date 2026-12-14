@@ -329,7 +329,9 @@ fn encoding_round_trips() {
     m.funcs[1].blocks[0].insts.push(Inst::Un { op: UnOp::Extend32, dst: 0, src: 0 });
     m.funcs[1].blocks[0].insts.push(Inst::CallIndirect { sig: 1, index: 2, args: vec![], ret: None });
     m.funcs[1].blocks.push(block(vec![], Term::Switch { index: 2, targets: vec![0, 1, 2], default: 1 }));
+    m.custom = vec![Custom { name: b"fluid.manifest".to_vec(), bytes: b"name=test\n".to_vec() }];
     let bytes = encode(&m);
+    assert_eq!(decode(&bytes).as_ref().map(|d| d.custom(b"fluid.manifest")), Ok(Some(&b"name=test\n"[..])));
     assert_eq!(decode(&bytes), Ok(m));
 }
 

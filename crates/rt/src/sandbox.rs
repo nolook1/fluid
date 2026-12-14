@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The sandbox rung: how the supervisor hands IR cells to the sandbox
+//! host (`crates/cells/src/bin/sandbox.rs`).
+//!
+//! The host is one address space holding several IR cells ("instances").
+//! The supervisor compiles each cell's IR, maps the code read+execute
+//! (vouched for, spec I7), maps the cell's linear memory, writes one
+//! [`Instance`] record per cell, and starts one host thread per cell.
+//! Instance `k`'s capabilities live in a window of the host's table:
+//! the cell's slot `s` (in the usual `rt::cell` layout) is host slot
+//! `slot(k, s)`. The cell reaches the substrate only through the host,
+//! which translates slots and addresses (see `rt::sys::raw`).
+
+/// Most IR cells in one sandbox.
+pub const MAX_INSTANCES: u64 = 8;
+/// Capability slots per instance: the `rt::cell` layout up to
+/// [`crate::cell::HEAP_FRAMES`] (IR cells have no heap frames yet).
+pub const WINDOW: u64 = crate::cell::HEAP_FRAMES;
+/// Host slot of instance `k`'s window.
+pub const SLOT_BASE: u64 = 256;
+/// The host's own capability table (to move capabilities between
+/// windows for direct calls).
+pub const HOST_TABLE: u64 = 17;
+/// Host slots of the frames behind each instance's attach window,
+/// [`ATTACH_PAGES`] per instance.
+pub const ATTACH_SLOTS: u64 = 64;
+/// Pages at the end of each instance's memory where frames it receives
+/// are mapped (`rt::cell::map_attached`).
+pub const ATTACH_PAGES: u64 = 16;
+
+/// Where the supervisor puts instance `k`'s record, code, memory, stack
+/// and IPC buffer in the host's address space.
+pub const fn info(k: u64) -> u64 {
+    0x0000_5000_0000_0000 + k * 0x10_0000
+}
+pub const fn code(k: u64) -> u64 {
+    0x0000_5100_0000_0000 + k * 0x1_0000_0000
+}
+pub const fn memory(k: u64) -> u64 {
+    0x0000_6000_0000_0000 + k * 0x2_0000_0000
+}
+pub const STACK_PAGES: u64 = 32;
+pub const fn stack_top(k: u64) -> u64 {
+    0x0000_7000_0000_0000 - k * 0x100_0000
+}
+pub const fn ipc_buffer(k: u64) -> u64 {
+    substrate_core::abi::INIT_IPC_BUFFER + k * 4096
+}
+
+/// Host slot of instance `k`'s slot `s`, if `s` is in its window.
+pub const fn slot(k: u64, s: u64) -> Option<u64> {
+    if s >= 1 && s < WINDOW { Some(SLOT_BASE + k * WINDOW + s) } else { None }
+}
+
+/// What the compiled code sees of its instance. Must match
+/// `cellir::x64::Ctx` field for field (`crates/cellir/tests/x64.rs`
+/// checks it).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ctx {
+    pub mem_base: u64,
+    pub mem_size: u64,
+    pub globals: u64,
+    pub table: u64,
+    pub host: u64,
+    pub saved_rsp: u64,
+    pub result: u64,
+    pub depth: u64,
+    pub stack_limit: u64,
+    pub mem_max_pages: u64,
+}
+
+/// Imports the host provides, by number; `Instance::imports` maps the
+/// module's import index to one of these.
+pub mod import {
+    pub const SYSCALL: u8 = 1;
+    pub const RDTSC: u8 = 2;
+    pub const ABORT: u8 = 3;
+    pub const MAX: usize = 8;
+}
+
+/// Trap codes the compiled code returns. Must match
+/// `cellir::x64::code` (checked in `crates/cellir/tests/x64.rs`).
+pub mod trap {
+    pub const NAMES: [&str; 9] = [
+        "none",
+        "unreachable",
+        "out-of-bounds memory access",
+        "division by zero",
+        "overflow",
+        "bad indirect call",
+        "signature mismatch",
+        "stack exhausted",
+        "host",
+    ];
+    pub const HOST: u32 = 8;
+}
+
+/// No instance (in `Instance::routes`).
+pub const NONE: u8 = 0xff;
+
+/// One IR cell in the sandbox. The supervisor fills it in; the host owns
+/// it afterwards.
+#[repr(C)]
+pub struct Instance {
+    pub ctx: Ctx,
+    /// This instance's number in the sandbox.
+    pub index: u64,
+    /// Where its code is mapped.
+    pub code: u64,
+    /// The cell's name, NUL-padded.
+    pub name: [u8; 16],
+    /// The cell's badge (its supervisor id).
+    pub id: u64,
+    /// Offsets in the code of `_start` and of `fluid_dispatch` (0: none).
+    /// The entry trampoline is at offset 0.
+    pub start: u64,
+    pub dispatch: u64,
+    /// Host import number of each of the module's imports.
+    pub imports: [u8; import::MAX],
+    /// For each service in the cell's `uses=` list: the instance in this
+    /// sandbox that provides it (calls to it become direct calls), or
+    /// [`NONE`].
+    pub routes: [u8; crate::cell::MAX_USES as usize],
+    /// Where the attach window starts in the cell's memory.
+    pub attach_base: u64,
+    // The host's state.
+    /// Pages of the attach window in use (bit mask).
+    pub attach_used: u64,
+    /// Held by the thread running this instance's code.
+    pub lock: core::sync::atomic::AtomicU64,
+    /// Direct calls into this instance in progress; while there are any,
+    /// its blocking system calls keep the lock.
+    pub nested: u64,
+    /// The cell's IPC buffer (an address in its memory), as last seen.
+    pub ipc: u64,
+    /// The cell's server loop is running (it reported ready), so the host
+    /// may call its `fluid_dispatch`.
+    pub serving: u64,
+    /// Direct calls this cell made, and the cycles the host spent on them
+    /// outside the server's handler (the rung's own crossing cost).
+    pub direct_calls: u64,
+    pub direct_cycles: u64,
+    /// Cycles spent in the servers' handlers for those calls.
+    pub served_cycles: u64,
+    /// Cycles the last direct call spent in the server's handler.
+    pub handler_cycles: u64,
+}
+
+impl Instance {
+    pub fn name(&self) -> &str {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+}

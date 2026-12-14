@@ -16,3 +16,4 @@ bench = false
 boot-abi = { path = "../boot-abi" }
 substrate-core = { path = "../substrate-core" }
 rt = { path = "../rt" }
+cellir = { path = "../cellir" }

@@ -121,7 +121,16 @@ pub fn invoke(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) 
                 }
                 return Err(err::RESTARTED);
             }
-            r => return reply(r),
+            r => match reply(r) {
+                // The server was restarted between requests and lost the
+                // frame we attached: hand it over again and retry (it did
+                // nothing, so this is safe for every replay class).
+                Err(err::NOT_ATTACHED) if attached != 0 && tries < MAX_REPLAYS => {
+                    tries += 1;
+                    let _ = attach(ep, attached);
+                }
+                other => return other,
+            },
         }
     }
 }
@@ -148,43 +157,85 @@ pub fn serve(
     mut dispatch: impl FnMut(&Msg) -> Result<u64, u64>,
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
 ) -> ! {
-    let mut slot = first_cap_slot;
+    let slot = core::cell::Cell::new(first_cap_slot);
     let checkpointed = crate::sys::identify(crate::cell::CHECKPOINT).is_ok();
     let commit = || {
         if checkpointed {
             let _ = crate::sys::call(crate::cell::CHECKPOINT, crate::cell::COMMIT, [0; 4]);
         }
     };
-    commit();
-    let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::cell::READY, [0; 4]);
-    let mut next = ipc::recv(ep, &[slot]);
-    loop {
-        let result = match next {
-            Ok(m) => {
-                BADGE.store(m.badge, Ordering::Relaxed);
-                if m.label == ATTACH {
-                    if m.caps == 1 {
-                        let r = attach(slot);
-                        slot += 1;
-                        r
-                    } else {
-                        Err(err::INVALID)
-                    }
-                } else {
-                    dispatch(&m)
-                }
+    // One request, from either an IPC message or a direct call: returns
+    // the reply label and value.
+    let mut handle = |m: &Msg| -> (u64, u64) {
+        BADGE.store(m.badge, Ordering::Relaxed);
+        let result = if m.label == ATTACH {
+            if m.caps == 1 {
+                let r = attach(slot.get());
+                slot.set(slot.get() + 1);
+                r
+            } else {
+                Err(err::INVALID)
             }
-            Err(e) => Err(e as u64),
-        };
-        let (label, value) = match result {
-            Ok(v) => (OK, v),
-            Err(e) => (ERR, e),
+        } else {
+            dispatch(m)
         };
         // The request is complete: this state is the new checkpoint. A
         // crash in the next request rolls back to here.
         commit();
-        next = ipc::reply_recv(ep, label, &[value], &[slot]);
+        match result {
+            Ok(v) => (OK, v),
+            Err(e) => (ERR, e),
+        }
+    };
+    commit();
+    #[cfg(target_arch = "x86")]
+    {
+        let h: *mut (dyn FnMut(&Msg) -> (u64, u64) + '_) = &mut handle;
+        // SAFETY: this function never returns, so `handle` lives for the
+        // rest of the cell; only the lifetime is erased.
+        unsafe { *(&raw mut DIRECT) = Some(core::mem::transmute(h)) };
     }
+    let _ = crate::sys::send(crate::cell::SUPERVISOR, crate::cell::READY, [0; 4]);
+    let mut next = ipc::recv(ep, &[slot.get()]);
+    loop {
+        let (label, value) = match next {
+            Ok(m) => handle(&m),
+            Err(e) => (ERR, e as u64),
+        };
+        next = ipc::reply_recv(ep, label, &[value], &[slot.get()]);
+    }
+}
+
+/// The server loop's request handler, for direct calls (IR cells only).
+#[cfg(target_arch = "x86")]
+static mut DIRECT: Option<*mut (dyn FnMut(&Msg) -> (u64, u64) + 'static)> = None;
+
+/// A direct call from the sandbox host: an IR client in the same sandbox
+/// called this cell's endpoint, and the host runs the request here, on
+/// the client's thread, instead of sending a message. `info` is the
+/// message info word (word and capability counts); words past 4 and the
+/// passport are already in this cell's IPC buffer, and a capability in
+/// the slot the server loop last offered. The reply label and value go to
+/// words 0 and 1 of the IPC buffer. Returns 0, or 1 if the cell is not
+/// serving yet (the host then sends a real message instead).
+#[cfg(target_arch = "x86")]
+pub fn dispatch_direct(label: u64, words: [u64; 4], info: u64, badge: u64) -> u64 {
+    // SAFETY: set once by `serve`, which never returns; the host runs one
+    // request at a time per cell.
+    let Some(h) = (unsafe { *(&raw const DIRECT) }) else { return 1 };
+    let m = Msg {
+        badge,
+        label,
+        words,
+        word_count: substrate_core::abi::info_words(info),
+        caps: substrate_core::abi::info_caps(info),
+    };
+    // SAFETY: as above.
+    let (l, v) = unsafe { (*h)(&m) };
+    let b = ipc::buffer();
+    b.words[0] = l;
+    b.words[1] = v;
+    0
 }
 
 /// Reads the arguments of a received message.

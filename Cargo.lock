@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "cellir"
 version = "0.1.0"
+dependencies = [
+ "rt",
+]
 
 [[package]]
 name = "cells"
@@ -28,6 +31,7 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "boot-abi",
+ "cellir",
  "rt",
  "substrate-core",
 ]

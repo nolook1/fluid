@@ -2,10 +2,12 @@
 //! System-call wrappers (ABI: `substrate_core::abi`). One function per
 //! call; the message-level API is in `crate::ipc`.
 
+#[cfg(not(target_arch = "x86"))]
 use core::arch::asm;
 pub use substrate_core::abi::{Error, init_slots, kind, label, perm, sys};
 
 /// Raw system call: returns (rax, rdi, rsi, rdx, r10, r8, r9).
+#[cfg(not(target_arch = "x86"))]
 #[inline(always)]
 pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
     let (rax, rdi, rsi, rdx, r10, r8, r9);
@@ -27,6 +29,57 @@ pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
         )
     };
     (rax, [rdi, rsi, rdx, r10, r8, r9])
+}
+
+// The cell IR target (`codegen/targets/fluid-cell.json`, the only x86
+// target cells are built for): an IR cell cannot execute `syscall`. Its
+// only way out is its imports, which the sandbox host provides (see
+// `crates/cells/src/bin/sandbox.rs`). The host checks every argument and
+// translates capability slots and addresses before making the call for it.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" {
+    /// A system call on behalf of the cell: `out` receives the six result
+    /// registers, `ipc` is the cell's IPC buffer (in its own memory).
+    fn fluid_syscall(
+        nr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        out: *mut [u64; 6],
+        ipc: *mut substrate_core::abi::IpcBuffer,
+    ) -> u64;
+    /// Reads the time-stamp counter.
+    fn fluid_rdtsc() -> u64;
+    /// Ends the cell with a trap (the host reports it as a crash).
+    fn fluid_abort() -> !;
+}
+
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
+    let mut out = [0u64; 6];
+    // SAFETY: the host reads and writes only the cell's own memory, and
+    // only `out` and the IPC buffer there.
+    let rax = unsafe { fluid_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5], &mut out, crate::ipc::buffer()) };
+    (rax, out)
+}
+
+/// Crashes the cell: the supervisor (or the sandbox host) decides what
+/// happens next.
+#[cfg(target_arch = "x86")]
+pub fn abort() -> ! {
+    // SAFETY: the host never returns from this import.
+    unsafe { fluid_abort() }
+}
+
+/// Crashes the cell: the supervisor decides what happens next.
+#[cfg(not(target_arch = "x86"))]
+pub fn abort() -> ! {
+    // SAFETY: `ud2` only raises #UD; nothing after it runs.
+    unsafe { asm!("ud2", options(noreturn)) }
 }
 
 pub(crate) fn check(rax: u64) -> Result<(), Error> {
@@ -197,6 +250,12 @@ pub fn protect(frame: u64, perms: u64) -> Result<(), Error> {
     check(raw(sys::PROTECT, [frame, perms, 0, 0, 0, 0]).0)
 }
 
+/// Places a `Trusted` read+execute copy of `frame` at `index` of `table`
+/// (spec I7, O1). Needs the `CodeSigning` capability.
+pub fn vouch(code_signing: u64, frame: u64, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::VOUCH, [code_signing, frame, table, index, 0, 0]).0)
+}
+
 /// Registers of a stopped thread, in the order rax rbx rcx rdx rsi rdi rbp
 /// r8–r15 rip rsp rflags.
 pub type Registers = [u64; 18];
@@ -224,10 +283,18 @@ pub fn tsc_khz() -> u64 {
 }
 
 /// Reads the time-stamp counter.
+#[cfg(not(target_arch = "x86"))]
 pub fn rdtsc() -> u64 {
     // SAFETY: rdtsc only reads the counter; the substrate leaves it
     // readable from user mode.
     unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Reads the time-stamp counter (through the sandbox host).
+#[cfg(target_arch = "x86")]
+pub fn rdtsc() -> u64 {
+    // SAFETY: the import only reads the counter.
+    unsafe { fluid_rdtsc() }
 }
 
 pub fn irq_ack(irq: u64) -> Result<(), Error> {

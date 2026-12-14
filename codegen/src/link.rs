@@ -8,10 +8,14 @@
 //! starts after the data (`__heap_base`). Table slot 0 is the null
 //! function pointer. Functions that no object defines become imports,
 //! named by their symbol.
+//!
+//! Statics of the cell's own crate placed in a `.fluid_*` link section
+//! (such as `rt::manifest!`'s `.fluid_manifest`) become custom sections
+//! named `fluid.*`, which is where the supervisor reads the manifest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use cellir::{Data, Export, Global, Import, Inst, Module, Sig, Ty};
+use cellir::{Custom, Data, Export, Global, Import, Inst, Module, Sig, Ty};
 
 use crate::object::{Kind, Object};
 
@@ -137,6 +141,15 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
         }
     }
     drop(want_fn);
+    for &(oi, fi) in &live_f {
+        let f = &objs[oi].funcs[fi];
+        if !f.unsupported.is_empty() {
+            eprintln!(
+                "warning: cellir: {} is reachable but was not compiled ({}); calling it traps",
+                f.name, f.unsupported
+            );
+        }
+    }
 
     // Data layout.
     let mut addr: HashMap<&str, u32> = HashMap::new();
@@ -220,10 +233,25 @@ pub fn link(roots: &[Object], libs: &[Object]) -> Result<Module, String> {
             m.data.push(Data { offset: addr[d.name.as_str()], bytes });
         }
     }
+    for o in roots {
+        for d in o.data.iter().filter(|d| d.section.starts_with(".fluid_")) {
+            let name = format!("fluid.{}", &d.section[".fluid_".len()..]).into_bytes();
+            if m.custom.iter().any(|c| c.name == name) {
+                return Err(format!("two statics in section {}", d.section));
+            }
+            m.custom.push(Custom { name, bytes: d.bytes.clone() });
+        }
+    }
     m.table = table;
     m.globals = vec![Global { ty: Ty::I32, mutable: true, init: STACK as u64 }];
     m.mem_min = (heap_base.div_ceil(cellir::PAGE) as u32).max(1);
     m.mem_max = m.mem_min + HEAP_PAGES;
-    cellir::validate(&m).map_err(|e| format!("linked module is invalid: {e:?}"))?;
+    cellir::validate(&m).map_err(|e| {
+        let cellir::validate::Error::At { func, .. } = e;
+        let name = live_f
+            .get((func as usize).wrapping_sub(m.imports.len()))
+            .map_or("", |&(oi, fi)| objs[oi].funcs[fi].name.as_str());
+        format!("linked module is invalid: {e:?} {name}")
+    })?;
     Ok(m)
 }

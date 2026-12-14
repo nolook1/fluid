@@ -167,11 +167,18 @@ impl<'tcx> Cgu<'tcx> {
         let bytes = a.inspect_with_uninit_and_ptr_outside_interpreter(0..a.len()).to_vec();
         let align = a.align.bytes() as u32;
         let ptrs: Vec<(Size, AllocId)> = a.provenance().ptrs().iter().map(|(o, p)| (*o, p.alloc_id())).collect();
-        self.emit_data(name.clone(), align, bytes, ptrs)?;
+        self.emit_data(name.clone(), String::new(), align, bytes, ptrs)?;
         Ok(name)
     }
 
-    fn emit_data(&mut self, name: String, align: u32, bytes: Vec<u8>, ptrs: Vec<(Size, AllocId)>) -> R<()> {
+    fn emit_data(
+        &mut self,
+        name: String,
+        section: String,
+        align: u32,
+        bytes: Vec<u8>,
+        ptrs: Vec<(Size, AllocId)>,
+    ) -> R<()> {
         let mut relocs = Vec::new();
         for (off, target) in ptrs {
             let o = off.bytes() as usize;
@@ -179,7 +186,7 @@ impl<'tcx> Cgu<'tcx> {
             let (kind, target) = self.alloc_target(target)?;
             relocs.push(DataReloc { offset: o as u32, kind, target, addend });
         }
-        self.obj.data.push(DataSym { name, align, bytes, relocs });
+        self.obj.data.push(DataSym { name, align, bytes, relocs, section });
         Ok(())
     }
 
@@ -193,7 +200,8 @@ impl<'tcx> Cgu<'tcx> {
         let a = alloc.inner();
         let bytes = a.inspect_with_uninit_and_ptr_outside_interpreter(0..a.len()).to_vec();
         let ptrs: Vec<(Size, AllocId)> = a.provenance().ptrs().iter().map(|(o, p)| (*o, p.alloc_id())).collect();
-        if self.emit_data(name, a.align.bytes() as u32, bytes, ptrs).is_err() {
+        let section = tcx.codegen_fn_attrs(def_id).link_section.map(|s| s.to_string()).unwrap_or_default();
+        if self.emit_data(name, section, a.align.bytes() as u32, bytes, ptrs).is_err() {
             *self.unsupported.entry("static relocation").or_default() += 1;
         }
     }
@@ -212,6 +220,7 @@ impl<'tcx> Cgu<'tcx> {
         let relocs_before = self.obj.code_relocs.len();
         let func_ix = self.obj.funcs.len() as u32;
         let mut fx = Fx::new(self, instance, func_ix, &params);
+        let mut unsupported = String::new();
         let body = match fx.body(abi) {
             Ok(()) => fx.finish(),
             Err(what) => {
@@ -219,6 +228,7 @@ impl<'tcx> Cgu<'tcx> {
                 if std::env::var_os("FLUID_CG_VERBOSE").is_some() {
                     eprintln!("cellir: {name}: unsupported: {what}");
                 }
+                unsupported = what.to_string();
                 None
             }
         };
@@ -229,7 +239,7 @@ impl<'tcx> Cgu<'tcx> {
                 Func { sig: 0, locals: sig.params.clone(), blocks: vec![Block { insts: vec![], term: Term::Trap }] }
             }
         };
-        self.obj.funcs.push(FuncSym { name, exported, func: Func { sig: sig_ix, ..func } });
+        self.obj.funcs.push(FuncSym { name, exported, func: Func { sig: sig_ix, ..func }, unsupported });
     }
 }
 
@@ -790,8 +800,16 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.caller_location = ls.first().copied();
         }
         let setup_tail = self.cur;
+        // Blocks behind branches that are constant after monomorphization
+        // (such as `ub_checks()` in core) are left as traps, as rustc's
+        // own collector skips them: what they call may not exist.
+        let live = rustc_middle::mir::traversal::mono_reachable_as_bitset(mir, tcx, self.instance);
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             self.cur = self.bb[bb.as_usize()];
+            if !live.contains(bb) {
+                self.term(Term::Trap);
+                continue;
+            }
             for s in &data.statements {
                 self.statement(s)?;
             }
@@ -897,7 +915,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let dl = self.dl();
         let t = scalar_ty(size).ok_or("128-bit discriminants")?;
         match &p.layout.variants {
-            Variants::Empty => Err("discriminant of an empty type"),
+            // No value of the type exists, so this code never runs; any
+            // value will do (rustc's own backends produce poison).
+            Variants::Empty => Ok(self.konst(t, 0)),
             Variants::Single { index } => {
                 let d = self.discr_value(p.layout, *index);
                 Ok(self.konst(t, d as u64))
@@ -1160,6 +1180,16 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.trunc(w, d)
                 };
                 Ok(V::Imm(r))
+            }
+            // `ptr as u64` and `u64 as *const T`: pointers are 32 bits, so
+            // the integer may be wider or narrower.
+            C::PointerExposeProvenance | C::PointerWithExposedProvenance
+                if fl.size != tl.size && matches!(v, V::Imm(_)) =>
+            {
+                let x = self.imm(v, fl)?;
+                let t = scalar_ty(tl.size.bytes()).ok_or("pointer cast")?;
+                let w = self.convert(x, t);
+                Ok(V::Imm(self.trunc(w, tl.size.bytes())))
             }
             C::PtrToPtr | C::FnPtrToPtr | C::PointerExposeProvenance | C::PointerWithExposedProvenance => {
                 match (v, pass_of(tl, self.dl())) {
@@ -1854,6 +1884,18 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         dest: Option<P<'tcx>>,
         span: Span,
     ) -> R<()> {
+        // LLVM intrinsics behind `core::arch` (declared with the
+        // "unadjusted" ABI; reachable through hints such as `spin_loop`):
+        // the IR has no use for them.
+        if let InstanceKind::LlvmIntrinsic(def_id) = inst.def {
+            return match self.tcx.item_name(def_id).as_str() {
+                "pause" => {
+                    let _ = (vals, dest);
+                    Ok(())
+                }
+                _ => Err("LLVM intrinsic"),
+            };
+        }
         let abi = self
             .tcx
             .fn_abi_of_instance(TypingEnv::fully_monomorphized().as_query_input((inst, List::empty())))

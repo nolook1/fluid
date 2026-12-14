@@ -12,7 +12,7 @@
 use cellir::{Func, Module, Sig};
 
 pub const MAGIC: &[u8; 4] = b"\0fio";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -46,6 +46,8 @@ pub struct DataSym {
     pub align: u32,
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    /// `#[link_section]`, if any (empty for none).
+    pub section: String,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,9 @@ pub struct FuncSym {
     /// similar).
     pub exported: bool,
     pub func: Func,
+    /// Why the body could not be lowered (empty if it was): the function
+    /// then traps when called, and the linker warns if it is reachable.
+    pub unsupported: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -150,6 +155,7 @@ impl Object {
         for f in &self.funcs {
             w.s(&f.name);
             w.u(f.exported as u64);
+            w.s(&f.unsupported);
         }
         w.u(self.fn_syms.len() as u64);
         for (s, sig) in self.fn_syms.iter().zip(&self.fn_sym_sigs) {
@@ -168,6 +174,7 @@ impl Object {
         w.u(self.data.len() as u64);
         for d in &self.data {
             w.s(&d.name);
+            w.s(&d.section);
             w.u(d.align as u64);
             w.bytes(&d.bytes);
             w.u(d.relocs.len() as u64);
@@ -195,7 +202,8 @@ impl Object {
         for func in module.funcs {
             let name = r.s()?;
             let exported = r.u()? != 0;
-            o.funcs.push(FuncSym { name, exported, func });
+            let unsupported = r.s()?;
+            o.funcs.push(FuncSym { name, exported, func, unsupported });
         }
         for _ in 0..r.u()? {
             o.fn_syms.push(r.s()?);
@@ -210,6 +218,7 @@ impl Object {
         }
         for _ in 0..r.u()? {
             let name = r.s()?;
+            let section = r.s()?;
             let align = r.u()? as u32;
             let bytes = r.bytes()?;
             let mut relocs = Vec::new();
@@ -220,7 +229,7 @@ impl Object {
                 let addend = r.i()?;
                 relocs.push(DataReloc { offset, kind, target, addend });
             }
-            o.data.push(DataSym { name, align, bytes, relocs });
+            o.data.push(DataSym { name, align, bytes, relocs, section });
         }
         Ok(o)
     }

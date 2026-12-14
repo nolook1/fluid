@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Starting the sandbox rung: the sandbox host (`cells/src/bin/sandbox.rs`)
+//! and the IR cells placed in it, all in one address space.
+//!
+//! The supervisor is the only component that turns IR into executable
+//! code (decided 2026-12-14): for each cell it decodes and validates the
+//! IR, compiles it with `cellir::x64`, writes the code into fresh frames,
+//! vouches for them with the `CodeSigning` capability (spec I7, O1), and
+//! gives up its writable capabilities to them. Then it lays out the
+//! cell's memory, its record for the host (`rt::sandbox::Instance`), its
+//! capability window, and a host thread. The layout is in `rt::sandbox`.
+
+use crate::Slots;
+use crate::supervisor::{self as sup, PAGE, R, SCRATCH, Service, W};
+use alloc::vec;
+use boot_abi::elf::Elf;
+use cellir::{Module, Ty};
+use rt::cell as abi;
+use rt::sandbox::{self as sb, ATTACH_PAGES, Ctx, Instance, NONE, import};
+use rt::sys::{self, init_slots as slots, kind, perm};
+
+/// An IR cell placed in the sandbox.
+#[derive(Clone, Copy, Default)]
+pub struct Member {
+    pub name: &'static str,
+    pub image: &'static [u8],
+    /// Its badge, as if it ran on its own.
+    pub id: u64,
+}
+
+/// The cells of one sandbox.
+#[derive(Default)]
+pub struct Members {
+    pub items: [Member; sb::MAX_INSTANCES as usize],
+    pub len: usize,
+}
+
+impl Members {
+    pub fn get(&self) -> &[Member] {
+        &self.items[..self.len]
+    }
+}
+
+const TABLE_PAGES: u64 = 32;
+const SPACE_PAGES: u64 = 96;
+
+/// The manifest an IR cell carries (its `fluid.manifest` section), as a
+/// string inside the image.
+pub fn manifest(image: &'static [u8]) -> Result<&'static str, &'static str> {
+    let m = cellir::decode(image).map_err(|_| "not a valid IR module")?;
+    let text = m.custom(b"fluid.manifest").ok_or("IR cell has no manifest")?;
+    let at = image.windows(text.len().max(1)).position(|w| w == text).ok_or("manifest not found")?;
+    core::str::from_utf8(&image[at..at + text.len()]).map_err(|_| "manifest is not UTF-8")
+}
+
+/// The host's number for each of the module's imports.
+fn imports(m: &Module) -> Result<[u8; import::MAX], &'static str> {
+    let mut out = [0u8; import::MAX];
+    if m.imports.len() > import::MAX {
+        return Err("too many imports");
+    }
+    for (i, imp) in m.imports.iter().enumerate() {
+        let sig = &m.sigs[imp.sig as usize];
+        let (n, params, result): (u8, &[Ty], Option<Ty>) = match imp.name.as_slice() {
+            b"fluid_syscall" => (import::SYSCALL, &[Ty::I64; 7], Some(Ty::I64)),
+            b"fluid_rdtsc" => (import::RDTSC, &[], Some(Ty::I64)),
+            b"fluid_abort" => (import::ABORT, &[], None),
+            _ => return Err("imports a function the sandbox does not provide"),
+        };
+        // `fluid_syscall` also takes two pointers (i32) after the words.
+        let ok = match n {
+            import::SYSCALL => sig.params.len() == 9 && sig.params[..7] == *params && sig.params[7..] == [Ty::I32; 2],
+            _ => sig.params == params,
+        };
+        if !ok || sig.result != result {
+            return Err("an import has the wrong signature");
+        }
+        out[i] = n;
+    }
+    Ok(out)
+}
+
+/// Fills a fresh frame from `bytes` at `offset` within it (through the
+/// scratch window).
+fn fill(f: u64, offset: usize, bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let e = |_| "out of memory or slots";
+    sys::map(slots::SELF_SPACE, f, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
+    // SAFETY: the frame is mapped read-write at SCRATCH, and the caller
+    // keeps `offset + bytes.len()` within the page.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (SCRATCH as *mut u8).add(offset), bytes.len()) };
+    sys::unmap(f).map_err(e)
+}
+
+/// Maps `bytes` (padded to whole pages) at `at` in `space`, from fresh
+/// frames carved from `mem`.
+fn map_bytes(bytes: &[u8], at: u64, space: u64, perms: u64, mem: u64, s: &mut Slots) -> Result<(), &'static str> {
+    let e = |_| "out of memory or slots";
+    for (i, chunk) in bytes.chunks(PAGE as usize).enumerate() {
+        let f = s.take();
+        sys::retype(mem, kind::FRAME, 1, slots::SELF_CAP_TABLE, f).map_err(e)?;
+        fill(f, 0, chunk)?;
+        sys::map(space, f, at + i as u64 * PAGE, perms).map_err(e)?;
+    }
+    Ok(())
+}
+
+/// Starts the sandbox host with `members`; returns its first thread.
+pub fn start(
+    host: &'static [u8],
+    members: &[Member],
+    host_id: u64,
+    mem: u64,
+    fault_ep: u64,
+    services: &[Option<Service>],
+    s: &mut Slots,
+) -> Result<u64, &'static str> {
+    let me = slots::SELF_CAP_TABLE;
+    let e = |_| "out of memory or slots";
+    if members.len() as u64 > sb::MAX_INSTANCES {
+        return Err("too many cells for one sandbox");
+    }
+    let elf = Elf::parse(host).map_err(|_| "sandbox host is not a valid ELF executable")?;
+    let (table, space) = (s.take(), s.take());
+    sys::retype(mem, kind::CAP_TABLE, TABLE_PAGES, me, table).map_err(e)?;
+    sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
+    sup::load_elf(&elf, mem, space, s, true, &mut |_, _| {})?;
+    sys::derive(space, table, abi::SELF_SPACE, R | W, 0).map_err(e)?;
+    sys::derive(fault_ep, table, abi::SUPERVISOR, W, host_id).map_err(e)?;
+    sys::derive(table, table, sb::HOST_TABLE, R | W, 0).map_err(e)?;
+    let fault = s.take();
+    sys::derive(fault_ep, me, fault, W, host_id).map_err(e)?;
+
+    // Parsed once, kept off the heap (see `crate::heap`).
+    let mut manifests: [sup::Manifest<'static>; sb::MAX_INSTANCES as usize] = Default::default();
+    for (k, m) in members.iter().enumerate() {
+        manifests[k] = sup::parse(manifest(m.image)?)?;
+    }
+    let manifests = &manifests[..members.len()];
+    let mut threads = [0u64; sb::MAX_INSTANCES as usize];
+    for (k, (member, man)) in members.iter().zip(manifests).enumerate() {
+        let k64 = k as u64;
+        if man.pci.is_some() || man.heap > 0 || man.checkpoint {
+            return Err("an IR cell asks for what the sandbox does not offer yet (pci, heap or checkpoint)");
+        }
+        let module = cellir::decode(member.image).map_err(|_| "not a valid IR module")?;
+        cellir::validate(&module).map_err(|_| "IR does not validate")?;
+        let imports = imports(&module)?;
+        let export = |name: &[u8], params: &[Ty], result: Option<Ty>| -> Result<Option<u32>, &'static str> {
+            match module.export(name) {
+                Some(f) => {
+                    let sig = module.sig_of(f).ok_or("bad export")?;
+                    if sig.params != params || sig.result != result {
+                        return Err("an export has the wrong signature");
+                    }
+                    Ok(Some(f))
+                }
+                None => Ok(None),
+            }
+        };
+        let entry = export(b"_start", &[], None)?.ok_or("IR cell has no _start")?;
+        let dispatch = export(b"fluid_dispatch", &[Ty::I64; 7], Some(Ty::I64))?;
+
+        // Code: compiled here, vouched for, read+execute in the host.
+        let compiled = cellir::x64::compile(&module);
+        for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
+            let f = s.take();
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            fill(f, 0, chunk)?;
+            let t = sup::vouch(f, s)?;
+            sys::map(space, t, sb::code(k64) + i as u64 * PAGE, perm::READ | perm::EXECUTE).map_err(e)?;
+        }
+
+        // Memory: the module's pages with its data, then the attach window
+        // (frames the host maps and swaps itself).
+        let mem_bytes = u64::from(module.mem_min) * cellir::PAGE;
+        for i in 0..mem_bytes / PAGE {
+            let (lo, hi) = (i * PAGE, (i + 1) * PAGE);
+            let f = s.take();
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            for d in &module.data {
+                let (start, end) = (u64::from(d.offset), u64::from(d.offset) + d.bytes.len() as u64);
+                let (a, b) = (start.max(lo), end.min(hi));
+                if a < b {
+                    fill(f, (a - lo) as usize, &d.bytes[(a - start) as usize..(b - start) as usize])?;
+                }
+            }
+            sys::map(space, f, sb::memory(k64) + lo, perm::READ | perm::WRITE).map_err(e)?;
+        }
+        for n in 0..ATTACH_PAGES {
+            let f = s.take();
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            sys::derive(f, table, sb::ATTACH_SLOTS + k64 * ATTACH_PAGES + n, R | W, 0).map_err(e)?;
+        }
+
+        // The record, then the globals and the table it points at.
+        let globals_at = size_of::<Instance>().next_multiple_of(16);
+        let table_at = globals_at + 8 * module.globals.len();
+        let size = table_at + size_of::<cellir::x64::Entry>() * module.table.len();
+        let mut rec = vec![0u64; size.div_ceil(8)];
+        let mut name = [0u8; 16];
+        let n = member.name.len().min(16);
+        name[..n].copy_from_slice(&member.name.as_bytes()[..n]);
+        let mut routes = [NONE; abi::MAX_USES as usize];
+        for (i, want) in man.uses.split(',').filter(|u| !u.is_empty()).enumerate().take(routes.len()) {
+            let want = want.trim_end_matches('?');
+            if let Some(j) = manifests.iter().position(|o| o.provides == Some(want)) {
+                routes[i] = j as u8;
+            }
+        }
+        let info = sb::info(k64);
+        let instance = Instance {
+            ctx: Ctx {
+                mem_base: sb::memory(k64),
+                mem_size: mem_bytes + ATTACH_PAGES * PAGE,
+                globals: info + globals_at as u64,
+                table: info + table_at as u64,
+                // No growth: only the pages above are mapped.
+                mem_max_pages: u64::from(module.mem_min) + 1,
+                ..Ctx::default()
+            },
+            index: k64,
+            code: sb::code(k64),
+            name,
+            id: member.id,
+            start: u64::from(compiled.funcs[entry as usize]),
+            dispatch: dispatch.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
+            imports,
+            routes,
+            attach_base: mem_bytes,
+            attach_used: 0,
+            lock: Default::default(),
+            nested: 0,
+            ipc: 0,
+            serving: 0,
+            direct_calls: 0,
+            direct_cycles: 0,
+            served_cycles: 0,
+            handler_cycles: 0,
+        };
+        let bytes = rec.as_mut_ptr() as *mut u8;
+        // SAFETY: `rec` is at least `size` bytes and 8-byte aligned; the
+        // record, globals and table entries are plain data laid out above.
+        unsafe {
+            (bytes as *mut Instance).write(instance);
+            for (i, g) in module.globals.iter().enumerate() {
+                (bytes.add(globals_at + 8 * i) as *mut u64).write(g.init);
+            }
+            for (i, entry) in compiled.table(&module, sb::code(k64)).iter().enumerate() {
+                (bytes.add(table_at + 16 * i) as *mut cellir::x64::Entry).write(*entry);
+            }
+        }
+        // SAFETY: as above.
+        let rec_bytes = unsafe { core::slice::from_raw_parts(bytes, size) };
+        map_bytes(rec_bytes, info, space, perm::READ | perm::WRITE, mem, s)?;
+
+        // Capabilities, in the cell's window of the host's table.
+        sup::grant(man, sb::SLOT_BASE + k64 * sb::WINDOW, member.id, table, mem, space, fault_ep, services, s)?;
+
+        // The host thread that runs it.
+        let thread = s.take();
+        sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
+        let ipc = s.take();
+        sys::retype(mem, kind::FRAME, 1, me, ipc).map_err(e)?;
+        sys::map(space, ipc, sb::ipc_buffer(k64), perm::READ | perm::WRITE).map_err(e)?;
+        for i in 0..sb::STACK_PAGES {
+            let f = s.take();
+            sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
+            let v = sb::stack_top(k64) - (sb::STACK_PAGES - i) * PAGE;
+            sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        }
+        sys::thread_configure(thread, space, table, fault, sup::CELL_PRIORITY).map_err(|_| "thread configure")?;
+        sys::set_ipc_buffer(thread, ipc).map_err(e)?;
+        threads[k] = thread;
+        rt::println!(
+            "supervisor: compiled {} to {} KiB of code for the sandbox",
+            member.name,
+            compiled.code.len().div_ceil(1024)
+        );
+    }
+    for (k, &t) in threads.iter().enumerate().take(members.len()) {
+        sys::thread_start(t, elf.entry, sb::stack_top(k as u64) - 8, k as u64).map_err(|_| "thread start")?;
+    }
+    Ok(threads[0])
+}

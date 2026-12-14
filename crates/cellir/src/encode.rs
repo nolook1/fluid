@@ -154,6 +154,11 @@ pub fn encode(m: &Module) -> Vec<u8> {
             term(&mut o, &b.term);
         }
     }
+    o.n(m.custom.len());
+    for c in &m.custom {
+        o.bytes(&c.name);
+        o.bytes(&c.bytes);
+    }
     o.0
 }
 

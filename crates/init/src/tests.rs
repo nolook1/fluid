@@ -287,6 +287,19 @@ fn untrusted_code_needs_its_own_space(_: &Boot, s: &mut Slots) {
     // Unmapping the untrusted code lifts the restriction.
     sys::unmap(f).unwrap();
     sys::thread_configure(t2, sp, slots::SELF_CAP_TABLE, 0, 1).unwrap();
+    // Code vouched for with the CodeSigning capability may be mapped
+    // executable in the shared space; vouching needs that capability and
+    // a frame that is not writable.
+    let (rx, trusted) = (s.take(), s.take());
+    assert_eq!(sys::vouch(slots::CODE_SIGNING, f, slots::SELF_CAP_TABLE, trusted), Err(Error::InsufficientRights));
+    sys::derive(f, slots::SELF_CAP_TABLE, rx, R | X, 0).unwrap();
+    assert_eq!(sys::vouch(slots::MEMORY, rx, slots::SELF_CAP_TABLE, trusted), Err(Error::InvalidCap));
+    sys::vouch(slots::CODE_SIGNING, rx, slots::SELF_CAP_TABLE, trusted).unwrap();
+    assert_eq!(sys::map(sp, rx, 0x40_0000, perm::READ | perm::EXECUTE), Err(Error::WouldViolateIsolation));
+    sys::map(sp, trusted, 0x40_0000, perm::READ | perm::EXECUTE).unwrap();
+    let (_, rights, _) = sys::identify(trusted).unwrap();
+    assert_eq!(rights, u64::from(R | X), "a trusted copy is read+execute only");
+    sys::unmap(trusted).unwrap();
     // Grant and revoke rights exist too.
     let _ = (GRANT, REVOKE);
     sys::delete(SPINNER.load(Ordering::Relaxed)).unwrap();

@@ -92,3 +92,25 @@ rt::interface! {
         4 Replayable fn remove(name_len);
     }
 }
+
+rt::interface! {
+    /// The smallest possible service, for measuring what a call between
+    /// two cells costs on each rung of the isolation ladder.
+    pub trait Ping, client PingClient, serve serve_ping {
+        /// Returns `x + 1`.
+        1 Idempotent fn ping(x);
+    }
+}
+
+rt::interface! {
+    /// Runs `pinger`'s measurement on request (from the shell's `bench`),
+    /// so that it happens while the rest of the system is idle.
+    pub trait Bench, client BenchClient, serve serve_bench {
+        /// Makes `calls` calls to the ping cell; returns cycles per call.
+        1 Idempotent fn remote(calls);
+        /// The same calls to a `Ping` inside the measuring cell.
+        2 Idempotent fn local(calls);
+        /// Crashes the measuring cell (for kernel-undo tests).
+        3 Irreversible fn crash();
+    }
+}

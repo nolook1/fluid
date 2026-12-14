@@ -295,6 +295,14 @@ pub struct Export {
     pub func: FuncId,
 }
 
+/// Named bytes the IR does not interpret, such as the cell's manifest
+/// (`fluid.manifest`). They cannot affect what the code does.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Custom {
+    pub name: Vec<u8>,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Module {
     pub sigs: Vec<Sig>,
@@ -308,6 +316,7 @@ pub struct Module {
     /// Function indices for indirect calls; `None` traps when called.
     pub table: Vec<Option<FuncId>>,
     pub exports: Vec<Export>,
+    pub custom: Vec<Custom>,
 }
 
 impl Module {
@@ -320,6 +329,10 @@ impl Module {
 
     pub fn export(&self, name: &[u8]) -> Option<FuncId> {
         self.exports.iter().find(|e| e.name == name).map(|e| e.func)
+    }
+
+    pub fn custom(&self, name: &[u8]) -> Option<&[u8]> {
+        self.custom.iter().find(|c| c.name == name).map(|c| c.bytes.as_slice())
     }
 }
 

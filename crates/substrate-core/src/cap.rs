@@ -65,6 +65,9 @@ pub enum ObjType {
     IoSpace = 12,
     /// Authority to bind devices to `IoSpace`s.
     DmaControl = 13,
+    /// Authority to mark frames `TRUSTED` (spec I7, O1): held by the
+    /// supervisor, which vouches only for code its own IR compiler wrote.
+    CodeSigning = 14,
 }
 
 /// A capability: which object, with which rights, with which badge.
@@ -183,6 +186,25 @@ pub fn derive<S: SlotStore>(
         cap.badge = b;
     }
     insert_child(s, src, dest, cap)?;
+    Ok(cap)
+}
+
+/// Copies the frame capability in `src` into empty slot `dest`, marked
+/// `TRUSTED` (spec I7): the caller vouches that the code in it may share
+/// an address space with other cells' code. The source must be a RAM frame
+/// that is readable and executable and not writable, and the copy gets
+/// exactly read and execute, so the trusted capability itself can never
+/// make the frame writable. (Checking the caller's `CodeSigning`
+/// capability is the substrate's part.)
+pub fn vouch<S: SlotStore>(s: &mut S, src: SlotRef, dest: SlotRef) -> Result<Cap, CapError> {
+    let c = s.slot(src).cap.ok_or(CapError::EmptySlot)?;
+    let rx = Rights::READ.union(Rights::EXECUTE);
+    if c.kind != ObjType::Frame || c.extra & FRAME_DEVICE != 0 || c.rights.contains(Rights::WRITE) {
+        return Err(CapError::InsufficientRights);
+    }
+    let mut cap = derive(s, src, dest, rx, None)?;
+    cap.extra |= FRAME_TRUSTED;
+    s.slot_mut(dest).cap = Some(cap);
     Ok(cap)
 }
 
@@ -344,6 +366,24 @@ mod tests {
         let mem = Cap { extra: 4096, ..Cap::new(ObjType::Memory, 9, Rights::ALL) };
         insert_root(&mut a, 5, mem).unwrap();
         assert_eq!(derive(&mut a, 5, 6, Rights::ALL, Some(1)), Err(CapError::InvalidBadge));
+        check(&a);
+    }
+
+    #[test]
+    fn vouch_needs_a_read_execute_frame() {
+        let mut a = Arena::new(8);
+        let f = Cap::new(ObjType::Frame, 0x1000, Rights::ALL);
+        insert_root(&mut a, 1, f).unwrap();
+        assert_eq!(vouch(&mut a, 1, 2), Err(CapError::InsufficientRights), "writable source");
+        derive(&mut a, 1, 2, Rights::READ.union(Rights::EXECUTE), None).unwrap();
+        let t = vouch(&mut a, 2, 3).unwrap();
+        assert_eq!((t.extra & FRAME_TRUSTED, t.rights), (FRAME_TRUSTED, Rights::READ.union(Rights::EXECUTE)));
+        assert_eq!(a.slot(2).cap.unwrap().extra & FRAME_TRUSTED, 0, "the source stays untrusted");
+        derive(&mut a, 1, 4, Rights::READ, None).unwrap();
+        assert_eq!(vouch(&mut a, 4, 5), Err(CapError::InsufficientRights), "no execute right");
+        insert_root(&mut a, 6, ep(1)).unwrap();
+        assert_eq!(vouch(&mut a, 6, 7), Err(CapError::InsufficientRights), "not a frame");
+        assert_eq!(revoke(&mut a, 1, |_| {}).unwrap(), 3, "revoking the frame takes the trusted copy too");
         check(&a);
     }
 

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Pinger cell: measures what one `Ping` call costs from here to the
+//! `ping` cell, wherever the supervisor placed the two (the cell's code
+//! is the same on every rung), and what the same call costs to a `Ping`
+//! inside this cell, which is what a fused placement would cost. It
+//! measures when asked (`Bench`, the shell's `bench` command), so the
+//! rest of the system is idle.
+
+#![no_std]
+#![no_main]
+
+use interfaces::{Bench, Ping, PingClient, serve_bench};
+use rt::{cell, sys};
+
+rt::manifest!(b"name=pinger\nprovides=bench\nuses=ping\n");
+rt::cell_main!(main);
+
+struct Local;
+
+impl Ping for Local {
+    fn ping(&mut self, x: u64) -> Result<u64, u64> {
+        Ok(x.wrapping_add(1))
+    }
+}
+
+/// Cycles per call of `ping`; an error if an answer was wrong.
+fn measure(p: &mut dyn Ping, calls: u64) -> Result<u64, u64> {
+    for i in 0..100 {
+        p.ping(i)?; // warm up
+    }
+    let t0 = sys::rdtsc();
+    for i in 0..calls {
+        let x = core::hint::black_box(i);
+        if p.ping(x)? != x + 1 {
+            return Err(rt::idl::err::INVALID);
+        }
+    }
+    Ok((sys::rdtsc() - t0) / calls.max(1))
+}
+
+struct Pinger;
+
+impl Bench for Pinger {
+    fn remote(&mut self, calls: u64) -> Result<u64, u64> {
+        measure(&mut PingClient::new(cell::USES), calls)
+    }
+
+    fn local(&mut self, calls: u64) -> Result<u64, u64> {
+        measure(&mut Local, calls)
+    }
+
+    fn crash(&mut self) -> Result<u64, u64> {
+        panic!("crashing on request")
+    }
+}
+
+fn main() -> ! {
+    serve_bench(&mut Pinger, cell::SERVE, cell::FIRST_FREE)
+}

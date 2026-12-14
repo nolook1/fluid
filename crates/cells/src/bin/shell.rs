@@ -6,13 +6,13 @@
 
 use cells::Shared;
 use interfaces::{
-    Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net,
-    NetClient,
+    Bench, BenchClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient,
+    Kv, KvClient, Net, NetClient,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?\nheap=3\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?\nheap=3\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -236,6 +236,24 @@ impl Shell {
         }
     }
 
+    /// Asks the pinger cell to time `n` calls to the ping cell, and the
+    /// same calls inside itself.
+    fn bench(&mut self, n: u64) {
+        let mut b = BenchClient::new(USES + 5);
+        match (b.remote(n), b.local(n)) {
+            (Ok(remote), Ok(local)) => {
+                self.out(b"bench: ");
+                self.number(n);
+                self.out(b" calls to the ping cell: ");
+                self.number(remote);
+                self.out(b" cycles per call (inside one cell: ");
+                self.number(local);
+                self.out(b")\n");
+            }
+            _ => self.out(b"bench: no pinger cell, or it failed\n"),
+        }
+    }
+
     fn error(&mut self, what: &[u8], code: u64) {
         let reason: &[u8] = match code {
             err::NOT_FOUND => b"not found",
@@ -260,7 +278,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -321,6 +339,18 @@ impl Shell {
             b"stress" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.stress(n.clamp(1, 60));
+            }
+            b"bench" if rest == b"crash" => {
+                let r = BenchClient::new(USES + 5).crash();
+                self.out(if r == Err(err::RESTARTED) {
+                    b"bench: the pinger cell crashed and was restarted\n"
+                } else {
+                    b"bench: the pinger cell did not crash\n"
+                });
+            }
+            b"bench" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.bench(n.clamp(1, 100_000));
             }
             b"halt" => {
                 self.out(b"halting\n");

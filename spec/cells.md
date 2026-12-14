@@ -1,6 +1,6 @@
 # Cells v0
 
-Status: **implemented in Phases 2 and 3.** This describes what a cell is on disk,
+Status: **implemented in Phases 2 to 4.** This describes what a cell is on disk,
 what the supervisor gives it, and how cells talk. The substrate knows none
 of this; it is convention between the supervisor (`crates/init`), the
 runtime (`crates/rt`) and the cells.
@@ -26,7 +26,10 @@ The manifest is `key=value` lines:
 | `heap` | pages of zeroed, physically contiguous memory (at most 64) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 
-Phase 4 replaces native code with the verified IR; the manifest stays.
+The same source can also be built to cell IR (Phase 4, `spec/ir.md`)
+through the rustc backend; then the manifest is the module's
+`fluid.manifest` custom section. The supervisor decides at load time
+which build runs, which is the rung (§5).
 
 ## 2. What the supervisor grants
 
@@ -87,8 +90,11 @@ is the value or error code. Label `0xa77a` is the built-in `attach`, which
 hands the server one frame capability for bulk data; servers map it, and
 drivers make it reachable by their device through their `IoSpace`.
 
-The trait is placement-agnostic: in Phase 4 a fused or sandboxed placement
-implements the same trait by a direct call.
+The trait is placement-agnostic. On the sandbox rung (§5) the client's
+code is unchanged: its call still names the endpoint, and the sandbox host
+turns it into a direct call of the server's request handler. A stub that
+gets `NOT_ATTACHED` from a server that was restarted between requests
+attaches its frame again and retries.
 
 ## 4. Kernel undo (v1)
 
@@ -129,3 +135,62 @@ commits, which would let irreversible operations be replayed too),
 checkpoints of device state, and cells that keep crashing on the same
 request (the stub gives up after 16 replays; the supervisor never demotes
 or quarantines a cell yet).
+
+## 5. Placement and the sandbox rung (Phase 4)
+
+A cell's source builds two ways: native x86-64 (the address-space rung:
+its own address space, as above) and cell IR (`spec/ir.md`). Placement
+v0 is a build-time list (`FLUID_SANDBOX`, used by `cargo xtask sandbox`);
+Phase 5 replaces it with a policy cell. Placement never changes a cell's
+source: `rt` has an IR mode, selected by the `fluid-cell` target, in which
+system calls, the IPC buffer, `map_attached` and the clock go through
+imports.
+
+**Loading.** For every cell placed in the sandbox the supervisor decodes
+and validates the IR, compiles it (`cellir::x64`), copies the code into
+fresh frames, vouches for them (`VOUCH`, spec I7/O1) and deletes its
+writable capabilities to them. All the cells share one address space with
+the sandbox host (`crates/cells/src/bin/sandbox.rs`), each with its own
+memory region, code, record (`rt::sandbox::Instance`), capability window
+and host thread. Layout and slot windows are in `crates/rt/src/sandbox.rs`.
+
+**What an IR cell gets.** The same slots as §2, in a window of the host's
+table, except heap frames and `checkpoint=yes` (refused for now), PCI
+devices (refused for now) and its own address space (the host maps
+attached frames for it, into a 64 KiB attach window at the end of its
+memory). Its memory is fixed at load (no growth yet).
+
+**The host** is trusted code, like the supervisor: it shares the address
+space with every IR cell. It translates each system call: slot numbers
+through the cell's window (anything outside is `InvalidCap`), addresses
+through the cell's memory (out of range stops the cell), and the IPC
+buffer to and from the thread's real one. Calls that could change the host
+(retype, derive, threads, spaces, ports or interrupts beyond the
+manifest) are refused.
+
+**Direct calls.** A `call` on a `uses` endpoint whose provider is another
+IR cell in the same sandbox runs the provider's request handler (the
+`fluid_dispatch` export, `rt::idl::dispatch_direct`) on the caller's
+thread. The host still checks the caller's capability (`IDENTIFY`: badge,
+and `Grant` for capabilities), copies words, passport and capabilities as
+IPC would, and saves and restores the provider's context around the call.
+Each cell has a lock held while its code runs; a blocking system call
+releases it unless a direct call into that cell is in progress, so one
+request never interleaves with another. Calls from other rungs reach the
+same cell through its endpoint as before.
+
+**Faults.** Any trap in an IR cell (bounds, a bad pointer passed to the
+host, a panic) stops the host on purpose, and the supervisor restarts the
+whole sandbox, recompiling its cells (kernel undo at sandbox granularity).
+Finer recovery, demoting a crashing cell to its own address space, is
+later work.
+
+**Measured** under QEMU TCG (one run; cycles are host TSC cycles, so only
+the ratios mean much): a `Ping` call between two native cells over IPC
+costs about 30,000–49,000 cycles; between two IR cells in the sandbox
+about 52,000–60,000, of which about 3,000–4,000 is the host's crossing
+and the rest is IR code on both sides (client stub and server handler),
+because the Phase 4 compiler does not optimise: the same call inside one
+cell costs about 1,100–1,600 cycles in IR against about 10 natively. The
+crossing mechanism is thus roughly ten times cheaper than IPC here, and
+the IR code quality, not the boundary, is now the cost to work on.

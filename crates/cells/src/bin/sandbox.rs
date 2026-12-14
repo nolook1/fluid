@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The sandbox host: the language-isolated rung of the isolation ladder.
+//!
+//! Several IR cells share this one address space. The supervisor compiled
+//! each cell's IR, vouched for the code (spec I7) and mapped it here with
+//! the cell's memory and an [`Instance`] record (layout in
+//! `rt::sandbox`); it starts one host thread per cell, which runs the
+//! cell's `_start`.
+//!
+//! An IR cell cannot reach anything outside its own memory except through
+//! its imports, and this host is the only provider of them:
+//!
+//! * `fluid_syscall` makes a system call for the cell after translating
+//!   it: capability slots into the cell's window of the host's table
+//!   (anything outside the window is `InvalidCap`), addresses into the
+//!   cell's memory (bounds-checked), the cell's IPC buffer to and from the
+//!   thread's real one. Calls that would let the cell change the host
+//!   (retype, derive, threads, address spaces) are refused.
+//! * A call on an endpoint whose server is another IR cell in this
+//!   sandbox does not go through the substrate at all: the host runs the
+//!   server's request handler (`fluid_dispatch`, see `rt::idl`) directly,
+//!   on the caller's thread. That is the rung's point: a crossing costs
+//!   two host transitions instead of two context switches.
+//! * `fluid_rdtsc` reads the clock; `fluid_abort` ends the cell.
+//!
+//! One thread runs a cell's code at a time: each instance has a lock,
+//! released around blocking system calls (unless a direct call into the
+//! cell is in progress, so a request is never interleaved with another).
+//!
+//! A trap in any cell crashes the host on purpose: the supervisor then
+//! restarts the whole sandbox (kernel undo at sandbox granularity; finer
+//! recovery is later work).
+//!
+//! This is trusted code: it is in the sandbox's address space with every
+//! cell, so its correctness is part of the rung's safety, like the IR
+//! compiler's.
+
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::Ordering;
+use rt::abi::{self, IpcBuffer, MAX_CAPS, MAX_WORDS};
+use rt::cell;
+use rt::sandbox::{self, ATTACH_PAGES, ATTACH_SLOTS, Ctx, HOST_TABLE, Instance, NONE, import, trap};
+use rt::sys::{self, Error, perm, sys as nr};
+
+rt::manifest!(b"name=sandbox\n");
+
+/// The compiled code's entry trampoline (`cellir::x64`).
+type Entry = extern "sysv64" fn(*mut Ctx, *const u64, u64, u64) -> u32;
+/// What compiled code calls for an import.
+type HostFn = extern "sysv64" fn(*mut Ctx, u32, *const u64, u32) -> u32;
+
+/// Stack the host keeps below the compiled code's limit for its own
+/// frames (import handling, direct calls).
+const RESERVE: u64 = 16 * 1024;
+const GRANT: u64 = 8;
+/// How often the host reports its share of direct calls.
+const STATS_EVERY: u64 = 10_000;
+
+/// Why the host stops a cell; reported as a host trap.
+const BAD_POINTER: u64 = 1;
+const ABORTED: u64 = 2;
+const NOT_PROVIDED: u64 = 3;
+
+fn instance(k: u64) -> *mut Instance {
+    sandbox::info(k) as *mut Instance
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.entry")]
+extern "sysv64" fn _start(k: u64) -> ! {
+    let p = instance(k);
+    // SAFETY: the supervisor mapped this instance's record read-write for
+    // the life of the sandbox; this thread is the only one using it yet.
+    let i = unsafe { &mut *p };
+    i.ctx.host = bridge as HostFn as usize as u64;
+    i.ctx.stack_limit = sandbox::stack_top(k) - sandbox::STACK_PAGES * 4096 + RESERVE;
+    for n in 0..ATTACH_PAGES {
+        let v = sandbox::memory(k) + i.attach_base + n * 4096;
+        if sys::map(cell::SELF_SPACE, ATTACH_SLOTS + k * ATTACH_PAGES + n, v, perm::READ | perm::WRITE).is_err() {
+            rt::println!("sandbox: {}: cannot map its attach window", i.name());
+            sys::abort();
+        }
+    }
+    lock(p);
+    let start = i.start;
+    let status = run(p, start, &[]);
+    crashed(p, status)
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    rt::println!("\npanic in the sandbox host: {info}");
+    sys::abort()
+}
+
+/// Runs the compiled function at offset `off` of the instance's code.
+fn run(p: *mut Instance, off: u64, args: &[u64]) -> u32 {
+    // SAFETY: the code at `code` was compiled for this instance by the
+    // supervisor, with the entry trampoline at offset 0; the context
+    // points at the instance's memory, globals and table.
+    unsafe {
+        let code = (*p).code;
+        let entry: Entry = core::mem::transmute(code as *const ());
+        entry(&raw mut (*p).ctx, args.as_ptr(), args.len() as u64, code + off)
+    }
+}
+
+fn crashed(p: *mut Instance, status: u32) -> ! {
+    // SAFETY: read-only use of the record.
+    let i = unsafe { &*p };
+    let what = trap::NAMES.get(status as usize).copied().unwrap_or("?");
+    if status == trap::HOST {
+        let why = match i.ctx.result {
+            BAD_POINTER => "passed a pointer outside its memory",
+            ABORTED => "aborted",
+            _ => "called an import the host does not provide",
+        };
+        rt::println!("sandbox: cell {} {why}", i.name());
+    } else {
+        rt::println!("sandbox: cell {} trapped: {what}", i.name());
+    }
+    // The supervisor restarts the sandbox.
+    sys::abort()
+}
+
+fn lock(p: *mut Instance) {
+    // SAFETY: the record lives as long as the sandbox; the lock is atomic.
+    let l = unsafe { &(*p).lock };
+    while l.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        sys::yield_now();
+    }
+}
+
+fn unlock(p: *mut Instance) {
+    // SAFETY: as in `lock`.
+    unsafe { (*p).lock.store(0, Ordering::Release) };
+}
+
+/// Before a blocking call: lets other threads run this cell, unless a
+/// direct call into it is in progress. Returns whether it did.
+fn release(p: *mut Instance) -> bool {
+    // SAFETY: this thread holds the lock, so it may read `nested`.
+    let top = unsafe { (*p).nested } == 0;
+    if top {
+        unlock(p);
+    }
+    top
+}
+
+/// Index of the thread running this code, from where its stack is.
+fn thread_index() -> u64 {
+    let here = 0u8;
+    (sandbox::stack_top(0) - (&raw const here as u64)) / (sandbox::stack_top(0) - sandbox::stack_top(1))
+}
+
+extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> u32 {
+    // The context is the first field of the instance record.
+    let p = ctx as *mut Instance;
+    // SAFETY: the compiled code passes its argument array and count.
+    let args = unsafe { core::slice::from_raw_parts(args, n as usize) };
+    // SAFETY: this thread holds the instance's lock.
+    let which = unsafe { (*p).imports.get(imp as usize).copied().unwrap_or(0) };
+    let r = match which {
+        import::SYSCALL if args.len() == 9 => {
+            let t0 = sys::rdtsc();
+            // SAFETY: this thread holds the instance's lock.
+            unsafe { (*p).handler_cycles = u64::MAX };
+            let r = syscall(p, args);
+            // SAFETY: as above (re-taken if the call blocked).
+            let i = unsafe { &mut *p };
+            if i.handler_cycles != u64::MAX {
+                // A direct call: account for the host's share of it.
+                i.direct_calls += 1;
+                i.direct_cycles += (sys::rdtsc() - t0).saturating_sub(i.handler_cycles);
+                i.served_cycles += i.handler_cycles;
+                if i.direct_calls % STATS_EVERY == 0 {
+                    rt::println!(
+                        "sandbox: {}: {} direct calls, {} cycles each in the host, {} in the server's code",
+                        i.name(),
+                        i.direct_calls,
+                        i.direct_cycles / i.direct_calls,
+                        i.served_cycles / i.direct_calls
+                    );
+                }
+            }
+            r
+        }
+        import::RDTSC => Ok(sys::rdtsc()),
+        import::ABORT => Err(ABORTED),
+        _ => Err(NOT_PROVIDED),
+    };
+    // SAFETY: as above.
+    unsafe {
+        match r {
+            Ok(v) => {
+                (*p).ctx.result = v;
+                0
+            }
+            Err(why) => {
+                (*p).ctx.result = why;
+                trap::HOST
+            }
+        }
+    }
+}
+
+/// The native address of `len` bytes at `addr` in the instance's memory.
+fn native(p: *mut Instance, addr: u64, len: u64) -> Result<u64, u64> {
+    // SAFETY: this thread holds the instance's lock.
+    let (base, size) = unsafe { ((*p).ctx.mem_base, (*p).ctx.mem_size) };
+    let addr = addr & 0xffff_ffff;
+    if addr.checked_add(len).is_some_and(|end| end <= size) { Ok(base + addr) } else { Err(BAD_POINTER) }
+}
+
+/// `fluid_syscall(nr, a0..a5, out, ipc)`: returns `rax`, or why the cell
+/// must stop.
+fn syscall(p: *mut Instance, args: &[u64]) -> Result<u64, u64> {
+    let out = native(p, args[7], 48)? as *mut [u64; 6];
+    let ipc = native(p, args[8], size_of::<IpcBuffer>() as u64)? as *mut IpcBuffer;
+    // SAFETY: this thread holds the instance's lock.
+    unsafe { (*p).ipc = args[8] & 0xffff_ffff };
+    let a = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    let (rax, r) = match translate(p, args[0], a, ipc) {
+        Ok(Some(x)) => x,
+        Ok(None) => (Error::InvalidSyscall as u64, [0; 6]),
+        Err(Fail::Refused(e)) => (e as u64, [0; 6]),
+        Err(Fail::Stop(why)) => return Err(why),
+    };
+    // SAFETY: `out` is 48 bytes inside the instance's memory.
+    unsafe { out.write_unaligned(r) };
+    Ok(rax)
+}
+
+enum Fail {
+    /// The call fails with this error, as the substrate would fail it.
+    Refused(Error),
+    /// The cell broke the rules (a bad pointer): it is stopped.
+    Stop(u64),
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Fail {
+        Fail::Refused(e)
+    }
+}
+
+type Done = Result<Option<(u64, [u64; 6])>, Fail>;
+
+/// Host slot of the cell's slot `s`.
+fn slot(p: *mut Instance, s: u64) -> Result<u64, Fail> {
+    // SAFETY: `index` never changes.
+    let k = unsafe { (*p).index };
+    sandbox::slot(k, s).ok_or(Fail::Refused(Error::InvalidCap))
+}
+
+/// The host slot for a slot the cell names in its IPC buffer (0 stays 0).
+fn opt_slot(p: *mut Instance, s: u64) -> Result<u64, Fail> {
+    if s == 0 { Ok(0) } else { slot(p, s) }
+}
+
+fn translate(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
+    let raw = |n, a| Ok(Some(sys::raw(n, a)));
+    match n {
+        nr::DEBUG_PRINT => {
+            let len = a[1].min(4096);
+            let at = native(p, a[0], len).map_err(Fail::Stop)?;
+            raw(n, [at, len, 0, 0, 0, 0])
+        }
+        nr::CALL => {
+            if let Some(r) = direct(p, a, ipc)? {
+                return Ok(Some(r));
+            }
+            ipc_call(p, n, a, ipc)
+        }
+        nr::SEND | nr::RECV | nr::REPLY_RECV => ipc_call(p, n, a, ipc),
+        nr::WAIT => {
+            let note = slot(p, a[0])?;
+            let released = release(p);
+            let r = sys::raw(n, [note, 0, 0, 0, 0, 0]);
+            if released {
+                lock(p);
+            }
+            Ok(Some(r))
+        }
+        nr::YIELD | nr::TSC_KHZ => raw(n, [0; 6]),
+        nr::DEBUG_EXIT => raw(n, [a[0], 0, 0, 0, 0, 0]),
+        nr::SIGNAL | nr::IDENTIFY | nr::FRAME_PHYS | nr::IRQ_ACK => raw(n, [slot(p, a[0])?, 0, 0, 0, 0, 0]),
+        nr::PORT_IN | nr::PORT_OUT => raw(n, [slot(p, a[0])?, a[1], a[2], a[3], 0, 0]),
+        nr::IRQ_BIND => raw(n, [slot(p, a[0])?, slot(p, a[1])?, 0, 0, 0, 0]),
+        nr::IOSPACE_MAP => raw(n, [slot(p, a[0])?, slot(p, a[1])?, a[2], a[3], 0, 0]),
+        nr::MAP => map_attached(p, a),
+        _ => Ok(None),
+    }
+}
+
+/// `map(SELF_SPACE, frame, 0, perms)`: maps a frame the cell received into
+/// a free page of its attach window, and returns that page's address in
+/// the cell's memory.
+fn map_attached(p: *mut Instance, a: [u64; 6]) -> Done {
+    if a[0] != cell::SELF_SPACE || a[2] != 0 || a[3] & !(perm::READ | perm::WRITE) != 0 {
+        return Err(Fail::Refused(Error::InvalidArgument));
+    }
+    let frame = slot(p, a[1])?;
+    // SAFETY: this thread holds the instance's lock.
+    let i = unsafe { &mut *p };
+    let n = (0..ATTACH_PAGES).find(|n| i.attach_used & 1 << n == 0).ok_or(Error::NotEnoughMemory)?;
+    let placeholder = ATTACH_SLOTS + i.index * ATTACH_PAGES + n;
+    let at = i.attach_base + n * 4096;
+    let v = sandbox::memory(i.index) + at;
+    sys::unmap(placeholder)?;
+    if let Err(e) = sys::map(cell::SELF_SPACE, frame, v, a[3]) {
+        let _ = sys::map(cell::SELF_SPACE, placeholder, v, perm::READ | perm::WRITE);
+        return Err(e.into());
+    }
+    i.attach_used |= 1 << n;
+    Ok(Some((Error::Ok as u64, [at, 0, 0, 0, 0, 0])))
+}
+
+/// An IPC system call through the endpoint: the cell's IPC buffer is
+/// copied to this thread's real one, with slots translated, and back.
+fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done {
+    let ep = slot(p, a[0])?;
+    let real = sandbox::ipc_buffer(thread_index()) as *mut IpcBuffer;
+    let (words, caps) = (abi::info_words(a[1]) as usize, abi::info_caps(a[1]) as usize);
+    // SAFETY: `ipc` is inside the instance's memory (checked) and `real`
+    // is this thread's IPC buffer; neither is used by anyone else now.
+    let (cell_buf, real) = unsafe { (&mut *ipc, &mut *real) };
+    if matches!(n, nr::CALL | nr::SEND | nr::REPLY_RECV) {
+        real.words[4..words.clamp(4, MAX_WORDS as usize)]
+            .copy_from_slice(&cell_buf.words[4..words.clamp(4, MAX_WORDS as usize)]);
+        for c in 0..caps.min(MAX_CAPS as usize) {
+            real.send_caps[c] = slot(p, cell_buf.send_caps[c])?;
+        }
+        real.passport = cell_buf.passport;
+    }
+    for c in 0..MAX_CAPS as usize {
+        real.recv_slots[c] = opt_slot(p, cell_buf.recv_slots[c])?;
+    }
+    if n == nr::SEND && a[0] == cell::SUPERVISOR && abi::info_label(a[1]) == cell::READY {
+        // The cell's server loop is about to wait for requests: from now
+        // on its handler can be called directly.
+        // SAFETY: this thread holds the instance's lock.
+        unsafe { (*p).serving = 1 };
+    }
+    let released = release(p);
+    let r = sys::raw(n, [ep, a[1], a[2], a[3], a[4], a[5]]);
+    if released {
+        lock(p);
+    }
+    cell_buf.words[4..].copy_from_slice(&real.words[4..]);
+    cell_buf.passport = real.passport;
+    Ok(Some(r))
+}
+
+/// A call to an endpoint served by another IR cell in this sandbox runs
+/// that cell's request handler on this thread. `None`: not such a call,
+/// or the server is not ready; it then goes through the endpoint.
+fn direct(p: *mut Instance, a: [u64; 6], ipc: *mut IpcBuffer) -> Result<Option<(u64, [u64; 6])>, Fail> {
+    let use_index = a[0].wrapping_sub(cell::USES);
+    // SAFETY: this thread holds the caller's lock.
+    let (me, route) = unsafe { ((*p).index, (*p).routes.get(use_index as usize).copied().unwrap_or(NONE)) };
+    if route == NONE || u64::from(route) == me {
+        return Ok(None);
+    }
+    let q = instance(u64::from(route));
+    let ep = slot(p, a[0])?;
+    let (_, rights, badge) = sys::identify(ep)?;
+    let (label, words, caps) = (abi::info_label(a[1]), abi::info_words(a[1]) as usize, abi::info_caps(a[1]) as usize);
+    if caps > 0 && rights & GRANT == 0 {
+        return Err(Fail::Refused(Error::InsufficientRights));
+    }
+    let released = release(p);
+    lock(q);
+    let reply = serve_directly(p, q, label, a, words, caps, badge, ipc);
+    unlock(q);
+    if released {
+        lock(p);
+    }
+    reply
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_directly(
+    p: *mut Instance,
+    q: *mut Instance,
+    label: u64,
+    a: [u64; 6],
+    words: usize,
+    caps: usize,
+    badge: u64,
+    ipc: *mut IpcBuffer,
+) -> Result<Option<(u64, [u64; 6])>, Fail> {
+    // SAFETY: this thread holds the server's lock, so its record and
+    // memory are ours until it is released; the caller's IPC buffer is
+    // only read.
+    let (qi, from) = unsafe { (&mut *q, &*ipc) };
+    if qi.serving == 0 || qi.dispatch == 0 || qi.ipc == 0 {
+        return Ok(None);
+    }
+    let to_ptr = native(q, qi.ipc, size_of::<IpcBuffer>() as u64).map_err(Fail::Stop)? as *mut IpcBuffer;
+    // SAFETY: inside the server's memory, which only this thread uses now.
+    let to = unsafe { &mut *to_ptr };
+    to.words[4..words.clamp(4, MAX_WORDS as usize)].copy_from_slice(&from.words[4..words.clamp(4, MAX_WORDS as usize)]);
+    to.passport = from.passport;
+    for c in 0..caps.min(MAX_CAPS as usize) {
+        let src = slot(p, from.send_caps[c])?;
+        let dst = sandbox::slot(qi.index, to.recv_slots[c]).ok_or(Error::InvalidCap)?;
+        let (_, rights, _) = sys::identify(src)?;
+        sys::derive(src, HOST_TABLE, dst, rights as u8, 0)?;
+    }
+    // The server's own thread is blocked in a system call inside its
+    // code; run the handler below that, on this thread's stack, and put
+    // its context back afterwards.
+    let saved = (qi.ctx.saved_rsp, qi.ctx.depth, qi.ctx.result, qi.ctx.stack_limit);
+    // SAFETY: the caller's context is current on this thread.
+    qi.ctx.stack_limit = unsafe { (*p).ctx.stack_limit };
+    qi.nested += 1;
+    let dispatch = qi.dispatch;
+    let t0 = sys::rdtsc();
+    let status = run(q, dispatch, &[label, a[2], a[3], a[4], a[5], a[1], badge]);
+    let spent = sys::rdtsc() - t0;
+    // SAFETY: as above; `run` has returned.
+    let qi = unsafe { &mut *q };
+    qi.nested -= 1;
+    let result = qi.ctx.result;
+    (qi.ctx.saved_rsp, qi.ctx.depth, qi.ctx.result, qi.ctx.stack_limit) = saved;
+    if status != 0 {
+        crashed(q, status);
+    }
+    if result != 0 {
+        return Ok(None);
+    }
+    // SAFETY: the caller's record; its thread is this one.
+    unsafe { (*p).handler_cycles = spent };
+    // SAFETY: as above; the handler wrote its reply there.
+    let (l, v) = unsafe { ((*to_ptr).words[0], (*to_ptr).words[1]) };
+    Ok(Some((Error::Ok as u64, [0, abi::info(l, 1, 0), v, 0, 0, 0])))
+}

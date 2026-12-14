@@ -294,6 +294,7 @@ pub fn has_header(kind: ObjType) -> bool {
             | ObjType::Interrupt
             | ObjType::InterruptControl
             | ObjType::DmaControl
+            | ObjType::CodeSigning
     )
 }
 

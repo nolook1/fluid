@@ -8,3 +8,8 @@ publish.workspace = true
 
 [lib]
 bench = false
+
+[dev-dependencies]
+# Only for checking that the sandbox host's copy of the context layout
+# matches the compiler's.
+rt = { path = "../rt" }

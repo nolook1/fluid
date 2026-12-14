@@ -6,7 +6,10 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 7] = ["console", "virtio-blk", "virtio-net", "framebuffer", "kv", "fs", "shell"];
+const CELLS: [&str; 10] =
+    ["console", "virtio-blk", "virtio-net", "framebuffer", "kv", "fs", "ping", "pinger", "shell", "sandbox"];
+/// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
+const IR_CELLS: [&str; 3] = ["console", "ping", "pinger"];
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -32,4 +35,25 @@ fn main() {
         let var = name.to_uppercase().replace('-', "_");
         println!("cargo:rustc-env=FLUID_CELL_{var}={}", path.display());
     }
+    // The IR builds, and which cells the supervisor places in the sandbox
+    // (comma-separated names; empty: none).
+    println!("cargo:rerun-if-env-changed=FLUID_IR_DIR");
+    println!("cargo:rerun-if-env-changed=FLUID_SANDBOX");
+    let ir = env::var("FLUID_IR_DIR").ok().map(PathBuf::from);
+    for name in IR_CELLS {
+        let path = match &ir {
+            Some(d) => {
+                let p = d.join(name);
+                println!("cargo:rerun-if-changed={}", p.display());
+                p
+            }
+            None => {
+                let p = out.join(format!("{name}.ir.empty"));
+                fs::write(&p, []).unwrap();
+                p
+            }
+        };
+        println!("cargo:rustc-env=FLUID_IR_{}={}", name.to_uppercase(), path.display());
+    }
+    println!("cargo:rustc-env=FLUID_SANDBOX={}", env::var("FLUID_SANDBOX").unwrap_or_default());
 }

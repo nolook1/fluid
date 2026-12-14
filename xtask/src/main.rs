@@ -50,12 +50,15 @@ fn main() -> ExitCode {
         Some("test") => test(),
         Some("cells") => cells_test(),
         Some("undo") => undo_test(),
+        Some("sandbox") => sandbox_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|gdb|test|cells|undo|repro|size|verify|ci> [--release] [--check]");
+            eprintln!(
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|undo|repro|size|verify|ci> [--release] [--check]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -76,6 +79,8 @@ fn root() -> PathBuf {
 struct Build {
     release: bool,
     features: Vec<String>,
+    /// Cells the supervisor places on the sandbox rung (comma-separated).
+    sandbox: &'static str,
     /// Workspace to build from (differs from `root()` in `repro`).
     workspace: PathBuf,
     target_dir: PathBuf,
@@ -87,6 +92,7 @@ impl Build {
         Build {
             release,
             features: features.iter().map(|s| s.to_string()).collect(),
+            sandbox: "",
             target_dir: workspace.join("target"),
             workspace,
         }
@@ -102,6 +108,9 @@ impl Build {
         for f in &self.features {
             n.push('-');
             n.push_str(&f.replace('/', "_"));
+        }
+        if !self.sandbox.is_empty() {
+            n.push_str("-sandbox");
         }
         n
     }
@@ -128,13 +137,16 @@ fn build(b: &Build) -> Result<PathBuf> {
     // The cells come first, because init embeds them.
     let user_dir = b.target_dir.join("user");
     let user_out = user_dir.join(KERNEL_TARGET).join(b.profile());
+    let ir_out = build_ir(b)?;
     for pkg in ["cells", "init"] {
         let mut cmd = cargo();
         cmd.current_dir(&b.workspace)
             .args(["build", "--package", pkg, "--bins", "--target", KERNEL_TARGET])
             .arg("--target-dir")
             .arg(&user_dir)
-            .env("FLUID_CELLS_DIR", &user_out);
+            .env("FLUID_CELLS_DIR", &user_out)
+            .env("FLUID_IR_DIR", &ir_out)
+            .env("FLUID_SANDBOX", b.sandbox);
         if pkg == "cells" {
             let f: Vec<&str> = b.features.iter().filter_map(|f| f.strip_prefix("cells/")).collect();
             if !f.is_empty() {
@@ -185,6 +197,69 @@ fn build(b: &Build) -> Result<PathBuf> {
     copy(&b.loader_efi(), &boot.join("BOOTX64.EFI"))?;
     copy(&b.kernel_elf(), &fluid.join("substrate.elf"))?;
     Ok(esp)
+}
+
+/// Cells that are also built to IR for the sandbox rung.
+const IR_CELLS: [&str; 3] = ["console", "ping", "pinger"];
+
+/// Builds the rustc backend, then the IR cells through it; returns the
+/// directory holding the IR modules. The backend needs its own pinned
+/// nightly (`codegen/rust-toolchain.toml`), so both go through the rustup
+/// proxy with the workspace toolchain's variables removed.
+fn build_ir(b: &Build) -> Result<PathBuf> {
+    let codegen = b.workspace.join("codegen");
+    let pinned = fs::read_to_string(codegen.join("rust-toolchain.toml")).map_err(|e| e.to_string())?;
+    let toolchain = pinned
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = \""))
+        .and_then(|l| l.strip_suffix('"'))
+        .ok_or("no channel in codegen/rust-toolchain.toml")?;
+    let clean = |cmd: &mut Command| {
+        for v in ["RUSTUP_TOOLCHAIN", "RUSTC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+            cmd.env_remove(v);
+        }
+    };
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&codegen).args(["build", "--release", "--quiet"]);
+    clean(&mut cmd);
+    status(&mut cmd, "build the rustc backend")?;
+    // Cargo does not notice a changed backend, so it is used under a name
+    // derived from its contents (outside the target directory, so that
+    // builds from two directories pass the same flags; see `repro`).
+    let so = read(&codegen.join("target/release/librustc_codegen_cellir.so"))?;
+    let backend = env::temp_dir().join(format!("fluid-backend-{}.so", &sha256::hex(&sha256::digest(&so))[..16]));
+    if !backend.exists() {
+        let tmp = backend.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, &so).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &backend).map_err(|e| e.to_string())?;
+    }
+    let sysroot = Command::new("rustc")
+        .arg(format!("+{toolchain}"))
+        .args(["--print", "sysroot"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .output()
+        .map_err(|e| format!("rustc --print sysroot: {e}"))?;
+    let sysroot = String::from_utf8_lossy(&sysroot.stdout).trim().to_string();
+    let flags = [
+        format!("-Zcodegen-backend={}", backend.display()),
+        format!("--remap-path-prefix={}=/fluid", b.workspace.display()),
+        format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc"),
+    ];
+    let ir_dir = b.target_dir.join("ir");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&b.workspace)
+        .arg(format!("+{toolchain}"))
+        .args(["build", "--release", "--quiet", "--package", "cells"])
+        .args(IR_CELLS.iter().flat_map(|c| ["--bin", c]))
+        .args(["-Zbuild-std=core", "-Zjson-target-spec", "--target"])
+        .arg(codegen.join("targets/fluid-cell.json"))
+        .arg("--target-dir")
+        .arg(&ir_dir);
+    clean(&mut cmd);
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    status(&mut cmd, "build the IR cells")?;
+    Ok(ir_dir.join("fluid-cell").join("release"))
 }
 
 fn cargo() -> Command {
@@ -305,6 +380,7 @@ fn shell_session(
     let mut out = String::new();
     let mut printed = 0;
     let mut sent = 0;
+    let mut typed = 0;
     let start = Instant::now();
     let code = loop {
         while let Ok(chunk) = rx.try_recv() {
@@ -320,10 +396,17 @@ fn shell_session(
             screendump(&monitor, &s.file)?;
             shot_taken = true;
         }
-        if sent < lines.len() && out.matches(PROMPT).count() > sent {
+        // A line `@wait TEXT` sends nothing: the session goes on once TEXT
+        // has appeared in the output.
+        if let Some(w) = lines.get(sent).and_then(|l| l.strip_prefix("@wait ")) {
+            if out.contains(w) {
+                sent += 1;
+            }
+        } else if sent < lines.len() && out.matches(PROMPT).count() > typed {
             stdin.write_all(format!("{}\r", lines[sent]).as_bytes()).map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())?;
             sent += 1;
+            typed += 1;
         }
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             thread::sleep(Duration::from_millis(100));
@@ -335,7 +418,8 @@ fn shell_session(
             }
             break s.code().unwrap_or(-1);
         }
-        let broken = !allow_crashes && (out.contains("panic in cell") || out.contains(") crashed ("));
+        let broken = !allow_crashes
+            && (out.contains("panic in cell") || out.contains(") crashed (") || out.contains("sandbox: cell"));
         if broken || start.elapsed() > BOOT_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
@@ -478,12 +562,22 @@ fn cells_test() -> Result {
         Ok(())
     };
     let shot = Screenshot { after: "fb: drew the test pattern", file: root().join("target").join("cells-test.ppm") };
-    let script = ["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "net", "fb", "kvtest 150", "halt"];
+    let script = [
+        "ls",
+        "write note.txt hello fluid",
+        "cat note.txt",
+        "cat nothing",
+        "net",
+        "fb",
+        "kvtest 150",
+        "bench 10000",
+        "halt",
+    ];
     let (code, out) = shell_session(&esp, &image, &script, Some(&shot), false)?;
     expect(
         &out,
         &[
-            "supervisor: 7 cells running",
+            "supervisor: 9 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -498,6 +592,11 @@ fn cells_test() -> Result {
     if code != QEMU_SUCCESS {
         return Err(format!("cells test: first boot exited with status {code}"));
     }
+    let (native, local) = pinger(&out)?;
+    eprintln!(
+        "xtask: crossing cost per call: address-space rung (IPC between two cells) {native} cycles; \
+         the same call inside one native cell {local} cycles"
+    );
     // The framebuffer cell's pattern, as the virtual display shows it:
     // background, then red, green and blue bars at the shell's positions.
     let img = Ppm::parse(&read(&shot.file)?).ok_or("cells test: bad screenshot")?;
@@ -528,6 +627,80 @@ fn cells_test() -> Result {
         return Err(format!("cells test: disk holds {files:?}"));
     }
     eprintln!("xtask: cells test passed (disk checked on the host too)");
+    Ok(())
+}
+
+/// `pinger`'s measurement: cycles per call to the ping cell, and per call
+/// to the same code inside the pinger.
+fn pinger(out: &str) -> Result<(u64, u64)> {
+    let line = out
+        .lines()
+        .find_map(|l| l.split("calls to the ping cell: ").nth(1))
+        .ok_or("the shell's bench did not report a measurement")?;
+    let n = |s: &str| s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().map_err(|e| e.to_string());
+    let (remote, rest) = line.split_once(" cycles per call").ok_or("bad pinger line")?;
+    let local = rest.split("inside one cell: ").nth(1).ok_or("bad pinger line")?;
+    Ok((n(remote)?, n(local)?))
+}
+
+/// Phase 4's "done when": the same console driver cell, unchanged, runs
+/// as an IR cell on the sandbox rung (the shell, on its own rung, talks
+/// to it as before), and the crossing cost of each rung is measured.
+fn sandbox_test() -> Result {
+    eprintln!("xtask: sandbox test: console driver, ping and pinger as IR cells in one address space");
+    let mut b = Build::new(true, &["qemu-exit"]);
+    b.sandbox = "console,ping,pinger";
+    let esp = build(&b)?;
+    let image = root().join("target").join("sandbox-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    // A crash is part of the script (`bench crash`), so the session does
+    // not stop at it; the output is checked instead.
+    let (code, out) = shell_session(
+        &esp,
+        &image,
+        &["ls", "cat readme.txt", "kvtest 50", "bench 10000", "bench crash", "cat readme.txt", "bench 100", "halt"],
+        None,
+        true,
+    )?;
+    for w in [
+        "supervisor: started cell console (badge 1) in the sandbox",
+        "supervisor: started cell pinger (badge 8) in the sandbox",
+        "in the sandbox (console,ping,pinger)",
+        "direct calls,",
+        "readme.txt  85 bytes",
+        "Welcome to fluid.",
+        "kvtest: 50 keys stored, updated and checked; all correct",
+        "sandbox: cell pinger aborted",
+        "supervisor: cell sandbox crashed",
+        "bench: the pinger cell crashed and was restarted",
+        "bench: 100 calls to the ping cell",
+    ] {
+        if !out.contains(w) {
+            return Err(format!("sandbox test: expected {w:?} in the output"));
+        }
+    }
+    let after = out.rsplit("bench: the pinger cell crashed and was restarted").next().unwrap_or("");
+    if !after.contains("Welcome to fluid.") {
+        return Err("sandbox test: the restarted console driver did not serve the shell".into());
+    }
+    if code != QEMU_SUCCESS {
+        return Err(format!("sandbox test: exited with status {code}"));
+    }
+    let (sandbox, fused) = pinger(&out)?;
+    let host = out
+        .lines()
+        .find_map(|l| l.split("direct calls, ").nth(1))
+        .and_then(|r| r.split(' ').next()?.parse::<u64>().ok())
+        .ok_or("the sandbox host did not report its share of direct calls")?;
+    eprintln!(
+        "xtask: sandbox test passed: the shell used the IR console driver, before and after the sandbox was \
+         restarted"
+    );
+    eprintln!(
+        "xtask: crossing cost per call: sandbox rung (direct call through the host) {sandbox} cycles, \
+         of which {host} in the host and the rest in IR code; the same call inside one IR cell {fused} cycles \
+         (QEMU TCG)"
+    );
     Ok(())
 }
 
@@ -670,6 +843,7 @@ fn test() -> Result {
         return Err(format!("page fault not reported (QEMU exit status {code}, expected {QEMU_FAILURE})"));
     }
     cells_test()?;
+    sandbox_test()?;
     undo_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
@@ -679,11 +853,23 @@ fn test() -> Result {
 /// another directory, and compares the artifacts byte for byte.
 fn repro() -> Result {
     let ws = root();
-    let a = Build { release: true, features: vec![], workspace: ws.clone(), target_dir: ws.join("target/repro-a") };
+    let a = Build {
+        release: true,
+        features: vec![],
+        sandbox: "console,ping,pinger",
+        workspace: ws.clone(),
+        target_dir: ws.join("target/repro-a"),
+    };
     let copy_dir = env::temp_dir().join(format!("fluid-repro-{}", std::process::id()));
     let _ = fs::remove_dir_all(&copy_dir);
     copy_tree(&ws, &copy_dir)?;
-    let b = Build { release: true, features: vec![], target_dir: copy_dir.join("target"), workspace: copy_dir.clone() };
+    let b = Build {
+        release: true,
+        features: vec![],
+        sandbox: "console,ping,pinger",
+        target_dir: copy_dir.join("target"),
+        workspace: copy_dir.clone(),
+    };
     build(&a)?;
     build(&b)?;
     let mut ok = true;
