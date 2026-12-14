@@ -4,7 +4,7 @@
 //! [`Host`].
 
 use cellir::interp::Host;
-use cellir::x64::{Ctx, compile, trap_of};
+use cellir::x64::{Ctx, Options, compile_with, trap_of};
 use cellir::*;
 
 /// Anonymous memory with the given protection.
@@ -56,8 +56,22 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, import: u32, args: *const u64, n: u32) 
 }
 
 /// Compiles `m` and calls function `f` once. Needs a few MiB of stack.
+#[allow(dead_code)] // not every test file uses it
 pub fn run(m: &Module, f: FuncId, args: &[u64], host: &mut dyn Host) -> Outcome {
-    let c = compile(m);
+    run_with(m, f, args, host, &Options::DEFAULT)
+}
+
+/// The CPU extensions this machine has, of those the compiler can use.
+#[allow(dead_code)]
+pub fn host_cpu() -> cellir::x64::Cpu {
+    use core::arch::x86_64::__cpuid_count;
+    let (l1, l7, e1) = (__cpuid_count(1, 0), __cpuid_count(7, 0), __cpuid_count(0x8000_0001, 0));
+    cellir::x64::Cpu { popcnt: l1.ecx & (1 << 23) != 0, lzcnt: e1.ecx & (1 << 5) != 0, bmi1: l7.ebx & (1 << 3) != 0 }
+}
+
+/// [`run`] with explicit compiler options.
+pub fn run_with(m: &Module, f: FuncId, args: &[u64], host: &mut dyn Host, opts: &Options) -> Outcome {
+    let c = compile_with(m, &[], opts);
     let code = mmap(c.code.len().max(1), 7);
     // SAFETY: `code` is a fresh mapping at least that long.
     unsafe { core::ptr::copy_nonoverlapping(c.code.as_ptr(), code, c.code.len()) };

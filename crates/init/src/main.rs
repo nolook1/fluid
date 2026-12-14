@@ -12,10 +12,13 @@
 extern crate alloc;
 
 mod checkpoint;
+mod codecache;
 mod heap;
+mod lowering;
 mod sandbox;
 mod supervisor;
 mod tests;
+mod tpm;
 
 use rt::{println, sys};
 

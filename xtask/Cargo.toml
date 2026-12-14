@@ -8,3 +8,5 @@ publish.workspace = true
 
 [dependencies]
 fluidfs = { path = "../crates/fluidfs" }
+# SHA-256, and the compiler for checking a bug report on the host.
+cellir = { path = "../crates/cellir" }

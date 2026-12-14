@@ -238,6 +238,24 @@ impl Shell {
 
     /// Asks the pinger cell to time `n` calls to the ping cell, and the
     /// same calls inside itself.
+    /// Has the ping cell check its compiled bit counting on a few values
+    /// (`Ping::check`, through the pinger).
+    fn check(&mut self) {
+        let mut b = BenchClient::new(USES + 5);
+        for x in [1, 0x80, 1 << 40, u64::MAX, 0xdead_beef, 0] {
+            match b.check(x) {
+                Ok(_) => {}
+                Err(e) => {
+                    self.out(b"bench check: the ping cell failed on ");
+                    self.number(x);
+                    self.out(if e == err::RESTARTED { b" and was restarted\n" } else { b"\n" });
+                    return;
+                }
+            }
+        }
+        self.out(b"bench check: 6 values; the compiled bit counting agrees with the loops\n");
+    }
+
     fn bench(&mut self, n: u64) {
         let mut b = BenchClient::new(USES + 5);
         match (b.remote(n), b.local(n)) {
@@ -353,7 +371,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -452,6 +470,7 @@ impl Shell {
                     b"bench: the ping cell did not crash\n"
                 });
             }
+            b"bench" if rest == b"check" => self.check(),
             b"bench" if rest == b"crash" => {
                 let r = BenchClient::new(USES + 5).crash();
                 self.out(if r == Err(err::RESTARTED) {
@@ -489,12 +508,17 @@ impl Shell {
 /// cell in the sandbox in turn (its own included, which is allowed). With
 /// memory keys each stray store faults; the store cell alone is stopped and
 /// rolled back, and the call fails. Without keys (or without the planted
-/// bug) the stores are not stopped (or not made).
+/// bug) the stores are not stopped (or not made). `keytest crash` stores
+/// to an unmapped address, which crashes the sandbox host itself.
 fn keytest(sh: &mut Shell, what: &[u8]) {
     use rt::sandbox;
     let mut st = StoreClient::new(USES + 7);
     let targets: &[u64] = if what == b"host" {
         &[sandbox::info(0) + 4096]
+    } else if what == b"crash" {
+        // Unmapped: the host faults, and the whole sandbox restarts (the
+        // native-code cache test).
+        &[8]
     } else {
         &[sandbox::memory(0) + 16, sandbox::memory(1) + 16, sandbox::memory(2) + 16, sandbox::memory(3) + 16]
     };

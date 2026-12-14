@@ -689,9 +689,10 @@ fn serve_directly(
         // its own thread is busy in another cell (it then reports the
         // crash itself when it gets back), and fail this call.
         report(q, status, result);
+        rt::println!("sandbox: the request was operation {label} ({}, {}, {}, {})", a[2], a[3], a[4], a[5]);
         let was = qi.state.fetch_or(state::BROKEN, Ordering::AcqRel);
         if was & state::AWAY == 0 {
-            let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [qi.index, 0, u64::from(status), 0]);
+            let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [qi.index, 0, u64::from(status), label]);
         }
         return Err(Fail::Refused(Error::NoReply));
     }

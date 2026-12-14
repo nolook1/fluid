@@ -23,7 +23,51 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::regalloc::{self, Alloc, Loc};
 use crate::*;
+
+/// The instruction-set extensions the lowering may use (Phase 9). Code
+/// compiled for a profile runs only on CPUs that have its extensions; the
+/// same module and options always give the same bytes, whatever CPU the
+/// compiler itself runs on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Cpu {
+    /// `popcnt` (SSE4.2 era).
+    pub popcnt: bool,
+    /// `lzcnt` (ABM / LZCNT).
+    pub lzcnt: bool,
+    /// `tzcnt` (BMI1).
+    pub bmi1: bool,
+}
+
+impl Cpu {
+    /// Baseline x86-64: no extensions.
+    pub const BASELINE: Cpu = Cpu { popcnt: false, lzcnt: false, bmi1: false };
+
+    /// Bits for a profile string: `popcnt`, `lzcnt`, `bmi1` in this order.
+    pub fn bits(self) -> u32 {
+        self.popcnt as u32 | (self.lzcnt as u32) << 1 | (self.bmi1 as u32) << 2
+    }
+    pub fn from_bits(b: u32) -> Cpu {
+        Cpu { popcnt: b & 1 != 0, lzcnt: b & 2 != 0, bmi1: b & 4 != 0 }
+    }
+}
+
+/// How to lower a module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// Register allocation (checked by [`regalloc::check`]), immediate
+    /// operands, rematerialised constants, compare-and-branch fusion and
+    /// fall-through jumps. Off: every local in its own stack slot, as in
+    /// Phase 4.
+    pub optimise: bool,
+    pub cpu: Cpu,
+}
+
+impl Options {
+    pub const DEFAULT: Options = Options { optimise: true, cpu: Cpu::BASELINE };
+    pub const UNOPTIMISED: Options = Options { optimise: false, cpu: Cpu::BASELINE };
+}
 
 /// What compiled code sees of its instance. The embedder fills it in.
 #[repr(C)]
@@ -120,6 +164,7 @@ pub fn trap_of(status: u32, result: u64) -> Option<Trap> {
     })
 }
 
+#[derive(Clone)]
 pub struct Compiled {
     pub code: Vec<u8>,
     /// Offset of each function (function index space, imports first).
@@ -288,6 +333,22 @@ impl Asm {
         }
     }
 
+    fn mov_rr(&mut self, dst: u8, src: u8) {
+        self.op(None, true, &[0x89], src, Rm::Reg(dst))
+    }
+    fn push_r(&mut self, r: u8) {
+        if r >= 8 {
+            self.byte(0x41);
+        }
+        self.byte(0x50 + (r & 7));
+    }
+    fn pop_r(&mut self, r: u8) {
+        if r >= 8 {
+            self.byte(0x41);
+        }
+        self.byte(0x58 + (r & 7));
+    }
+
     fn slot(l: Local) -> Rm {
         mem(RBP, -8 * (l as i32 + 1))
     }
@@ -331,15 +392,6 @@ impl Asm {
         // setcc al; movzx eax, al
         self.bytes(&[0x0f, 0x90 + cc, 0xc0, 0x0f, 0xb6, 0xc0]);
     }
-    /// Bounds check: traps unless `rax + n <= mem_size`, with `rax` the
-    /// address (an unsigned value below 2^33) and `n` in `rcx` or an
-    /// immediate.
-    fn check_imm(&mut self, n: u32) {
-        // lea rdx, [rax + n]; cmp rdx, [r15 + MEM_SIZE]; ja trap
-        self.op(None, true, &[0x8d], RDX, mem(RAX, n as i32));
-        self.op(None, true, &[0x3b], RDX, mem(R15, MEM_SIZE));
-        self.trap_if(CC_A, code::OUT_OF_BOUNDS);
-    }
     fn check_reg(&mut self, addr: u8, len: u8) {
         // lea rdx, [addr + len]; cmp rdx, [r15 + MEM_SIZE]; ja trap
         self.op(None, true, &[0x8d], RDX, Rm::Mem { base: addr, index: Some((len, 0)), disp: 0 });
@@ -356,7 +408,7 @@ fn canonical(m: &Module) -> Vec<u64> {
 /// Compiles a valid module. The caller must have run [`validate`]; the
 /// compiler relies on it for every index and type.
 pub fn compile(m: &Module) -> Compiled {
-    compile_fused(m, &[])
+    compile_with(m, &[], &Options::DEFAULT)
 }
 
 /// Compiles a valid module whose `fluid_fused` calls on the endpoints in
@@ -364,6 +416,11 @@ pub fn compile(m: &Module) -> Compiled {
 /// intrinsics, compiled inline whatever `links` says: `fluid_aux_set(v)`
 /// and `fluid_aux_get() -> v` write and read [`Ctx::aux`].
 pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
+    compile_with(m, links, &Options::DEFAULT)
+}
+
+/// [`compile_fused`] with explicit options.
+pub fn compile_with(m: &Module, links: &[Link], opts: &Options) -> Compiled {
     let canon = canonical(m);
     let mut a = Asm { b: Vec::new(), fixups: Vec::new() };
     let exit = trampoline(&mut a);
@@ -387,7 +444,7 @@ pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
     for f in &m.funcs {
         funcs.push(a.b.len() as u32);
         sigs.push(canon[f.sig as usize]);
-        function(&mut a, m, &canon, f);
+        function(&mut a, m, &canon, f, opts);
     }
     // Trap stubs: eax = code, then the trampoline's exit path.
     let mut traps = [0usize; 8];
@@ -450,20 +507,11 @@ fn trampoline(a: &mut Asm) -> usize {
     exit
 }
 
-/// Which locals a prologue clears.
-enum Zero<'a> {
-    All,
-    Only(&'a [Local]),
-}
-
-fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool, zero: Zero) {
+/// A stub's frame: its parameters copied into slots (`nlocals` slots in
+/// all, every other one cleared).
+fn prologue(a: &mut Asm, nlocals: usize, nparams: usize) {
     a.byte(0x55); // push rbp
     a.op(None, true, &[0x89], RSP, Rm::Reg(RBP)); // mov rbp, rsp
-    if count_depth {
-        a.op(None, true, &[0xff], 0, mem(R15, DEPTH)); // inc qword [r15+DEPTH]
-        a.alu_imm(true, 7, mem(R15, DEPTH), MAX_DEPTH as i32);
-        a.trap_if(CC_A, code::STACK_EXHAUSTED);
-    }
     let frame = (nlocals * 8).next_multiple_of(16);
     if frame > 0 {
         a.op(None, true, &[0x81], 5, Rm::Reg(RSP)); // sub rsp, frame
@@ -471,20 +519,11 @@ fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool, zero
     }
     a.op(None, true, &[0x3b], RSP, mem(R15, STACK_LIMIT)); // cmp rsp, [r15+STACK_LIMIT]
     a.trap_if(CC_B, code::STACK_EXHAUSTED);
-    match zero {
-        Zero::All if frame > 0 => {
-            // rdi = rsp; ecx = frame / 8; eax = 0; rep stosq
-            a.op(None, true, &[0x89], RSP, Rm::Reg(RDI));
-            a.mov_imm(RCX, frame as u64 / 8);
-            a.bytes(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
-        }
-        Zero::Only(ls) if !ls.is_empty() => {
-            a.bytes(&[0x31, 0xc0]); // xor eax, eax
-            for &l in ls {
-                a.set(l, RAX);
-            }
-        }
-        _ => {}
+    if frame > 0 {
+        // rdi = rsp; ecx = frame / 8; eax = 0; rep stosq
+        a.op(None, true, &[0x89], RSP, Rm::Reg(RDI));
+        a.mov_imm(RCX, frame as u64 / 8);
+        a.bytes(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
     }
     for i in 0..nparams {
         a.mov_load(true, RAX, mem(RBP, 16 + 8 * i as i32));
@@ -492,10 +531,7 @@ fn prologue(a: &mut Asm, nlocals: usize, nparams: usize, count_depth: bool, zero
     }
 }
 
-fn epilogue(a: &mut Asm, count_depth: bool) {
-    if count_depth {
-        a.op(None, true, &[0xff], 1, mem(R15, DEPTH)); // dec qword [r15+DEPTH]
-    }
+fn epilogue(a: &mut Asm) {
     a.op(None, true, &[0x89], RBP, Rm::Reg(RSP)); // mov rsp, rbp
     a.byte(0x5d); // pop rbp
     a.byte(0xc3);
@@ -504,29 +540,29 @@ fn epilogue(a: &mut Asm, count_depth: bool) {
 /// A compiled-convention function that forwards to the host.
 fn import_stub(a: &mut Asm, import: u32, sig: &Sig) {
     let n = sig.params.len();
-    prologue(a, n, n, false, Zero::All);
+    prologue(a, n, n);
     host_call(a, import, &(0..n as u32).collect::<Vec<_>>());
     if sig.result == Some(Ty::I32) {
         a.bytes(&[0x89, 0xc0]); // mov eax, eax
     }
-    epilogue(a, false);
+    epilogue(a);
 }
 
 fn aux_set(a: &mut Asm) {
-    prologue(a, 1, 1, false, Zero::All);
+    prologue(a, 1, 1);
     a.get(RAX, 0);
     a.mov_store(true, mem(R15, AUX), RAX);
-    epilogue(a, false);
+    epilogue(a);
 }
 
 /// The planted bug: a store to an absolute address, unchecked.
 #[cfg(feature = "planted-bug")]
 fn poke(a: &mut Asm) {
-    prologue(a, 2, 2, false, Zero::All);
+    prologue(a, 2, 2);
     a.get(RAX, 0);
     a.get(RCX, 1);
     a.mov_store(true, mem(RAX, 0), RCX);
-    epilogue(a, false);
+    epilogue(a);
 }
 
 fn aux_get(a: &mut Asm) {
@@ -542,7 +578,7 @@ fn aux_get(a: &mut Asm) {
 /// fails as one), calls its `fluid_op`, and switches back. Otherwise it
 /// asks the host, which answers "not fused".
 fn fused_stub(a: &mut Asm, import: u32, links: &[Link]) {
-    prologue(a, 6, 6, false, Zero::All);
+    prologue(a, 6, 6);
     for l in links {
         let mut skips = Vec::new();
         a.get(RAX, 0);
@@ -584,7 +620,7 @@ fn fused_stub(a: &mut Asm, import: u32, links: &[Link]) {
         }
         a.bytes(&[0x41, 0x5f, 0x41, 0x5e]); // pop r15; pop r14
         a.mov_store(true, mem(R15, AUX), RCX);
-        epilogue(a, false);
+        epilogue(a);
         let next = a.b.len();
         for at in skips {
             let rel = (next - (at + 4)) as u32;
@@ -592,11 +628,17 @@ fn fused_stub(a: &mut Asm, import: u32, links: &[Link]) {
         }
     }
     host_call(a, import, &[0, 1, 2, 3, 4, 5]);
-    epilogue(a, false);
+    epilogue(a);
 }
 
 /// Calls the host with the locals `args`; the result is left in `rax`.
 fn host_call(a: &mut Asm, import: u32, args: &[Local]) {
+    // Registers compiled code keeps locals in that the host's System V
+    // convention does not preserve, and rbx, which holds the stack
+    // pointer across the call.
+    for r in [RBX, 8, 9, 10, 11] {
+        a.push_r(r);
+    }
     a.op(None, true, &[0x89], RSP, Rm::Reg(RBX)); // mov rbx, rsp
     a.alu_imm(true, 4, Rm::Reg(RSP), -16); // and rsp, -16
     let room = (args.len() * 8).next_multiple_of(16);
@@ -613,6 +655,9 @@ fn host_call(a: &mut Asm, import: u32, args: &[Local]) {
     a.mov_imm(RCX, args.len() as u64);
     a.op(None, false, &[0xff], 2, mem(R15, HOST)); // call [r15+HOST]
     a.op(None, true, &[0x89], RBX, Rm::Reg(RSP)); // mov rsp, rbx
+    for r in [11, 10, 9, 8, RBX] {
+        a.pop_r(r);
+    }
     a.bytes(&[0x85, 0xc0]); // test eax, eax
     a.jcc(CC_NE, Target::Exit);
     a.mov_load(true, RAX, mem(R15, RESULT));
@@ -705,7 +750,7 @@ pub fn read_before_write(f: &Func, nparams: usize) -> Vec<Local> {
     (0..n as Local).filter(|l| need[*l as usize / 64] & (1 << (l % 64)) != 0).collect()
 }
 
-fn inst_def(i: &Inst) -> Option<Local> {
+pub(crate) fn inst_def(i: &Inst) -> Option<Local> {
     match i {
         Inst::Const { dst, .. }
         | Inst::Copy { dst, .. }
@@ -721,7 +766,7 @@ fn inst_def(i: &Inst) -> Option<Local> {
     }
 }
 
-fn inst_uses(i: &Inst, mut u: impl FnMut(Local)) {
+pub(crate) fn inst_uses(i: &Inst, mut u: impl FnMut(Local)) {
     match i {
         Inst::Const { .. } | Inst::GlobalGet { .. } | Inst::MemSize { .. } => {}
         Inst::Copy { src, .. } | Inst::Un { src, .. } | Inst::GlobalSet { src, .. } => u(*src),
@@ -758,40 +803,281 @@ fn inst_uses(i: &Inst, mut u: impl FnMut(Local)) {
     }
 }
 
-fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func) {
+/// Where a local's value is, for the instruction templates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Home {
+    Reg(u8),
+    Mem(Rm),
+    Imm(u64),
+}
+
+impl PartialEq for Rm {
+    fn eq(&self, o: &Rm) -> bool {
+        match (self, o) {
+            (Rm::Reg(a), Rm::Reg(b)) => a == b,
+            (Rm::Mem { base: a, index: i, disp: d }, Rm::Mem { base: b, index: j, disp: e }) => {
+                a == b && i == j && d == e
+            }
+            _ => false,
+        }
+    }
+}
+impl Eq for Rm {}
+
+/// One function being compiled: its locals' homes and types.
+struct Fx<'a> {
+    locs: &'a [Loc],
+    ty: &'a [Ty],
+    saved: &'a [u8],
+    cpu: Cpu,
+}
+
+impl Fx<'_> {
+    fn home(&self, l: Local) -> Home {
+        let nsaved = self.saved.len() as i32;
+        match self.locs[l as usize] {
+            Loc::Reg(r) => Home::Reg(r),
+            Loc::Slot(s) => Home::Mem(mem(RBP, -8 * (nsaved + 1 + s as i32))),
+            Loc::Param(p) => Home::Mem(mem(RBP, 16 + 8 * p as i32)),
+            Loc::Const(v) => Home::Imm(v),
+        }
+    }
+    fn is_reg(&self, l: Local, r: u8) -> bool {
+        self.home(l) == Home::Reg(r)
+    }
+    /// The register a result is computed in: its own, or `rax`.
+    fn dreg(&self, l: Local) -> u8 {
+        match self.home(l) {
+            Home::Reg(r) => r,
+            _ => RAX,
+        }
+    }
+    fn w(&self, l: Local) -> bool {
+        self.ty[l as usize] == Ty::I64
+    }
+    fn get(&self, a: &mut Asm, reg: u8, l: Local) {
+        match self.home(l) {
+            Home::Reg(r) if r == reg => {}
+            Home::Reg(r) => a.mov_rr(reg, r),
+            Home::Mem(m) => a.mov_load(true, reg, m),
+            Home::Imm(v) => a.mov_imm(reg, v),
+        }
+    }
+    fn set(&self, a: &mut Asm, l: Local, reg: u8) {
+        match self.home(l) {
+            Home::Reg(r) if r == reg => {}
+            Home::Reg(r) => a.mov_rr(r, reg),
+            Home::Mem(m) => a.mov_store(true, m, reg),
+            Home::Imm(_) => {}
+        }
+    }
+    /// A register holding `l`: its own, or `l` loaded into `scratch`.
+    fn reg_of(&self, a: &mut Asm, l: Local, scratch: u8) -> u8 {
+        match self.home(l) {
+            Home::Reg(r) => r,
+            _ => {
+                self.get(a, scratch, l);
+                scratch
+            }
+        }
+    }
+    /// `d op= l` for an ALU operation with a "reg, r/m" opcode and a
+    /// group-1 extension for immediates (`None`: no immediate form).
+    fn alu_src(&self, a: &mut Asm, w: bool, rm_op: &[u8], ext: Option<u8>, d: u8, l: Local) {
+        match self.home(l) {
+            Home::Reg(r) => a.op(None, w, rm_op, d, Rm::Reg(r)),
+            Home::Mem(m) => a.op(None, w, rm_op, d, m),
+            Home::Imm(v) => match ext {
+                Some(e) if !w || (v as i64) == (v as i32 as i64) => a.alu_imm(w, e, Rm::Reg(d), v as i32),
+                _ => {
+                    a.mov_imm(RCX, v);
+                    a.op(None, w, rm_op, d, Rm::Reg(RCX));
+                }
+            },
+        }
+    }
+    fn push(&self, a: &mut Asm, l: Local) {
+        match self.home(l) {
+            Home::Reg(r) => a.push_r(r),
+            Home::Mem(m) => a.op(None, false, &[0xff], 6, m), // push qword [m]
+            // push imm32 sign-extends: only for values that stay the same.
+            Home::Imm(v) if v <= i32::MAX as u64 || (self.w(l) && (v as i64) == (v as i32 as i64)) => {
+                a.byte(0x68);
+                a.imm32(v as u32);
+            }
+            Home::Imm(v) => {
+                a.mov_imm(RAX, v);
+                a.push_r(RAX);
+            }
+        }
+    }
+}
+
+/// Condition code of a comparison, if `op` is one.
+fn compare_cc(op: BinOp) -> Option<u8> {
+    Some(match op {
+        BinOp::Eq => CC_E,
+        BinOp::Ne => CC_NE,
+        BinOp::LtS => 0xc,
+        BinOp::LtU => CC_B,
+        BinOp::GtS => 0xf,
+        BinOp::GtU => CC_A,
+        BinOp::LeS => 0xe,
+        BinOp::LeU => CC_BE,
+        BinOp::GeS => 0xd,
+        BinOp::GeU => CC_AE,
+        _ => return None,
+    })
+}
+
+fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, opts: &Options) {
     let nparams = m.sigs[f.sig as usize].params.len();
-    let unset = read_before_write(f, nparams);
-    let zero = if unset.len() * 2 > f.locals.len() { Zero::All } else { Zero::Only(&unset) };
-    prologue(a, f.locals.len(), nparams, true, zero);
+    let alloc = if opts.optimise {
+        let al = regalloc::allocate(f, nparams);
+        // Translation validation: an allocation that fails the check is
+        // not used.
+        match regalloc::check(f, nparams, &al) {
+            Ok(()) => al,
+            Err(_) => Alloc::plain(f, nparams),
+        }
+    } else {
+        Alloc::plain(f, nparams)
+    };
+    let fx = Fx { locs: &alloc.locs, ty: &f.locals, saved: &alloc.saved, cpu: opts.cpu };
+    let live_out = if opts.optimise { Some(regalloc::Liveness::of(f).out) } else { None };
+
+    // Prologue.
+    a.byte(0x55); // push rbp
+    a.mov_rr(RBP, RSP);
+    for &r in &alloc.saved {
+        a.push_r(r);
+    }
+    a.op(None, true, &[0xff], 0, mem(R15, DEPTH)); // inc qword [r15+DEPTH]
+    a.alu_imm(true, 7, mem(R15, DEPTH), MAX_DEPTH as i32);
+    a.trap_if(CC_A, code::STACK_EXHAUSTED);
+    let frame = alloc.slots as usize * 8;
+    if frame > 0 {
+        a.op(None, true, &[0x81], 5, Rm::Reg(RSP)); // sub rsp, frame
+        a.imm32(frame as u32);
+    }
+    a.op(None, true, &[0x3b], RSP, mem(R15, STACK_LIMIT)); // cmp rsp, [r15+STACK_LIMIT]
+    a.trap_if(CC_B, code::STACK_EXHAUSTED);
+    let in_mem = alloc.zero.iter().filter(|&&l| matches!(fx.home(l), Home::Mem(_))).count();
+    if in_mem > 16 {
+        // Clear the whole slot area (clearing slots that need no clearing
+        // is harmless): rdi = rsp; ecx = slots; eax = 0; rep stosq.
+        a.mov_rr(RDI, RSP);
+        a.mov_imm(RCX, alloc.slots as u64);
+        a.bytes(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+    } else if in_mem > 0 {
+        a.bytes(&[0x31, 0xc0]); // xor eax, eax
+    }
+    for &l in &alloc.zero {
+        match fx.home(l) {
+            Home::Reg(r) => a.op(None, false, &[0x31], r, Rm::Reg(r)), // xor r32, r32
+            Home::Mem(m) if in_mem <= 16 => a.mov_store(true, m, RAX),
+            _ => {}
+        }
+    }
+    for p in 0..nparams {
+        if let Home::Reg(r) = fx.home(p as Local) {
+            a.mov_load(true, r, mem(RBP, 16 + 8 * p as i32));
+        }
+    }
+
     let start = a.fixups.len();
     let mut blocks = vec![0usize; f.blocks.len()];
     for (i, b) in f.blocks.iter().enumerate() {
         blocks[i] = a.b.len();
-        for inst in &b.insts {
-            instruction(a, m, canon, f, inst);
+        let next = i as u32 + 1;
+        // A comparison (or `eqz`) whose result only decides this block's
+        // branch becomes a compare and a conditional jump.
+        let fuse = match (&b.term, b.insts.last(), &live_out) {
+            (Term::Branch { cond, .. }, Some(last), Some(lo)) if !lo[i].has(*cond) => match last {
+                Inst::Bin { op, dst, .. } if *dst == *cond && compare_cc(*op).is_some() => true,
+                Inst::Un { op: UnOp::Eqz, dst, .. } if *dst == *cond => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        let body = if fuse { &b.insts[..b.insts.len() - 1] } else { &b.insts[..] };
+        for inst in body {
+            instruction(a, m, canon, &fx, inst);
         }
-        let l = |a: &mut Asm, x: Local| a.get(RAX, x);
+        let branch = |a: &mut Asm, cc: u8, then: u32, other: u32| {
+            if then == next {
+                a.jcc(cc ^ 1, Target::Block(other));
+            } else {
+                a.jcc(cc, Target::Block(then));
+                if other != next {
+                    a.jmp(Target::Block(other));
+                }
+            }
+        };
         match &b.term {
-            Term::Jump(t) => a.jmp(Target::Block(*t)),
+            Term::Jump(t) => {
+                if *t != next {
+                    a.jmp(Target::Block(*t))
+                }
+            }
             Term::Branch { cond, then, other } => {
-                l(a, *cond);
-                a.alu(true, 0x85, RAX, RAX);
-                a.jcc(CC_NE, Target::Block(*then));
-                a.jmp(Target::Block(*other));
+                let cc = if fuse {
+                    match b.insts.last() {
+                        Some(Inst::Bin { op, a: x, b: y, .. }) => {
+                            let left = fx.reg_of(a, *x, RAX);
+                            fx.alu_src(a, fx.w(*x), &[0x3b], Some(7), left, *y);
+                            compare_cc(*op).expect("a comparison")
+                        }
+                        Some(Inst::Un { src, .. }) => {
+                            let r = fx.reg_of(a, *src, RAX);
+                            a.alu(fx.w(*src), 0x85, r, r);
+                            CC_E
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match fx.home(*cond) {
+                        Home::Reg(r) => a.alu(true, 0x85, r, r),
+                        Home::Mem(m) => a.alu_imm(true, 7, m, 0),
+                        Home::Imm(v) => {
+                            // A constant condition: one way only.
+                            let t = if v != 0 { *then } else { *other };
+                            if t != next {
+                                a.jmp(Target::Block(t));
+                            }
+                            continue;
+                        }
+                    }
+                    CC_NE
+                };
+                branch(a, cc, *then, *other);
             }
             Term::Switch { index, targets, default } => {
-                l(a, *index);
+                let r = fx.reg_of(a, *index, RAX);
                 for (k, t) in targets.iter().enumerate() {
-                    a.alu_imm(true, 7, Rm::Reg(RAX), k as i32);
+                    a.alu_imm(true, 7, Rm::Reg(r), k as i32);
                     a.jcc(CC_E, Target::Block(*t));
                 }
-                a.jmp(Target::Block(*default));
+                if *default != next {
+                    a.jmp(Target::Block(*default));
+                }
             }
             Term::Return(r) => {
                 if let Some(r) = r {
-                    l(a, *r);
+                    fx.get(a, RAX, *r);
                 }
-                epilogue(a, true);
+                a.op(None, true, &[0xff], 1, mem(R15, DEPTH)); // dec qword [r15+DEPTH]
+                if alloc.saved.is_empty() {
+                    a.mov_rr(RSP, RBP);
+                } else {
+                    // lea rsp, [rbp - 8 * saved]; pop them
+                    a.op(None, true, &[0x8d], RSP, mem(RBP, -8 * alloc.saved.len() as i32));
+                    for &s in alloc.saved.iter().rev() {
+                        a.pop_r(s);
+                    }
+                }
+                a.byte(0x5d); // pop rbp
+                a.byte(0xc3);
             }
             Term::Trap => a.jmp(Target::Trap(code::UNREACHABLE)),
         }
@@ -808,82 +1094,165 @@ fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func) {
     }
 }
 
-fn instruction(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, inst: &Inst) {
-    let ty = |l: Local| f.locals[l as usize];
+/// Bounds check and effective address for an access of `n` bytes at
+/// `addr + offset`: traps if it would end past the memory's size, and
+/// returns the operand `[r14 + addr + offset]`.
+fn checked(a: &mut Asm, fx: &Fx, addr: Local, offset: u32, n: u32) -> Rm {
+    let base = fx.reg_of(a, addr, RAX);
+    let end = offset as u64 + n as u64;
+    if end <= i32::MAX as u64 {
+        a.op(None, true, &[0x8d], RDX, mem(base, end as i32)); // lea rdx, [base + end]
+    } else {
+        a.mov_imm(RDX, end);
+        a.alu(true, 0x01, RDX, base);
+    }
+    a.op(None, true, &[0x3b], RDX, mem(R15, MEM_SIZE));
+    a.trap_if(CC_A, code::OUT_OF_BOUNDS);
+    if offset <= i32::MAX as u32 {
+        Rm::Mem { base: R14, index: Some((base, 0)), disp: offset as i32 }
+    } else {
+        a.mov_imm(RDX, offset as u64);
+        a.alu(true, 0x01, RDX, base);
+        Rm::Mem { base: R14, index: Some((RDX, 0)), disp: 0 }
+    }
+}
+
+fn instruction(a: &mut Asm, m: &Module, canon: &[u64], fx: &Fx, inst: &Inst) {
     match inst {
         Inst::Const { dst, value } => {
-            a.mov_imm(RAX, *value);
-            a.set(*dst, RAX);
+            if !matches!(fx.home(*dst), Home::Imm(_)) {
+                let d = fx.dreg(*dst);
+                a.mov_imm(d, *value);
+                fx.set(a, *dst, d);
+            }
         }
-        Inst::Copy { dst, src } => {
-            a.get(RAX, *src);
-            a.set(*dst, RAX);
-        }
+        Inst::Copy { dst, src } => match (fx.home(*dst), fx.home(*src)) {
+            (Home::Reg(d), _) => fx.get(a, d, *src),
+            (_, Home::Reg(s)) => fx.set(a, *dst, s),
+            _ => {
+                fx.get(a, RAX, *src);
+                fx.set(a, *dst, RAX);
+            }
+        },
         Inst::Un { op, dst, src } => {
-            a.get(RAX, *src);
-            unary(a, *op, ty(*src));
-            a.set(*dst, RAX);
+            fx.get(a, RAX, *src);
+            unary(a, *op, fx.ty[*src as usize], fx.cpu);
+            fx.set(a, *dst, RAX);
         }
         Inst::Bin { op, dst, a: x, b: y } => {
-            a.get(RAX, *x);
-            a.get(RCX, *y);
-            binary(a, *op, ty(*x));
-            a.set(*dst, RAX);
+            let w = fx.w(*x);
+            let simple = match op {
+                BinOp::Add => Some((0x03, Some(0))),
+                BinOp::Or => Some((0x0b, Some(1))),
+                BinOp::And => Some((0x23, Some(4))),
+                BinOp::Sub => Some((0x2b, Some(5))),
+                BinOp::Xor => Some((0x33, Some(6))),
+                BinOp::Mul => Some((0, None)),
+                _ => None,
+            };
+            if let Some((opcode, ext)) = simple {
+                // Compute in dst's own register unless that would
+                // overwrite `y` before it is read.
+                let mut d = fx.dreg(*dst);
+                if d != RAX && fx.is_reg(*y, d) && !fx.is_reg(*x, d) {
+                    d = RAX;
+                }
+                fx.get(a, d, *x);
+                if *op == BinOp::Mul {
+                    fx.alu_src(a, w, &[0x0f, 0xaf], None, d, *y);
+                } else {
+                    fx.alu_src(a, w, &[opcode], ext, d, *y);
+                }
+                fx.set(a, *dst, d);
+            } else if let Some(cc) = compare_cc(*op) {
+                let left = fx.reg_of(a, *x, RAX);
+                fx.alu_src(a, w, &[0x3b], Some(7), left, *y);
+                a.setcc(cc);
+                fx.set(a, *dst, RAX);
+            } else if let (Some(ext), Home::Imm(k)) = (shift_ext(*op), fx.home(*y)) {
+                let bits = if w { 63 } else { 31 };
+                let mut d = fx.dreg(*dst);
+                if d != RAX && fx.is_reg(*y, d) {
+                    d = RAX;
+                }
+                fx.get(a, d, *x);
+                a.op(None, w, &[0xc1], ext, Rm::Reg(d));
+                a.byte((k & bits) as u8);
+                fx.set(a, *dst, d);
+            } else {
+                fx.get(a, RCX, *y);
+                fx.get(a, RAX, *x);
+                binary(a, *op, fx.ty[*x as usize]);
+                fx.set(a, *dst, RAX);
+            }
         }
         Inst::Select { dst, cond, a: x, b: y } => {
-            a.get(RAX, *x);
-            a.get(RCX, *y);
-            a.get(RDX, *cond);
-            a.alu(true, 0x85, RDX, RDX);
-            a.op(None, true, &[0x0f, 0x44], RAX, Rm::Reg(RCX)); // cmovz rax, rcx
-            a.set(*dst, RAX);
+            if let Home::Imm(c) = fx.home(*cond) {
+                fx.get(a, RAX, if c != 0 { *x } else { *y });
+                fx.set(a, *dst, RAX);
+                return;
+            }
+            fx.get(a, RAX, *x);
+            match fx.home(*cond) {
+                Home::Reg(r) => a.alu(true, 0x85, r, r),
+                Home::Mem(mm) => a.alu_imm(true, 7, mm, 0),
+                Home::Imm(_) => unreachable!(),
+            }
+            match fx.home(*y) {
+                Home::Reg(r) => a.op(None, true, &[0x0f, 0x44], RAX, Rm::Reg(r)),
+                Home::Mem(mm) => a.op(None, true, &[0x0f, 0x44], RAX, mm),
+                Home::Imm(v) => {
+                    a.mov_imm(RCX, v);
+                    a.op(None, true, &[0x0f, 0x44], RAX, Rm::Reg(RCX)); // cmovz rax, rcx
+                }
+            }
+            fx.set(a, *dst, RAX);
         }
         Inst::Load { dst, addr, offset, width, signed } => {
-            address(a, *addr, *offset);
-            a.check_imm(width.bytes());
-            let at = Rm::Mem { base: R14, index: Some((RAX, 0)), disp: 0 };
-            let w64 = ty(*dst) == Ty::I64;
+            let at = checked(a, fx, *addr, *offset, width.bytes());
+            let d = fx.dreg(*dst);
+            let w64 = fx.w(*dst);
             match (width, signed) {
-                (Width::W8, false) => a.op(None, false, &[0x0f, 0xb6], RAX, at),
-                (Width::W8, true) => a.op(None, w64, &[0x0f, 0xbe], RAX, at),
-                (Width::W16, false) => a.op(None, false, &[0x0f, 0xb7], RAX, at),
-                (Width::W16, true) => a.op(None, w64, &[0x0f, 0xbf], RAX, at),
-                (Width::W32, false) => a.mov_load(false, RAX, at),
-                (Width::W32, true) => a.op(None, true, &[0x63], RAX, at),
-                (Width::W64, _) => a.mov_load(true, RAX, at),
+                (Width::W8, false) => a.op(None, false, &[0x0f, 0xb6], d, at),
+                (Width::W8, true) => a.op(None, w64, &[0x0f, 0xbe], d, at),
+                (Width::W16, false) => a.op(None, false, &[0x0f, 0xb7], d, at),
+                (Width::W16, true) => a.op(None, w64, &[0x0f, 0xbf], d, at),
+                (Width::W32, false) => a.mov_load(false, d, at),
+                (Width::W32, true) if w64 => a.op(None, true, &[0x63], d, at),
+                (Width::W32, true) => a.mov_load(false, d, at),
+                (Width::W64, _) => a.mov_load(true, d, at),
             }
-            a.set(*dst, RAX);
+            fx.set(a, *dst, d);
         }
         Inst::Store { src, addr, offset, width } => {
-            address(a, *addr, *offset);
-            a.check_imm(width.bytes());
-            a.get(RCX, *src);
-            let at = Rm::Mem { base: R14, index: Some((RAX, 0)), disp: 0 };
+            let at = checked(a, fx, *addr, *offset, width.bytes());
+            let s = fx.reg_of(a, *src, RCX);
             match width {
-                Width::W8 => a.op(None, false, &[0x88], RCX, at),
-                Width::W16 => a.op(Some(0x66), false, &[0x89], RCX, at),
-                Width::W32 => a.mov_store(false, at, RCX),
-                Width::W64 => a.mov_store(true, at, RCX),
+                Width::W8 => a.op(None, false, &[0x88], s, at),
+                Width::W16 => a.op(Some(0x66), false, &[0x89], s, at),
+                Width::W32 => a.mov_store(false, at, s),
+                Width::W64 => a.mov_store(true, at, s),
             }
         }
         Inst::GlobalGet { dst, global } => {
             a.mov_load(true, RCX, mem(R15, GLOBALS));
-            a.mov_load(true, RAX, mem(RCX, 8 * *global as i32));
-            a.set(*dst, RAX);
+            let d = fx.dreg(*dst);
+            a.mov_load(true, d, mem(RCX, 8 * *global as i32));
+            fx.set(a, *dst, d);
         }
         Inst::GlobalSet { global, src } => {
             a.mov_load(true, RCX, mem(R15, GLOBALS));
-            a.get(RAX, *src);
-            a.mov_store(true, mem(RCX, 8 * *global as i32), RAX);
+            let s = fx.reg_of(a, *src, RAX);
+            a.mov_store(true, mem(RCX, 8 * *global as i32), s);
         }
         Inst::MemSize { dst } => {
             a.mov_load(true, RAX, mem(R15, MEM_SIZE));
             a.op(None, true, &[0xc1], 5, Rm::Reg(RAX)); // shr rax, 16
             a.byte(16);
-            a.set(*dst, RAX);
+            fx.set(a, *dst, RAX);
         }
         Inst::MemGrow { dst, delta } => {
-            a.get(RAX, *delta);
+            fx.get(a, RAX, *delta);
             a.mov_load(true, RCX, mem(R15, MEM_SIZE));
             a.op(None, true, &[0xc1], 5, Rm::Reg(RCX)); // shr rcx, 16
             a.byte(16);
@@ -898,12 +1267,12 @@ fn instruction(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, inst: &Inst) {
             a.here8(fail);
             a.mov_imm(RAX, u32::MAX as u64);
             a.here8(done);
-            a.set(*dst, RAX);
+            fx.set(a, *dst, RAX);
         }
         Inst::MemCopy { dst, src, len } => {
-            a.get(RDI, *dst);
-            a.get(RSI, *src);
-            a.get(RCX, *len);
+            fx.get(a, RDI, *dst);
+            fx.get(a, RSI, *src);
+            fx.get(a, RCX, *len);
             a.check_reg(RDI, RCX);
             a.check_reg(RSI, RCX);
             a.alu(true, 0x01, RDI, R14);
@@ -922,25 +1291,27 @@ fn instruction(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, inst: &Inst) {
             a.here8(done);
         }
         Inst::MemFill { dst, value, len } => {
-            a.get(RDI, *dst);
-            a.get(RCX, *len);
+            fx.get(a, RDI, *dst);
+            fx.get(a, RCX, *len);
             a.check_reg(RDI, RCX);
-            a.get(RAX, *value);
+            fx.get(a, RAX, *value);
             a.alu(true, 0x01, RDI, R14);
             a.bytes(&[0xf3, 0xaa]); // rep stosb
         }
         Inst::Call { func, args, ret } => {
-            push_args(a, args);
+            for l in args.iter().rev() {
+                fx.push(a, *l);
+            }
             a.byte(0xe8);
             a.rel32(Target::Func(*func));
             pop_args(a, args.len());
             if let Some(r) = ret {
-                a.set(*r, RAX);
+                fx.set(a, *r, RAX);
             }
         }
         Inst::CallIndirect { sig, index, args, ret } => {
-            // rax = &table[index], checked; then the signature.
-            a.get(RAX, *index);
+            // rdx = table[index].code, checked; then the signature.
+            fx.get(a, RAX, *index);
             a.alu_imm(true, 7, Rm::Reg(RAX), m.table.len() as i32);
             a.trap_if(CC_AE, code::BAD_INDIRECT);
             a.op(None, true, &[0xc1], 4, Rm::Reg(RAX)); // shl rax, 4
@@ -950,21 +1321,29 @@ fn instruction(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, inst: &Inst) {
             a.trap_if(CC_E, code::BAD_INDIRECT);
             a.alu_imm(true, 7, mem(RAX, 8), canon[*sig as usize] as i32);
             a.trap_if(CC_NE, code::SIG_MISMATCH);
-            a.mov_load(true, RAX, mem(RAX, 0));
-            push_args(a, args);
-            a.bytes(&[0xff, 0xd0]); // call rax
+            a.mov_load(true, RDX, mem(RAX, 0));
+            for l in args.iter().rev() {
+                fx.push(a, *l);
+            }
+            a.bytes(&[0xff, 0xd2]); // call rdx
             pop_args(a, args.len());
             if let Some(r) = ret {
-                a.set(*r, RAX);
+                fx.set(a, *r, RAX);
             }
         }
     }
 }
 
-fn push_args(a: &mut Asm, args: &[Local]) {
-    for l in args.iter().rev() {
-        a.op(None, false, &[0xff], 6, Asm::slot(*l)); // push qword [slot]
-    }
+/// The group-2 extension of a shift or rotate.
+fn shift_ext(op: BinOp) -> Option<u8> {
+    Some(match op {
+        BinOp::Shl => 4,
+        BinOp::ShrS => 7,
+        BinOp::ShrU => 5,
+        BinOp::Rotl => 0,
+        BinOp::Rotr => 1,
+        _ => return None,
+    })
 }
 
 fn pop_args(a: &mut Asm, n: usize) {
@@ -973,19 +1352,13 @@ fn pop_args(a: &mut Asm, n: usize) {
     }
 }
 
-/// rax = addr (a u32) + offset (a u32), as a 64-bit sum.
-fn address(a: &mut Asm, addr: Local, offset: u32) {
-    a.get(RAX, addr);
-    if offset != 0 {
-        a.mov_imm(RCX, offset as u64);
-        a.alu(true, 0x01, RAX, RCX);
-    }
-}
-
-fn unary(a: &mut Asm, op: UnOp, ty: Ty) {
+fn unary(a: &mut Asm, op: UnOp, ty: Ty, cpu: Cpu) {
     let w = ty == Ty::I64;
     let bits = ty.bytes() * 8;
     match op {
+        UnOp::Clz if cpu.lzcnt => a.op(Some(0xf3), w, &[0x0f, 0xbd], RAX, Rm::Reg(RAX)),
+        UnOp::Ctz if cpu.bmi1 => a.op(Some(0xf3), w, &[0x0f, 0xbc], RAX, Rm::Reg(RAX)),
+        UnOp::Popcnt if cpu.popcnt => a.op(Some(0xf3), w, &[0x0f, 0xb8], RAX, Rm::Reg(RAX)),
         UnOp::Eqz => {
             a.alu(true, 0x85, RAX, RAX);
             a.setcc(CC_E);
@@ -995,7 +1368,11 @@ fn unary(a: &mut Asm, op: UnOp, ty: Ty) {
             // and for zero use 2*bits - 1 so the xor gives bits.
             a.op(None, w, &[0x0f, 0xbd], RAX, Rm::Reg(RAX));
             let nz = a.jcc8(CC_NE);
-            a.mov_imm(RAX, 2 * bits as u64 - 1);
+            #[cfg(feature = "planted-clz-bug")]
+            let zero = if w { 2 * bits as u64 - 2 } else { 2 * bits as u64 - 1 };
+            #[cfg(not(feature = "planted-clz-bug"))]
+            let zero = 2 * bits as u64 - 1;
+            a.mov_imm(RAX, zero);
             a.here8(nz);
             a.alu_imm(false, 6, Rm::Reg(RAX), bits as i32 - 1); // xor eax, bits-1
         }

@@ -23,6 +23,9 @@ use alloc::vec::Vec;
 pub mod decode;
 pub mod encode;
 pub mod interp;
+pub mod opt;
+pub mod regalloc;
+pub mod sha256;
 pub mod validate;
 pub mod x64;
 

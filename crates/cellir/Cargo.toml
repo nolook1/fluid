@@ -15,6 +15,11 @@ bench = false
 # what a miscompiled access looks like. The memory-key test uses it to
 # show the protection keys stopping a store the compiler let through.
 planted-bug = []
+# Test builds only: a planted miscompilation for the bug-report test
+# (Phase 9). Without `lzcnt` (the baseline CPU profile), a 64-bit
+# leading-zero count of 0 gives 63 instead of 64. Machines whose profile
+# has `lzcnt` never run that code.
+planted-clz-bug = []
 
 [dev-dependencies]
 # Only for checking that the sandbox host's copy of the context layout

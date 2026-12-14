@@ -103,6 +103,13 @@ rt::interface! {
         1 Idempotent fn ping(x);
         /// Crashes the ping cell (for kernel-undo tests).
         2 Irreversible fn crash();
+        /// Checks the compiled code's bit counting on `x` (leading and
+        /// trailing zeros, ones) against plain loops, and panics if they
+        /// disagree: the bug-report test (Phase 9). Returns the leading
+        /// zeros. Marked irreversible only so that a crash is not
+        /// replayed: a request that crashes the cell every time would
+        /// just crash it again.
+        3 Irreversible fn check(x);
     }
 }
 
@@ -119,6 +126,10 @@ rt::interface! {
         /// Asks the ping cell to crash; returns the error the call got
         /// (`err::RESTARTED` if the ping cell crashed and was recovered).
         4 Irreversible fn crash_server();
+        /// Asks the ping cell to check its bit counting on `x`
+        /// (`Ping::check`); returns what it returned, or the error the
+        /// call got (`err::RESTARTED` if the ping cell crashed).
+        5 Irreversible fn check(x);
     }
 }
 

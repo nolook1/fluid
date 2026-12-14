@@ -894,6 +894,9 @@ impl Supervisor {
         {
             println!("supervisor: no heap for the IR compiler: {why}");
         }
+        if self.members.len > 0 {
+            crate::codecache::init(&mut self.s);
+        }
         // Every service endpoint first, so that start order does not matter.
         for i in 0..MAX_CELLS {
             let Some(m) = &manifests[i] else { continue };
@@ -1077,8 +1080,13 @@ impl Supervisor {
         let mut restart_slots = Slots(first_slot);
         let s = if fresh { &mut self.s } else { &mut restart_slots };
         let ckpts = &mut self.ckpts[IR_CKPT..];
+        let t0 = sys::rdtsc();
         let r =
             crate::sandbox::start(image, self.members.get(), active, id, mem, self.fault_ep, &self.services, s, ckpts);
+        if r.is_ok() {
+            let ms = (sys::rdtsc() - t0) / self.tsc_khz.max(1);
+            println!("supervisor: sandbox host and its cells set up in {ms} ms (including compiling or loading code)");
+        }
         let end_slot = s.0;
         let started = r?;
         match &mut self.host {
@@ -1302,6 +1310,10 @@ impl Supervisor {
         if m.label == sb::CRASHED {
             let k = m.words[0] as usize;
             if let Some(member) = self.members.get().get(k) {
+                if let Some(host) = self.host.as_ref() {
+                    let st = &host.started;
+                    crate::lowering::report(member.name, m.words[2], m.words[3], &st.ir_hash[k], &st.code_hash[k]);
+                }
                 self.crashed(member.id as usize - 1);
             }
             self.recover_member(k);

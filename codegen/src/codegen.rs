@@ -88,6 +88,16 @@ struct P<'tcx> {
     addr: Local,
     meta: Option<Local>,
     layout: TyAndLayout<'tcx>,
+    /// The IR locals holding the whole value, for a MIR local kept out of
+    /// memory (see [`promotable`]); `addr` is then meaningless.
+    reg: Option<Reg>,
+}
+
+/// A value kept in IR locals: one for a scalar, two for a scalar pair.
+#[derive(Clone, Copy, Debug)]
+struct Reg {
+    a: Local,
+    b: Option<Local>,
 }
 
 /// Per-codegen-unit state: the object being built.
@@ -286,6 +296,13 @@ struct Fx<'a, 'tcx> {
     frame: u64,
     mir: Option<&'tcx mir::Body<'tcx>>,
     local_addr: Vec<Local>,
+    /// For each MIR local kept out of memory, the IR local holding it.
+    reg: Vec<Option<Reg>>,
+    /// Addresses computed as another address plus a constant inside the
+    /// same object (a field, a frame slot): loads and stores through them
+    /// use the base and the instruction's offset instead. Rust guarantees
+    /// such offsets stay inside the object, so the sum never wraps.
+    derived: HashMap<Local, (Local, u64)>,
     local_layout: Vec<TyAndLayout<'tcx>>,
     bb: Vec<u32>,
     caller_location: Option<Local>,
@@ -311,6 +328,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             frame: 0,
             mir: None,
             local_addr: Vec::new(),
+            reg: Vec::new(),
+            derived: HashMap::new(),
             local_layout: Vec::new(),
             bb: Vec::new(),
             caller_location: None,
@@ -388,17 +407,33 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.emit(Inst::Const { dst, value: 0 });
         dst
     }
+    /// An address inside the same object as `a` (see `derived`).
     fn add(&mut self, a: Local, off: u64) -> Local {
-        if off == 0 { a } else { self.bin_k(B::Add, a, off) }
+        if off == 0 {
+            return a;
+        }
+        let t = self.bin_k(B::Add, a, off);
+        let (base, k) = self.derived.get(&a).copied().unwrap_or((a, 0));
+        self.derived.insert(t, (base, k + off));
+        t
+    }
+    /// The base and offset to address `addr + offset` with.
+    fn based(&self, addr: Local, offset: u64) -> (Local, u32) {
+        match self.derived.get(&addr) {
+            Some(&(base, k)) if k + offset <= u32::MAX as u64 => (base, (k + offset) as u32),
+            _ => (addr, offset as u32),
+        }
     }
     fn load(&mut self, addr: Local, offset: u64, size: u64) -> R<Local> {
         let t = scalar_ty(size).ok_or("128-bit values")?;
         let dst = self.local(t);
-        self.emit(Inst::Load { dst, addr, offset: offset as u32, width: width(size), signed: false });
+        let (addr, offset) = self.based(addr, offset);
+        self.emit(Inst::Load { dst, addr, offset, width: width(size), signed: false });
         Ok(dst)
     }
     fn store(&mut self, addr: Local, offset: u64, size: u64, src: Local) {
-        self.emit(Inst::Store { src, addr, offset: offset as u32, width: width(size) });
+        let (addr, offset) = self.based(addr, offset);
+        self.emit(Inst::Store { src, addr, offset, width: width(size) });
     }
     fn memcopy(&mut self, dst: Local, src: Local, size: u64) {
         if size > 0 {
@@ -408,19 +443,20 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     }
     /// A fresh slot in the frame for a value of this layout.
     fn temp(&mut self, l: TyAndLayout<'tcx>) -> Local {
-        let align = l.align.abi.bytes().max(1);
-        self.frame = self.frame.next_multiple_of(align);
-        let off = self.frame;
-        self.frame += l.size.bytes().max(1);
-        let k = self.konst(T::I32, off);
-        self.bin(B::Add, self.fp, k)
+        self.temp_bytes(l.size.bytes(), l.align.abi.bytes())
     }
     fn temp_bytes(&mut self, size: u64, align: u64) -> Local {
         self.frame = self.frame.next_multiple_of(align.max(1));
         let off = self.frame;
         self.frame += size.max(1);
+        self.slot_addr(off)
+    }
+    /// The address of the frame slot at `off`: `fp + off`, in the frame.
+    fn slot_addr(&mut self, off: u64) -> Local {
         let k = self.konst(T::I32, off);
-        self.bin(B::Add, self.fp, k)
+        let a = self.bin(B::Add, self.fp, k);
+        self.derived.insert(a, (self.fp, off));
+        a
     }
     /// A 128-bit value from its halves, in a fresh temporary.
     fn make128(&mut self, lo: Local, hi: Local) -> V {
@@ -497,6 +533,43 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         Ok(())
     }
 
+    /// Writes a value to a place, in memory or in its IR local.
+    fn put(&mut self, v: V, dest: P<'tcx>) -> R<()> {
+        let Some(r) = dest.reg else {
+            return self.store_val(v, dest.addr, dest.layout);
+        };
+        // Values are kept zero-extended to their size, as a load from
+        // memory would give them.
+        let set = |s: &mut Self, dst: Local, x: Local, size: u64| {
+            let x = s.convert(x, s.ty_of(dst));
+            let x = s.trunc(x, size);
+            s.emit(Inst::Copy { dst, src: x });
+        };
+        match (r.b, dest.layout.backend_repr) {
+            (None, _) => {
+                let x = self.imm(v, dest.layout)?;
+                set(self, r.a, x, dest.layout.size.bytes());
+            }
+            (Some(rb), BackendRepr::ScalarPair { a, b, .. }) => {
+                let dl = self.dl();
+                let (sa, sb) = (a.size(dl).bytes(), b.size(dl).bytes());
+                let (x, y) = self.pair(v, dest.layout)?;
+                // `y` must not be read after `r.a` is overwritten.
+                let y = if y == r.a {
+                    let t = self.local(self.ty_of(y));
+                    self.emit(Inst::Copy { dst: t, src: y });
+                    t
+                } else {
+                    y
+                };
+                set(self, r.a, x, sa);
+                set(self, rb, y, sb);
+            }
+            _ => return Err("pair in IR locals with a non-pair layout"),
+        }
+        Ok(())
+    }
+
     /// The value as a scalar IR local.
     fn imm(&mut self, v: V, l: TyAndLayout<'tcx>) -> R<Local> {
         match v {
@@ -536,6 +609,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let p = self.place(p)?;
                 if p.meta.is_some() {
                     return Err("unsized operand");
+                }
+                if let Some(r) = p.reg {
+                    let v = match r.b {
+                        None => V::Imm(r.a),
+                        Some(b) => V::Pair(r.a, b),
+                    };
+                    return Ok((v, p.layout));
                 }
                 let v = self.load_val(p.addr, p.layout)?;
                 let v = match v {
@@ -613,11 +693,38 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn place(&mut self, place: &Place<'tcx>) -> R<P<'tcx>> {
         let i = place.local.as_usize();
-        let mut p = P { addr: self.local_addr[i], meta: None, layout: self.local_layout[i] };
+        let layout = self.local_layout[i];
+        let mut p = match self.reg[i] {
+            None => P { addr: self.local_addr[i], meta: None, layout, reg: None },
+            Some(r) => P { addr: r.a, meta: None, layout, reg: Some(r) },
+        };
         for elem in place.projection.iter() {
-            p = self.project(p, elem)?;
+            p = match p.reg {
+                Some(r) => self.project_reg(r, p.layout, elem)?,
+                None => self.project(p, elem)?,
+            };
         }
         Ok(p)
+    }
+
+    /// A projection of a value in IR locals: a deref reads the pointer
+    /// whole; a field of a pair is one of its halves (`promotable` allows
+    /// nothing else).
+    fn project_reg(&mut self, r: Reg, layout: TyAndLayout<'tcx>, elem: mir::PlaceElem<'tcx>) -> R<P<'tcx>> {
+        match elem {
+            ProjectionElem::Deref => {
+                let pointee = layout.ty.builtin_deref(true).ok_or("deref of a non-pointer")?;
+                let pl = self.layout(self.mono(pointee))?;
+                Ok(P { addr: r.a, meta: r.b, layout: pl, reg: None })
+            }
+            ProjectionElem::Field(f, _) => {
+                let half = pair_half(&self.cx(), layout, f.as_usize()).ok_or("field of a value in IR locals")?;
+                let fl = layout.field(&self.cx(), f.as_usize());
+                let l = if half == 0 { r.a } else { r.b.ok_or("second half of a scalar")? };
+                Ok(P { addr: l, meta: None, layout: fl, reg: Some(Reg { a: l, b: None }) })
+            }
+            _ => Err("projection of a value in IR locals"),
+        }
     }
 
     fn project(&mut self, p: P<'tcx>, elem: mir::PlaceElem<'tcx>) -> R<P<'tcx>> {
@@ -627,8 +734,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let pointee = p.layout.ty.builtin_deref(true).ok_or("deref of a non-pointer")?;
                 let layout = self.layout(self.mono(pointee))?;
                 match self.load_val(p.addr, p.layout)? {
-                    V::Imm(a) => P { addr: a, meta: None, layout },
-                    V::Pair(a, m) => P { addr: a, meta: Some(m), layout },
+                    V::Imm(a) => P { addr: a, meta: None, layout, reg: None },
+                    V::Pair(a, m) => P { addr: a, meta: Some(m), layout, reg: None },
                     _ => return Err("pointer representation"),
                 }
             }
@@ -647,20 +754,23 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         let inv = self.bin_k(B::Xor, a1, u32::MAX as u64);
                         let aligned = self.bin(B::And, s, inv);
                         let addr = self.bin(B::Add, p.addr, aligned);
-                        return Ok(P { addr, meta: p.meta, layout });
+                        return Ok(P { addr, meta: p.meta, layout, reg: None });
                     }
-                    P { addr: self.add(p.addr, off), meta: p.meta, layout }
+                    P { addr: self.add(p.addr, off), meta: p.meta, layout, reg: None }
                 } else {
-                    P { addr: self.add(p.addr, off), meta: None, layout }
+                    P { addr: self.add(p.addr, off), meta: None, layout, reg: None }
                 }
             }
             ProjectionElem::Index(local) => {
                 let elem = p.layout.field(&cx, 0);
                 let idx_place = Place::from(local);
                 let ip = self.place(&idx_place)?;
-                let idx = self.load(ip.addr, 0, 4)?;
+                let idx = match ip.reg {
+                    Some(r) => r.a,
+                    None => self.load(ip.addr, 0, 4)?,
+                };
                 let scaled = self.bin_k(B::Mul, idx, elem.size.bytes());
-                P { addr: self.bin(B::Add, p.addr, scaled), meta: None, layout: elem }
+                P { addr: self.bin(B::Add, p.addr, scaled), meta: None, layout: elem, reg: None }
             }
             ProjectionElem::ConstantIndex { offset, from_end, .. } => {
                 let elem = p.layout.field(&cx, 0);
@@ -674,7 +784,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.konst(T::I32, offset)
                 };
                 let scaled = self.bin_k(B::Mul, idx, elem.size.bytes());
-                P { addr: self.bin(B::Add, p.addr, scaled), meta: None, layout: elem }
+                P { addr: self.bin(B::Add, p.addr, scaled), meta: None, layout: elem, reg: None }
             }
             ProjectionElem::Subslice { from, to, from_end } => {
                 let elem = p.layout.field(&cx, 0);
@@ -686,7 +796,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     Some(m) if from_end => Some(self.bin_k(B::Sub, m, from + to)),
                     _ => None,
                 };
-                P { addr, meta, layout }
+                P { addr, meta, layout, reg: None }
             }
             ProjectionElem::Downcast(_, v) => P { layout: p.layout.for_variant(&cx, v), ..p },
             ProjectionElem::OpaqueCast(ty) | ProjectionElem::UnwrapUnsafeBinder(ty) => {
@@ -730,6 +840,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         // Frame slots for locals; arguments passed by pointer use the
         // caller's copy.
         let nargs = mir.arg_count;
+        let promote = promotable(mir);
         let mut slots: Vec<Option<u64>> = Vec::new();
         let mut from_param: Vec<Option<Local>> = Vec::new();
         for (i, decl) in mir.local_decls.iter_enumerated() {
@@ -743,9 +854,32 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 && i <= nargs
                 && mir.spread_arg.map(|s| s.as_usize()) != Some(i)
                 && matches!(arg_vals.get(i - 1), Some((Pass::Ptr, _)));
+            let spread = mir.spread_arg.map(|s| s.as_usize()) == Some(i);
+            let reg_ty = match (layout.backend_repr, &promote[i]) {
+                _ if layout.is_zst() || spread || by_ptr => None,
+                (BackendRepr::Scalar(sc), Some(fields)) if fields.is_empty() => {
+                    scalar_ty(sc.size(dl).bytes()).map(|t| (t, None))
+                }
+                (BackendRepr::ScalarPair { a, b, .. }, Some(fields))
+                    if fields.iter().all(|&f| pair_half(&self.cx(), layout, f).is_some()) =>
+                {
+                    match (scalar_ty(a.size(dl).bytes()), scalar_ty(b.size(dl).bytes())) {
+                        (Some(x), Some(y)) => Some((x, Some(y))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            self.reg.push(None);
             if i == 0 && self.sret.is_some() {
                 slots.push(None);
                 from_param.push(self.sret);
+            } else if let Some((ta, tb)) = reg_ty {
+                let a = self.local(ta);
+                let b = tb.map(|t| self.local(t));
+                self.reg[i] = Some(Reg { a, b });
+                slots.push(None);
+                from_param.push(None);
             } else if by_ptr {
                 slots.push(None);
                 from_param.push(Some(arg_vals[i - 1].1[0]));
@@ -762,12 +896,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let start = self.block();
         self.cur = start;
         for i in 0..slots.len() {
-            let a = match (slots[i], from_param[i]) {
-                (Some(off), _) => {
-                    let k = self.konst(T::I32, off);
-                    self.bin(B::Add, self.fp, k)
-                }
-                (None, Some(p)) => p,
+            let a = match (slots[i], from_param[i], self.reg[i]) {
+                (Some(off), _, _) => self.slot_addr(off),
+                (None, Some(p), _) => p,
+                (None, None, Some(r)) => r.a,
                 _ => unreachable!(),
             };
             self.local_addr.push(a);
@@ -791,7 +923,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             let (p, ls) = arg_vals[k].clone();
             k += 1;
-            if p != Pass::Ptr {
+            if let Some(r) = self.reg[i] {
+                let v = match (p, &ls[..]) {
+                    (Pass::One(_), &[x]) => V::Imm(x),
+                    (Pass::Two(..), &[x, y]) => V::Pair(x, y),
+                    _ => return Err("argument in IR locals"),
+                };
+                let dest = P { addr: r.a, meta: None, layout, reg: Some(r) };
+                self.put(v, dest)?;
+            } else if p != Pass::Ptr {
                 self.store_arg(p, &ls, self.local_addr[i], layout)?;
             }
         }
@@ -854,6 +994,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             StatementKind::Assign(b) => {
                 let (place, rv) = &**b;
                 let dest = self.place(place)?;
+                let piecewise = matches!(rv, Rvalue::Repeat(..))
+                    || matches!(rv, Rvalue::Aggregate(k, _) if !matches!(**k, mir::AggregateKind::RawPtr(..)));
+                if dest.reg.is_some() && piecewise {
+                    // Built field by field: in a frame slot, then loaded whole.
+                    let t = self.temp(dest.layout);
+                    self.rvalue(rv, P { addr: t, reg: None, ..dest })?;
+                    let v = self.load_val(t, dest.layout)?;
+                    return self.put(v, dest);
+                }
                 self.rvalue(rv, dest)
             }
             StatementKind::SetDiscriminant { place, variant_index } => {
@@ -973,11 +1122,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         match rv {
             Rvalue::Use(op, ..) | Rvalue::WrapUnsafeBinder(op, _) => {
                 let (v, _) = self.operand(op)?;
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             Rvalue::CopyForDeref(p) => {
                 let (v, _) = self.operand(&Operand::Copy(*p))?;
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             Rvalue::Repeat(op, count) => {
                 let (v, l) = self.operand(op)?;
@@ -1012,18 +1161,18 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     Some(m) => V::Pair(p.addr, m),
                     None => V::Imm(p.addr),
                 };
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             Rvalue::ThreadLocalRef(_) => Err("thread locals"),
             Rvalue::Discriminant(place) => {
                 let p = self.place(place)?;
                 let d = self.get_discr(p, dest.layout.size.bytes())?;
-                self.store_val(V::Imm(d), dest.addr, dest.layout)
+                self.put(V::Imm(d), dest)
             }
             Rvalue::Cast(kind, op, ty) => {
                 let _ = ty;
                 let v = self.cast(*kind, op, dest.layout)?;
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             Rvalue::UnaryOp(op, a) => {
                 let (v, l) = self.operand(a)?;
@@ -1067,12 +1216,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         V::Imm(self.trunc(n, l.size.bytes()))
                     }
                 };
-                self.store_val(r, dest.addr, dest.layout)
+                self.put(r, dest)
             }
             Rvalue::BinaryOp(op, ab) => {
                 let (a, b) = &**ab;
                 let v = self.binop(*op, a, b)?;
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             Rvalue::Aggregate(kind, ops) => self.aggregate(kind, ops, dest),
         }
@@ -1126,7 +1275,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let (m, ml) = self.operand(&ops[FieldIdx::from_u32(1)])?;
                 let d = self.imm(d, dl)?;
                 let v = if ml.is_zst() { V::Imm(d) } else { V::Pair(d, self.imm(m, ml)?) };
-                self.store_val(v, dest.addr, dest.layout)
+                self.put(v, dest)
             }
             _ => Err("coroutines"),
         }
@@ -1706,9 +1855,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.emit(Inst::GlobalSet { global: 0, src: sp });
                 let l0 = self.local_layout[0];
                 let r = match pass_of(l0, self.dl()) {
-                    Pass::One(_) => match self.load_val(self.local_addr[0], l0)? {
-                        V::Imm(x) => Some(x),
-                        _ => return Err("return value"),
+                    Pass::One(_) => match self.reg[0] {
+                        Some(r) => Some(r.a),
+                        None => match self.load_val(self.local_addr[0], l0)? {
+                            V::Imm(x) => Some(x),
+                            _ => return Err("return value"),
+                        },
                     },
                     _ => None,
                 };
@@ -1964,9 +2116,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             match (ret, sret) {
                 (Some(r), _) => {
                     let r = if d.layout.size.bytes() <= 4 { self.convert(r, T::I32) } else { r };
-                    self.store_val(V::Imm(r), d.addr, d.layout)?
+                    self.put(V::Imm(r), d)?
                 }
-                (None, Some(t)) => self.memcopy(d.addr, t, d.layout.size.bytes()),
+                (None, Some(t)) => self.put(V::Mem(t), d)?,
                 _ => {}
             }
         }
@@ -2004,7 +2156,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     return Err("transmute between sizes");
                 }
                 let m = self.in_mem(vals[0].0, vals[0].1)?;
-                self.memcopy(dest.addr, m, dest.layout.size.bytes());
+                self.put(V::Mem(m), dest)?;
             }
             "assume"
             | "cold_path"
@@ -2034,7 +2186,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let p = arg(self, 0)?;
                 let l = self.layout(tyarg(0))?;
                 let v = self.load_val(p, l)?;
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             "volatile_store" | "unaligned_volatile_store" | "write_via_move" | "atomic_store" => {
                 let p = arg(self, 0)?;
@@ -2055,7 +2207,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     }
                 };
                 let r = self.convert(r, T::I32);
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "rotate_left" | "rotate_right" => {
                 let size = vals[0].1.size.bytes();
@@ -2076,7 +2228,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let o = self.bin(B::Or, a, b);
                     self.trunc(o, size)
                 };
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "bswap" => {
                 let size = vals[0].1.size.bytes();
@@ -2089,7 +2241,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let b = self.bin_k(B::Shl, b, (size - 1 - i) * 8);
                     acc = self.bin(B::Or, acc, b);
                 }
-                self.store_val(V::Imm(acc), dest.addr, dest.layout)?;
+                self.put(V::Imm(acc), dest)?;
             }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add" | "unchecked_sub" | "unchecked_mul"
             | "unchecked_div" | "unchecked_rem" | "exact_div" | "unchecked_shl" | "unchecked_shr"
@@ -2109,7 +2261,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     _ => M::MulWithOverflow,
                 };
                 let v = self.binop_vals(op, vals[0], vals[1])?;
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             "saturating_add" | "saturating_sub" if vals[0].1.size.bytes() <= 8 => {
                 use mir::BinOp as M;
@@ -2135,7 +2287,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.konst(t, 0)
                 };
                 let r = self.select(ov, sat, r);
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "compare_bytes" | "raw_eq" => {
                 // A byte loop: the first difference decides.
@@ -2175,42 +2327,42 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.term(Term::Jump(done));
                 self.cur = done;
                 let out = if n == "raw_eq" { self.un(U::Eqz, res, T::I32) } else { res };
-                self.store_val(V::Imm(out), dest.addr, dest.layout)?;
+                self.put(V::Imm(out), dest)?;
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let l = self.layout(tyarg(0))?;
                 let (a, b) = (arg(self, 0)?, arg(self, 1)?);
                 let d = self.bin(B::Sub, a, b);
                 let r = self.bin_k(if n == "ptr_offset_from" { B::DivS } else { B::DivU }, d, l.size.bytes().max(1));
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "arith_offset" => {
                 let l = self.layout(tyarg(0))?;
                 let (p, k) = (arg(self, 0)?, arg(self, 1)?);
                 let s = self.bin_k(B::Mul, k, l.size.bytes());
                 let r = self.bin(B::Add, p, s);
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "ptr_guaranteed_cmp" => {
                 let (a, b) = (arg(self, 0)?, arg(self, 1)?);
                 let r = self.bin(B::Eq, a, b);
-                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+                self.put(V::Imm(r), dest)?;
             }
             "select_unpredictable" => {
                 let c = arg(self, 0)?;
                 let (a, b) = (self.in_mem(vals[1].0, vals[1].1)?, self.in_mem(vals[2].0, vals[2].1)?);
                 let p = self.select(c, a, b);
-                self.memcopy(dest.addr, p, dest.layout.size.bytes());
+                self.put(V::Mem(p), dest)?;
             }
             "discriminant_value" => {
                 let p = arg(self, 0)?;
                 let l = self.layout(tyarg(0))?;
-                let d = self.get_discr(P { addr: p, meta: None, layout: l }, dest.layout.size.bytes())?;
-                self.store_val(V::Imm(d), dest.addr, dest.layout)?;
+                let d = self.get_discr(P { addr: p, meta: None, layout: l, reg: None }, dest.layout.size.bytes())?;
+                self.put(V::Imm(d), dest)?;
             }
             "caller_location" => {
                 let (v, _) = self.location(span)?;
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             "ptr_metadata" => {
                 let v = match vals[0].0 {
@@ -2221,12 +2373,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     }
                     _ => V::Zst,
                 };
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             "aggregate_raw_ptr" => {
                 let d = arg(self, 0)?;
                 let v = if vals[1].1.is_zst() { V::Imm(d) } else { V::Pair(d, arg(self, 1)?) };
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             "const_eval_select" => {
                 // (args tuple, const fn, runtime fn): call the runtime one.
@@ -2269,7 +2421,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     }
                 };
                 self.store(p, 0, size, new);
-                self.store_val(V::Imm(old), dest.addr, dest.layout)?;
+                self.put(V::Imm(old), dest)?;
             }
             "atomic_cxchg" | "atomic_cxchgweak" => {
                 let p = arg(self, 0)?;
@@ -2279,7 +2431,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let ok = self.bin(B::Eq, old, e);
                 let w = self.select(ok, nv, old);
                 self.store(p, 0, size, w);
-                self.store_val(V::Pair(old, ok), dest.addr, dest.layout)?;
+                self.put(V::Pair(old, ok), dest)?;
             }
             "size_of" | "align_of" | "min_align_of" | "needs_drop" | "type_name" | "type_id" | "variant_count"
             | "size_of_val" | "align_of_val"
@@ -2290,7 +2442,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     .const_eval_instance(TypingEnv::fully_monomorphized(), inst, span)
                     .map_err(|_| "intrinsic constant")?;
                 let v = self.const_value(cv, dest.layout)?;
-                self.store_val(v, dest.addr, dest.layout)?;
+                self.put(v, dest)?;
             }
             _ => return Ok(false),
         }
@@ -2300,6 +2452,78 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     fn binop_vals(&mut self, op: mir::BinOp, a: (V, TyAndLayout<'tcx>), b: (V, TyAndLayout<'tcx>)) -> R<V> {
         // Reuse `binop` through temporaries holding the operand values.
         self.binop_on(op, a, b)
+    }
+}
+
+/// Which MIR locals can live in an IR local instead of the shadow
+/// stack: those used only whole (read, assigned, or a call's
+/// destination) or through a leading deref, which reads the pointer
+/// whole. A local that is borrowed, projected into, dropped or has its
+/// discriminant read or set needs an address, so it stays in memory.
+/// Rust guarantees that nothing else can reach a local that is never
+/// borrowed, so keeping it out of linear memory changes nothing a
+/// well-defined program can see. This is the backend's own analysis (the
+/// IR has no aliasing rules, so it cannot be done on the IR); its output
+/// is validated IR like any other, so a mistake here can break the cell
+/// but not the isolation of others.
+///
+/// A scalar pair can also be used one half at a time, through a field
+/// projection; the result lists the fields so used (the caller checks
+/// that each is a half, with [`pair_half`]). `None`: needs memory.
+///
+/// Callers also require a scalar layout of 1, 2, 4 or 8 bytes, or a pair
+/// of them.
+fn promotable(mir: &mir::Body<'_>) -> Vec<Option<Vec<usize>>> {
+    use rustc_middle::mir::visit::{
+        MutatingUseContext as Mu, NonMutatingUseContext as Nu, PlaceContext as Pc, Visitor,
+    };
+    struct Uses(Vec<Option<Vec<usize>>>);
+    fn whole(ctx: Pc) -> bool {
+        matches!(ctx, Pc::NonMutatingUse(Nu::Copy | Nu::Move) | Pc::MutatingUse(Mu::Store | Mu::Call) | Pc::NonUse(_))
+    }
+    impl<'tcx> Visitor<'tcx> for Uses {
+        fn visit_place(&mut self, place: &Place<'tcx>, ctx: Pc, _: mir::Location) {
+            let i = place.local.as_usize();
+            let p = &place.projection;
+            let field = match (p.first(), p.get(1)) {
+                (None, _) => whole(ctx).then_some(None),
+                (Some(ProjectionElem::Deref), _) => Some(None),
+                (Some(ProjectionElem::Field(f, _)), None) => whole(ctx).then_some(Some(f.as_usize())),
+                (Some(ProjectionElem::Field(f, _)), Some(ProjectionElem::Deref)) => Some(Some(f.as_usize())),
+                _ => None,
+            };
+            match (field, &mut self.0[i]) {
+                (None, slot) => *slot = None,
+                (Some(Some(f)), Some(fields)) if !fields.contains(&f) => fields.push(f),
+                _ => {}
+            }
+            // Index locals inside the projection are read whole: fine.
+        }
+    }
+    let mut u = Uses(vec![Some(Vec::new()); mir.local_decls.len()]);
+    u.visit_body(mir);
+    u.0
+}
+
+/// Which half (0 or 1) of a scalar pair field `f` is, if it is exactly
+/// one: a scalar at the half's offset with the half's size.
+fn pair_half<'tcx>(cx: &LayoutCx<'tcx>, l: TyAndLayout<'tcx>, f: usize) -> Option<u8> {
+    let BackendRepr::ScalarPair { a, b, b_offset } = l.backend_repr else { return None };
+    if !matches!(l.variants, Variants::Single { .. }) || f >= l.fields.count() {
+        return None;
+    }
+    let fl = l.field(cx, f);
+    if fl.is_zst() || !matches!(fl.backend_repr, BackendRepr::Scalar(_)) {
+        return None;
+    }
+    let off = l.fields.offset(f);
+    let dl = cx.data_layout();
+    if off == Size::ZERO && fl.size == a.size(dl) {
+        Some(0)
+    } else if off == b_offset && fl.size == b.size(dl) {
+        Some(1)
+    } else {
+        None
     }
 }
 

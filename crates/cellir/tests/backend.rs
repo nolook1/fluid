@@ -64,11 +64,28 @@ impl Host for Out {
 
 #[test]
 fn rust_program_agrees() {
-    let m = fixture();
-    validate(&m).expect("valid");
+    let plain = fixture();
+    validate(&plain).expect("valid");
+    // The IR optimiser's output must agree too.
+    let (opt, st) = opt::optimise(plain.clone(), &opt::Profile::DEFAULT);
+    validate(&opt).expect("optimised module valid");
+    eprintln!("fixture optimised: {st:?}");
+    assert!(st.inlined > 0 && st.insts_after < st.insts_before);
+    for m in [plain, opt] {
+        agrees(m);
+    }
+}
+
+fn agrees(m: Module) {
     let run = m.export(b"run").expect("run");
     let boom = m.export(b"boom").expect("boom");
     eprintln!("fixture: {} functions, {} bytes of IR", m.funcs.len(), encode(&m).len());
+    // Register allocation of real code passes its validation everywhere.
+    for (i, f) in m.funcs.iter().enumerate() {
+        let n = m.sigs[f.sig as usize].params.len();
+        let al = regalloc::allocate(f, n);
+        assert_eq!(regalloc::check(f, n, &al), Ok(()), "allocation of function {i} rejected");
+    }
     for n in [0u32, 1, 7, 19, 1000, u32::MAX] {
         let mut want_out = Vec::new();
         let want = prog::run(n, &mut |b| want_out.push(b));

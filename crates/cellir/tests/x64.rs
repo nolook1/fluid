@@ -45,11 +45,16 @@ fn interpret(m: &Module, f: FuncId, args: &[u64]) -> Option<Outcome> {
 fn agree(m: &Module, f: FuncId, args: &[u64]) -> Result<Option<u64>, Trap> {
     validate(m).expect("valid");
     let Some(want) = interpret(m, f, args) else { return Err(Trap::Fuel) };
-    let (m2, args2) = (m.clone(), args.to_vec());
-    let got = common::on_big_stack(move || common::run(&m2, f, &args2, &mut Mix));
-    assert_eq!(got.result, want.result, "result of f{f}{args:?} in {m:#?}");
-    assert!(got.mem == want.mem, "memory differs");
-    assert_eq!(got.globals, want.globals, "globals differ");
+    // Every lowering: unoptimised, optimised for baseline x86-64, and
+    // optimised with the extensions this machine has.
+    let full = x64::Options { optimise: true, cpu: common::host_cpu() };
+    for opts in [x64::Options::UNOPTIMISED, x64::Options::DEFAULT, full] {
+        let (m2, args2) = (m.clone(), args.to_vec());
+        let got = common::on_big_stack(move || common::run_with(&m2, f, &args2, &mut Mix, &opts));
+        assert_eq!(got.result, want.result, "result of f{f}{args:?} with {opts:?} in {m:#?}");
+        assert!(got.mem == want.mem, "memory differs with {opts:?}");
+        assert_eq!(got.globals, want.globals, "globals differ with {opts:?}");
+    }
     want.result
 }
 
@@ -389,6 +394,8 @@ fn random_inst(g: &mut Gen, m: &Module, f: &Func, me: FuncId) -> Vec<Inst> {
 fn differential() {
     let mut g = Gen(0x2545_f491_4f6c_dd1d);
     let mut stats = [0usize; 2];
+    let mut assigned = 0;
+    let (mut inlined, mut compared) = (0, 0);
     for round in 0..1500 {
         let mut m = random_module(&mut g);
         // Tables are drawn after the functions; regenerate the bodies once
@@ -403,18 +410,45 @@ fn differential() {
         if validate(&m).is_err() {
             continue;
         }
+        // Every allocation passes its own validation.
+        for func in &m.funcs {
+            let n = m.sigs[func.sig as usize].params.len();
+            let al = regalloc::allocate(func, n);
+            assert_eq!(regalloc::check(func, n, &al), Ok(()), "allocation rejected for {func:#?}: {al:?}");
+            assigned += al.locs.iter().filter(|l| matches!(l, regalloc::Loc::Reg(_))).count();
+        }
         let f = (m.imports.len() + m.funcs.len() - 1) as u32;
         let s = m.sig_of(f).unwrap().clone();
+        // The IR optimiser's output, run by the interpreter, must agree
+        // with the original too, except after a trap on call depth: an
+        // inlined call does not count, so the optimised code gets further.
+        let mut exported = m.clone();
+        exported.exports.push(Export { name: b"f".to_vec(), func: f });
+        let (o, st) = opt::optimise(exported.clone(), &opt::Profile::DEFAULT);
+        validate(&o).unwrap_or_else(|e| panic!("optimised module invalid: {e:?} in {o:#?} from {exported:#?}"));
+        inlined += st.inlined;
+        let of = o.export(b"f").expect("export kept");
         for _ in 0..3 {
             let args: Vec<u64> = s.params.iter().map(|t| g.value(*t)).collect();
+            let want = interpret(&m, f, &args);
             match agree(&m, f, &args) {
                 Ok(_) => stats[0] += 1,
                 Err(_) => stats[1] += 1,
             }
+            if let Some(want) = want.filter(|w| w.result != Err(Trap::StackExhausted)) {
+                let got = interpret(&o, of, &args).expect("optimised code ran out of fuel");
+                assert_eq!(got.result, want.result, "optimised result of f{args:?}: {o:#?} from {m:#?}");
+                assert!(got.mem == want.mem, "optimised memory differs");
+                assert_eq!(got.globals, want.globals, "optimised globals differ: {o:#?} from {m:#?}");
+                compared += 1;
+            }
         }
         let _ = round;
     }
-    eprintln!("differential: {} returned, {} trapped", stats[0], stats[1]);
+    eprintln!("differential: {} returned, {} trapped; {assigned} locals in registers", stats[0], stats[1]);
+    assert!(assigned > 1000, "the allocator must use registers");
+    eprintln!("differential: IR optimiser: {inlined} calls inlined, {compared} runs compared");
+    assert!(inlined > 100 && compared > 1000, "the optimiser must be exercised");
     assert!(stats[0] > 500 && stats[1] > 500, "both outcomes must be well covered: {stats:?}");
 }
 
@@ -487,4 +521,93 @@ fn clears_only_locals_read_before_written() {
     for arg in [0, 1] {
         agree(&m, 0, &[arg]).unwrap();
     }
+}
+
+/// The allocation validator rejects a planted allocator bug: two locals
+/// live at the same time put in one register.
+#[test]
+fn validator_rejects_clashing_homes() {
+    use Ty::*;
+    use regalloc::{Loc, Reject};
+    // f(a, b) = (a + 1) * (b + 2): t1 and t2 are live together.
+    let f = Func {
+        sig: 0,
+        locals: vec![I64, I64, I64, I64, I64, I64, I64],
+        blocks: vec![Block {
+            insts: vec![
+                Inst::Const { dst: 2, value: 1 },
+                Inst::Const { dst: 3, value: 2 },
+                Inst::Bin { op: BinOp::Add, dst: 4, a: 0, b: 2 },
+                Inst::Bin { op: BinOp::Add, dst: 5, a: 1, b: 3 },
+                Inst::Bin { op: BinOp::Mul, dst: 6, a: 4, b: 5 },
+            ],
+            term: Term::Return(Some(6)),
+        }],
+    };
+    let good = regalloc::allocate(&f, 2);
+    assert_eq!(regalloc::check(&f, 2, &good), Ok(()));
+    assert_eq!(good.locs[2], Loc::Const(1), "constants are rematerialised");
+    let mut bad = good.clone();
+    bad.locs[5] = bad.locs[4];
+    assert!(matches!(regalloc::check(&f, 2, &bad), Err(Reject::Clash { .. })), "{bad:?}");
+    // A parameter overwritten before its last use.
+    let mut bad = good.clone();
+    bad.locs[4] = Loc::Param(1);
+    assert!(regalloc::check(&f, 2, &bad).is_err());
+    // A register the prologue does not save.
+    let mut bad = good.clone();
+    bad.saved.clear();
+    assert_eq!(regalloc::check(&f, 2, &bad), Err(Reject::UnsavedRegister));
+    // A constant that is not one.
+    let mut bad = good;
+    bad.locs[4] = Loc::Const(7);
+    assert_eq!(regalloc::check(&f, 2, &bad), Err(Reject::BadConstant));
+}
+
+/// Small constant-length copies and fills become loads and stores in the
+/// IR optimiser; overlap, traps and the memory left behind by a trap must
+/// not change.
+#[test]
+fn optimiser_small_copies_keep_semantics() {
+    use Ty::*;
+    let mut cases = 0;
+    for len in [1u64, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64] {
+        for (dst, src) in [(0u64, 8u64), (8, 0), (3, 5), (100, 100), (65530, 0), (0, 65530), (65536 - len, 70)] {
+            for fill in [false, true] {
+                // f(): fill memory with a pattern, then copy or fill.
+                let mut insts = vec![
+                    Inst::Const { dst: 0, value: dst },
+                    Inst::Const { dst: 1, value: src },
+                    Inst::Const { dst: 2, value: len },
+                    Inst::Const { dst: 3, value: 0x1ab },
+                ];
+                insts.push(if fill {
+                    Inst::MemFill { dst: 0, value: 3, len: 2 }
+                } else {
+                    Inst::MemCopy { dst: 0, src: 1, len: 2 }
+                });
+                let mut m =
+                    one(vec![I32, I32, I32, I32], sig(&[], None), vec![Block { insts, term: Term::Return(None) }]);
+                m.mem_max = 1;
+                m.data = vec![Data { offset: 0, bytes: (0..200u32).map(|i| (i * 7 + 1) as u8).collect() }];
+                m.exports.push(Export { name: b"f".to_vec(), func: 0 });
+                let (o, _) = opt::optimise(m.clone(), &opt::Profile::DEFAULT);
+                validate(&o).expect("valid");
+                assert!(
+                    !o.funcs[0]
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|i| matches!(i, Inst::MemCopy { .. } | Inst::MemFill { .. })),
+                    "len {len} not expanded"
+                );
+                let want = interpret(&m, 0, &[]).unwrap();
+                let got = interpret(&o, 0, &[]).unwrap();
+                assert_eq!(got, want, "len {len} dst {dst} src {src} fill {fill}");
+                agree(&o, 0, &[]).ok();
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 13 * 7 * 2);
 }
