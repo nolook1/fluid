@@ -4,6 +4,28 @@
 //!
 //! `cargo run --package cellir --example irinfo -- module.fir`
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+/// Counts the heap the compiler needs at its peak.
+struct Peak;
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+// SAFETY: forwards to the system allocator.
+unsafe impl GlobalAlloc for Peak {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let n = NOW.fetch_add(l.size(), Relaxed) + l.size();
+        PEAK.fetch_max(n, Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        NOW.fetch_sub(l.size(), Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static A: Peak = Peak;
+
 fn main() {
     let path = std::env::args().nth(1).expect("usage: irinfo <module>");
     let bytes = std::fs::read(&path).expect("read module");
@@ -22,7 +44,14 @@ fn main() {
     }
     let data: usize = m.data.iter().map(|d| d.bytes.len()).sum();
     println!("  memory {}..{} pages, {data} bytes of data, table {}", m.mem_min, m.mem_max, m.table.len());
-    let t = std::time::Instant::now();
-    let c = cellir::x64::compile(&m);
-    println!("  compiled: {} bytes of x86-64 in {:?}", c.code.len(), t.elapsed());
+    for (what, opts) in
+        [("unoptimised", cellir::x64::Options::UNOPTIMISED), ("optimised", cellir::x64::Options::DEFAULT)]
+    {
+        let before = NOW.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let t = std::time::Instant::now();
+        let c = cellir::x64::compile_with(&m, &[], &opts);
+        let peak = PEAK.load(Relaxed) - before;
+        println!("  {what}: {} bytes of x86-64 in {:?}, peak heap {} KiB", c.code.len(), t.elapsed(), peak / 1024);
+    }
 }
