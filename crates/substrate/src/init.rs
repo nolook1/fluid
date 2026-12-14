@@ -14,8 +14,10 @@ use substrate_core::cap::{self, Cap, FRAME_TRUSTED, ObjType, Rights};
 const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 
 /// Untyped memory given to init (v0: one contiguous block).
-const INIT_MEMORY_PAGES: u64 = 2048; // 8 MiB
+const INIT_MEMORY_PAGES: u64 = 8192; // 32 MiB
 const INIT_STACK_PAGES: u64 = 4;
+/// Room for the capabilities of every page of every cell init starts.
+const INIT_TABLE_PAGES: u64 = 64;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 
@@ -38,7 +40,7 @@ pub fn create() {
     let elf = Elf::parse(INIT_ELF).expect("init ELF");
     let thread = alloc(ObjType::Thread, 1);
     let space = alloc(ObjType::AddressSpace, 64);
-    let table = alloc(ObjType::CapTable, 4);
+    let table = alloc(ObjType::CapTable, INIT_TABLE_PAGES);
     let t = table.object;
     put(t, init_slots::SELF_THREAD, thread);
     put(t, init_slots::SELF_SPACE, space);
@@ -123,6 +125,7 @@ pub fn create() {
     r.rdx = code_base;
     r.rcx = ro_pages;
     r.r8 = slot; // first free slot
+    r.r9 = cfg!(feature = "ktest") as u64; // run the user-mode tests, then exit
     sched::make_ready(thread.object);
     kprintln!(
         "init: {} image pages, {} MiB of memory, {} free slots from {}",

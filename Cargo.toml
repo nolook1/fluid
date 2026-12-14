@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/boot-abi", "crates/init", "crates/loader", "crates/substrate", "crates/substrate-core", "xtask"]
+members = ["crates/boot-abi", "crates/cells", "crates/fluidfs", "crates/init", "crates/interfaces", "crates/loader",
+    "crates/rt", "crates/substrate", "crates/substrate-core", "xtask"]
 # Only the host tool builds by default; the loader and substrate are built
 # for their own targets by `cargo xtask`.
 default-members = ["xtask"]

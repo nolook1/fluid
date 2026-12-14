@@ -20,9 +20,11 @@
 //!
 //! Environment overrides: `QEMU`, `OVMF_CODE`, `OVMF_VARS`.
 
+mod disk;
+
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -46,12 +48,13 @@ fn main() -> ExitCode {
         Some("run") => run(release),
         Some("gdb") => gdb(release, args.iter().any(|a| a == "--check")),
         Some("test") => test(),
+        Some("cells") => cells_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|gdb|test|repro|size|verify|ci> [--release] [--check]");
+            eprintln!("usage: cargo xtask <build|run|gdb|test|cells|repro|size|verify|ci> [--release] [--check]");
             return ExitCode::from(2);
         }
     };
@@ -121,18 +124,26 @@ fn build(b: &Build) -> Result<PathBuf> {
     // User programs first: linked low, without the kernel code model, in
     // their own target directory so their flags never invalidate the
     // substrate's build.
+    // The cells come first, because init embeds them.
     let user_dir = b.target_dir.join("user");
-    let mut cmd = cargo();
-    cmd.current_dir(&b.workspace)
-        .args(["build", "--package", "init", "--target", KERNEL_TARGET])
-        .arg("--target-dir")
-        .arg(&user_dir)
-        .env("CARGO_ENCODED_RUSTFLAGS", ["-Crelocation-model=static", &remap].join("\x1f"));
-    if b.release {
-        cmd.arg("--release");
+    let user_out = user_dir.join(KERNEL_TARGET).join(b.profile());
+    for pkg in ["cells", "init"] {
+        let mut cmd = cargo();
+        cmd.current_dir(&b.workspace)
+            .args(["build", "--package", pkg, "--bins", "--target", KERNEL_TARGET])
+            .arg("--target-dir")
+            .arg(&user_dir)
+            .env("FLUID_CELLS_DIR", &user_out);
+        // Cells are embedded in init, so their debug information would be
+        // loaded into memory: strip it.
+        let strip = if pkg == "cells" { "-Cstrip=debuginfo" } else { "-Cstrip=none" };
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", ["-Crelocation-model=static", strip, &remap].join("\x1f"));
+        if b.release {
+            cmd.arg("--release");
+        }
+        status(&mut cmd, &format!("build {pkg}"))?;
     }
-    status(&mut cmd, "build init")?;
-    let init_elf = user_dir.join(KERNEL_TARGET).join(b.profile()).join("init");
+    let init_elf = user_out.join("init");
 
     for (pkg, target, features) in
         [("loader", LOADER_TARGET, String::new()), ("substrate", KERNEL_TARGET, b.features.join(","))]
@@ -210,12 +221,131 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Attaches a raw disk image as a legacy (virtio 0.9.5) virtio-blk device,
+/// which is what the virtio-blk cell drives.
+fn attach_disk(cmd: &mut Command, image: &Path) {
+    cmd.arg("-drive")
+        .arg(format!("file={},if=none,id=d0,format=raw", image.display()))
+        .args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=off,disable-modern=on"]);
+}
+
+const WELCOME: &[u8] = b"Welcome to fluid. Every program you talk to here is a cell in its own address space.\n";
+
 fn run(release: bool) -> Result {
     let esp = build(&Build::new(release, &[]))?;
+    let image = root().join("target").join("disk.img");
+    if !image.exists() {
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        eprintln!("xtask: created {}", image.display());
+    }
     eprintln!("xtask: booting; quit with Ctrl-A X");
     let mut cmd = qemu(&esp, false)?;
     cmd.args(["-serial", "mon:stdio"]);
+    attach_disk(&mut cmd, &image);
     status(&mut cmd, "qemu")
+}
+
+/// Boots with a disk, types `lines` into the shell (each after the next
+/// prompt), and returns the exit status and everything printed.
+fn shell_session(esp: &Path, image: &Path, lines: &[&str]) -> Result<(i32, String)> {
+    const PROMPT: &str = "fluid> ";
+    let mut cmd = qemu(esp, true)?;
+    cmd.args(["-serial", "stdio", "-monitor", "none"]).stdout(Stdio::piped()).stdin(Stdio::piped());
+    attach_disk(&mut cmd, image);
+    let mut child = cmd.spawn().map_err(|e| format!("qemu: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = String::new();
+    let mut printed = 0;
+    let mut sent = 0;
+    let start = Instant::now();
+    let code = loop {
+        while let Ok(chunk) = rx.try_recv() {
+            out.push_str(&strip_ansi(&String::from_utf8_lossy(&chunk).replace('\r', "")));
+        }
+        if let Some(i) = out[printed..].rfind('\n') {
+            for l in out[printed..printed + i + 1].lines() {
+                println!("  | {l}");
+            }
+            printed += i + 1;
+        }
+        if sent < lines.len() && out.matches(PROMPT).count() > sent {
+            stdin.write_all(format!("{}\r", lines[sent]).as_bytes()).map_err(|e| e.to_string())?;
+            stdin.flush().map_err(|e| e.to_string())?;
+            sent += 1;
+        }
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            thread::sleep(Duration::from_millis(100));
+            while let Ok(chunk) = rx.try_recv() {
+                out.push_str(&strip_ansi(&String::from_utf8_lossy(&chunk).replace('\r', "")));
+            }
+            for l in out[printed..].lines() {
+                println!("  | {l}");
+            }
+            break s.code().unwrap_or(-1);
+        }
+        if start.elapsed() > BOOT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("shell session did not finish within {}s", BOOT_TIMEOUT.as_secs()));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    Ok((code, out))
+}
+
+/// Phase 2 "done when": boot to the shell, write and read files through
+/// the file-system and block cells, and find them again after a reboot.
+fn cells_test() -> Result {
+    eprintln!("xtask: cells test: shell, file system and block driver, each a cell in its own address space");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("cells-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let expect = |out: &str, what: &[&str]| -> Result {
+        for w in what {
+            if !out.contains(w) {
+                return Err(format!("cells test: expected {w:?} in the output"));
+            }
+        }
+        Ok(())
+    };
+    let (code, out) =
+        shell_session(&esp, &image, &["ls", "write note.txt hello fluid", "cat note.txt", "cat nothing", "halt"])?;
+    expect(
+        &out,
+        &[
+            "supervisor: 4 cells running",
+            "readme.txt  85 bytes",
+            "wrote 11 bytes to note.txt",
+            "fluid> cat note.txt\nhello fluid\n",
+            "nothing: not found",
+        ],
+    )?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("cells test: first boot exited with status {code}"));
+    }
+    eprintln!("xtask: cells test: rebooting with the same disk");
+    let (code, out) = shell_session(&esp, &image, &["ls", "cat note.txt", "rm readme.txt", "halt"])?;
+    expect(&out, &["note.txt  11 bytes", "fluid> cat note.txt\nhello fluid\n"])?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("cells test: second boot exited with status {code}"));
+    }
+    // Read the disk back on the host with the same format code.
+    let files = disk::files(&image)?;
+    if files != [("note.txt".to_string(), b"hello fluid".to_vec())] {
+        return Err(format!("cells test: disk holds {files:?}"));
+    }
+    eprintln!("xtask: cells test passed (disk checked on the host too)");
+    Ok(())
 }
 
 fn gdb(release: bool, check: bool) -> Result {
@@ -238,7 +368,12 @@ fn gdb(release: bool, check: bool) -> Result {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 print!("{text}");
-                if text.contains("Breakpoint 1, substrate::kmain") && text.contains("substrate::_start") {
+                // The stop line may be code inlined into kmain, so look for kmain
+                // in the backtrace rather than on the breakpoint line.
+                if text.contains("Breakpoint 1, ")
+                    && text.contains("substrate::kmain")
+                    && text.contains("substrate::_start")
+                {
                     eprintln!("xtask: gdb check passed");
                     Ok(())
                 } else {
@@ -318,7 +453,15 @@ fn strip_ansi(s: &str) -> String {
 fn test() -> Result {
     eprintln!("xtask: host unit tests");
     status(
-        cargo().current_dir(root()).args(["test", "--package", "boot-abi", "--package", "substrate-core"]),
+        cargo().current_dir(root()).args([
+            "test",
+            "--package",
+            "boot-abi",
+            "--package",
+            "substrate-core",
+            "--package",
+            "fluidfs",
+        ]),
         "host tests",
     )?;
 
@@ -341,6 +484,7 @@ fn test() -> Result {
     if code != QEMU_FAILURE || !out.contains("EXCEPTION: page fault") {
         return Err(format!("page fault not reported (QEMU exit status {code}, expected {QEMU_FAILURE})"));
     }
+    cells_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }
@@ -405,6 +549,10 @@ fn ci() -> Result {
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), "ktest"),
+        ("fluidfs", None, ""),
+        ("rt", Some(KERNEL_TARGET), ""),
+        ("interfaces", Some(KERNEL_TARGET), ""),
+        ("cells", Some(KERNEL_TARGET), ""),
         ("init", Some(KERNEL_TARGET), ""),
     ] {
         let mut cmd = cargo();

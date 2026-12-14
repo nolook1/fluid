@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The cell ABI: where a cell finds its capabilities at start, and how a
+//! cell declares what it needs (its manifest).
+//!
+//! The supervisor fills a new cell's capability table like this:
+
+/// The endpoint this cell serves, if its manifest says `provides=`.
+pub const SERVE: u64 = 1;
+/// Endpoints of the services listed in `uses=`, in order (up to 4). They
+/// carry the Grant right, so the cell can `attach` frames to them.
+pub const USES: u64 = 2;
+/// I/O ports for the device the cell drives (`ports=` or `pci=`).
+pub const PORTS: u64 = 8;
+/// The device's interrupt (`irq=`), and a notification for the cell to
+/// bind it to.
+pub const IRQ: u64 = 9;
+pub const IRQ_NOTE: u64 = 10;
+/// The cell's own address space, so a server can map frames its clients
+/// attach. A cell has exactly one thread, so it may map them anywhere
+/// (spec I7).
+pub const SELF_SPACE: u64 = 13;
+/// First slot for capabilities the cell receives.
+pub const FIRST_FREE: u64 = 16;
+/// Copies of the heap frames (`heap=` pages), in address order, so the
+/// cell can hand them to servers.
+pub const HEAP_FRAMES: u64 = 48;
+/// Most heap pages a manifest may ask for.
+pub const HEAP_MAX: u64 = 64;
+
+/// Where the heap pages are mapped.
+pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
+/// Where [`map_attached`] maps received frames, one page per slot.
+pub const ATTACH_BASE: u64 = 0x0000_2000_0000_0000;
+
+/// Maps a frame received in `slot` read-write and returns its address.
+pub fn map_attached(slot: u64) -> Result<u64, crate::sys::Error> {
+    let vaddr = ATTACH_BASE + slot * 4096;
+    crate::sys::map(SELF_SPACE, slot, vaddr, substrate_core::abi::perm::READ | substrate_core::abi::perm::WRITE)
+        .map(|_| vaddr)
+}
+
+/// Address of heap page `i`.
+pub const fn heap(i: u64) -> u64 {
+    HEAP_BASE + i * 4096
+}
+
+/// Declares the cell's manifest: a `key=value` text placed in the ELF
+/// section `.fluid_manifest`, which the supervisor reads before loading
+/// the cell. Keys (v0): `name`, `provides`, `uses` (comma-separated),
+/// `ports` (`first+count`), `irq` (`isa:N`), `pci` (`vendor:device`, the
+/// supervisor then grants the device's I/O ports and interrupt),
+/// `heap` (pages of zeroed memory at [`HEAP_BASE`]; physically contiguous,
+/// so a driver can use them for DMA).
+#[macro_export]
+macro_rules! manifest {
+    ($text:literal) => {
+        #[unsafe(link_section = ".fluid_manifest")]
+        #[used]
+        static MANIFEST: [u8; $text.len()] = *$text;
+    };
+}
+
+/// Entry point and panic handler for a cell: `cell_main!(main)` where
+/// `fn main(arg: u64) -> !`. `arg` is the first I/O port of a `pci=`
+/// device, otherwise 0.
+#[macro_export]
+macro_rules! cell_main {
+    ($main:path) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(link_section = ".text.entry")]
+        extern "sysv64" fn _start(arg: u64) -> ! {
+            $main(arg)
+        }
+
+        #[panic_handler]
+        fn panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::println!("\npanic in cell: {info}");
+            // An invalid-opcode fault goes to the supervisor, which decides
+            // what happens to the cell.
+            // SAFETY: `ud2` only raises #UD; nothing after it runs.
+            unsafe { core::arch::asm!("ud2", options(noreturn)) }
+        }
+    };
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! System-call wrappers (ABI: `substrate_core::abi`).
+//! System-call wrappers (ABI: `substrate_core::abi`). One function per
+//! call; the message-level API is in `crate::ipc`.
 
 use core::arch::asm;
 pub use substrate_core::abi::{Error, init_slots, kind, label, perm, sys};
@@ -28,23 +29,33 @@ pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
     (rax, [rdi, rsi, rdx, r10, r8, r9])
 }
 
-fn check(rax: u64) -> Result<(), Error> {
+pub(crate) fn check(rax: u64) -> Result<(), Error> {
     match Error::from_u64(rax) {
         Error::Ok => Ok(()),
         e => Err(e),
     }
 }
 
-/// A received message.
+/// A received message: badge, label, words 0..4 (more words, received
+/// capabilities and the passport are in the IPC buffer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Msg {
     pub badge: u64,
     pub label: u64,
     pub words: [u64; 4],
+    pub word_count: u64,
+    pub caps: u64,
 }
 
-fn msg(r: [u64; 6]) -> Msg {
-    Msg { badge: r[0], label: substrate_core::abi::info_label(r[1]), words: [r[2], r[3], r[4], r[5]] }
+pub(crate) fn msg(r: [u64; 6]) -> Msg {
+    use substrate_core::abi::{info_caps, info_label, info_words};
+    Msg {
+        badge: r[0],
+        label: info_label(r[1]),
+        words: [r[2], r[3], r[4], r[5]],
+        word_count: info_words(r[1]),
+        caps: info_caps(r[1]),
+    }
 }
 
 fn info(label: u64) -> u64 {
@@ -131,6 +142,50 @@ pub fn debug_exit(code: u64) {
     raw(sys::DEBUG_EXIT, [code, 0, 0, 0, 0, 0]);
 }
 
+pub fn thread_suspend(t: u64) -> Result<(), Error> {
+    check(raw(sys::THREAD_SUSPEND, [t, 0, 0, 0, 0, 0]).0)
+}
+
+pub fn set_ipc_buffer(t: u64, frame: u64) -> Result<(), Error> {
+    check(raw(sys::SET_IPC_BUFFER, [t, frame, 0, 0, 0, 0]).0)
+}
+
+pub fn port_in(ports: u64, port: u64, width: u64) -> Result<u64, Error> {
+    let (rax, r) = raw(sys::PORT_IN, [ports, port, width, 0, 0, 0]);
+    check(rax).map(|_| r[0])
+}
+
+pub fn port_out(ports: u64, port: u64, width: u64, value: u64) -> Result<(), Error> {
+    check(raw(sys::PORT_OUT, [ports, port, width, value, 0, 0]).0)
+}
+
+pub fn ports_split(ports: u64, first: u64, count: u64, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::PORTS_SPLIT, [ports, first, count, table, index, 0]).0)
+}
+
+pub fn device_frame(devmem: u64, phys: u64, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::DEVICE_FRAME, [devmem, phys, table, index, 0, 0]).0)
+}
+
+pub fn frame_phys(frame: u64) -> Result<u64, Error> {
+    let (rax, r) = raw(sys::FRAME_PHYS, [frame, 0, 0, 0, 0, 0]);
+    check(rax).map(|_| r[0])
+}
+
+/// `isa`: `line` is a legacy ISA IRQ number (resolved through ACPI
+/// overrides) rather than a global system interrupt.
+pub fn irq_create(ctl: u64, line: u64, isa: bool, table: u64, index: u64) -> Result<(), Error> {
+    check(raw(sys::IRQ_CREATE, [ctl, line, isa as u64, table, index, 0]).0)
+}
+
+pub fn irq_bind(irq: u64, notification: u64) -> Result<(), Error> {
+    check(raw(sys::IRQ_BIND, [irq, notification, 0, 0, 0, 0]).0)
+}
+
+pub fn irq_ack(irq: u64) -> Result<(), Error> {
+    check(raw(sys::IRQ_ACK, [irq, 0, 0, 0, 0, 0]).0)
+}
+
 /// Tiny formatter for `print!` without allocation.
 pub struct Out;
 
@@ -146,5 +201,13 @@ macro_rules! println {
     ($($arg:tt)*) => {{
         use core::fmt::Write;
         let _ = writeln!($crate::sys::Out, $($arg)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+        let _ = write!($crate::sys::Out, $($arg)*);
     }};
 }

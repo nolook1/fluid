@@ -1,0 +1,40 @@
+[package]
+name = "cells"
+description = "The Phase 2 cells: serial console, virtio block driver, file system and shell. Each binary is one cell."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "console"
+path = "src/bin/console.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "virtio-blk"
+path = "src/bin/virtio_blk.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fs"
+path = "src/bin/fs.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+test = false
+bench = false
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+rt = { path = "../rt" }
+interfaces = { path = "../interfaces" }
+fluidfs = { path = "../fluidfs" }

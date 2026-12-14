@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Layout of a user program: three page-aligned segments (text R+X,
- * rodata R, data R+W), linked at 4 MiB. */
+/* Layout of a user program (init and every cell): three page-aligned
+ * segments (text R+X, rodata R, data R+W), linked at 4 MiB. A cell's
+ * manifest (.fluid_manifest, see rt::manifest!) is loaded with the rodata
+ * and also covered by a PT_NOTE header so the supervisor can find it
+ * without section headers. */
 ENTRY(_start)
 
 PHDRS
@@ -8,6 +11,7 @@ PHDRS
     text   PT_LOAD FLAGS(5);  /* R X */
     rodata PT_LOAD FLAGS(4);  /* R   */
     data   PT_LOAD FLAGS(6);  /* R W */
+    manifest PT_NOTE FLAGS(4);
 }
 
 SECTIONS
@@ -23,6 +27,7 @@ SECTIONS
     } :text
 
     . = ALIGN(4K);
+    .fluid_manifest : { KEEP(*(.fluid_manifest)) } :rodata :manifest
     .rodata : {
         __rodata_start = .;
         *(.rodata .rodata.*)

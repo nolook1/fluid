@@ -7,10 +7,32 @@ name = "boot-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cells"
+version = "0.1.0"
+dependencies = [
+ "fluidfs",
+ "interfaces",
+ "rt",
+]
+
+[[package]]
+name = "fluidfs"
+version = "0.1.0"
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "boot-abi",
+ "rt",
  "substrate-core",
+]
+
+[[package]]
+name = "interfaces"
+version = "0.1.0"
+dependencies = [
+ "rt",
 ]
 
 [[package]]
@@ -18,6 +40,13 @@ name = "loader"
 version = "0.1.0"
 dependencies = [
  "boot-abi",
+]
+
+[[package]]
+name = "rt"
+version = "0.1.0"
+dependencies = [
+ "substrate-core",
 ]
 
 [[package]]
@@ -35,3 +64,6 @@ version = "0.1.0"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "fluidfs",
+]

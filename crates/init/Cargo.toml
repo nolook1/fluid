@@ -1,6 +1,6 @@
 [package]
 name = "init"
-description = "The first user process. In Phase 1 it is the user-mode test suite for the substrate interface."
+description = "The first user process: the supervisor that loads cells, and the user-mode test suite."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,4 +13,6 @@ test = false
 bench = false
 
 [dependencies]
+boot-abi = { path = "../boot-abi" }
 substrate-core = { path = "../substrate-core" }
+rt = { path = "../rt" }

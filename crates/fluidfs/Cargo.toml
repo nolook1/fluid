@@ -1,0 +1,10 @@
+[package]
+name = "fluidfs"
+description = "FLUIDFS0, the small on-disk format of the Phase 2 file-system cell (shared with xtask's mkfs)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

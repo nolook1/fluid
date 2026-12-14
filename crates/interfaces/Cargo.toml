@@ -1,0 +1,10 @@
+[package]
+name = "interfaces"
+description = "Typed interfaces between fluid cells, declared with rt::interface!."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rt = { path = "../rt" }

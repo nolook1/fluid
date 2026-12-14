@@ -1,0 +1,10 @@
+[package]
+name = "rt"
+description = "User-mode runtime for fluid cells: system calls, messages, printing, the cell ABI and the interface (IDL) macro."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+substrate-core = { path = "../substrate-core" }
