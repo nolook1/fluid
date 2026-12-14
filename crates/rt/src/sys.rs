@@ -182,6 +182,16 @@ pub fn irq_bind(irq: u64, notification: u64) -> Result<(), Error> {
     check(raw(sys::IRQ_BIND, [irq, notification, 0, 0, 0, 0]).0)
 }
 
+/// Binds PCI device `bdf` (bus << 8 | dev << 3 | func) to an I/O space.
+pub fn iospace_bind(space: u64, dma_control: u64, bdf: u64) -> Result<(), Error> {
+    check(raw(sys::IOSPACE_BIND, [space, dma_control, bdf, 0, 0, 0]).0)
+}
+
+/// Maps a RAM frame into an I/O space at `iova` (perms: read and/or write).
+pub fn iospace_map(space: u64, frame: u64, iova: u64, perms: u64) -> Result<(), Error> {
+    check(raw(sys::IOSPACE_MAP, [space, frame, iova, perms, 0, 0]).0)
+}
+
 pub fn irq_ack(irq: u64) -> Result<(), Error> {
     check(raw(sys::IRQ_ACK, [irq, 0, 0, 0, 0, 0]).0)
 }

@@ -113,7 +113,7 @@ impl Console for Uart {
     }
 }
 
-fn main(_: u64) -> ! {
+fn main() -> ! {
     sys::irq_bind(IRQ, IRQ_NOTE).expect("bind IRQ 4");
     // The substrate set the line speed and format at boot. Enable the
     // received-data interrupt, and OUT2, which gates the UART's interrupt

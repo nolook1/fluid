@@ -95,7 +95,7 @@ impl Fs for Server {
     }
 }
 
-fn main(_: u64) -> ! {
+fn main() -> ! {
     let mut blk = BlockClient { ep: USES };
     blk.attach(HEAP_FRAMES).expect("attach buffer to the block service");
     let disk = BlockDisk { blk, buf: Shared(heap(0)) };

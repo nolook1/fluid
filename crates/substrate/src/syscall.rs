@@ -63,6 +63,14 @@ pub fn dispatch(t: u64) {
             object::lookup(t, a0, Some(ObjType::Frame), Rights::NONE).map(|(_, c)| regs(t).rdi = c.object)
         }
         sys::IRQ_CREATE => irq_create(t, a0, a1, a2, a3, a4),
+        sys::IOSPACE_BIND => object::lookup(t, a1, Some(ObjType::DmaControl), Rights::NONE).and_then(|_| {
+            let (_, s) = object::lookup(t, a0, Some(ObjType::IoSpace), Rights::WRITE)?;
+            crate::iommu::bind(s.object, a2 as u32)
+        }),
+        sys::IOSPACE_MAP => object::lookup(t, a0, Some(ObjType::IoSpace), Rights::WRITE).and_then(|(_, s)| {
+            let (slot, f) = object::lookup(t, a1, Some(ObjType::Frame), Rights::NONE)?;
+            crate::iommu::map(s.object, slot, f, a2, a3)
+        }),
         sys::IRQ_BIND => irq_bind(t, a0, a1),
         sys::IRQ_ACK => {
             object::lookup(t, a0, Some(ObjType::Interrupt), Rights::NONE).map(|(_, c)| irq::ack(c.object as u32))
@@ -138,6 +146,7 @@ fn retype(t: u64, mem: u64, kind: u64, size: u64, dest_table: u64, dest_index: u
         5 => ObjType::Thread,
         6 => ObjType::Endpoint,
         7 => ObjType::Notification,
+        12 => ObjType::IoSpace,
         _ => return Err(Error::InvalidArgument),
     };
     let pages = object::object_pages(kind, size).ok_or(Error::InvalidArgument)?;

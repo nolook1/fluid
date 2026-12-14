@@ -145,7 +145,7 @@ fn split(s: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-fn main(_: u64) -> ! {
+fn main() -> ! {
     let mut con = ConsoleClient { ep: USES };
     let mut fs = FsClient { ep: USES + 1 };
     con.attach(HEAP_FRAMES).expect("attach console buffer");

@@ -48,7 +48,8 @@ pub fn create() {
     put(t, init_slots::MEMORY, alloc(ObjType::Memory, INIT_MEMORY_PAGES));
     put(t, init_slots::IO_PORTS, Cap { extra: 0x1_0000, ..Cap::new(ObjType::IoPorts, 0, Rights::ALL) });
     put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
-    put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 32, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
+    put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 46, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
+    put(t, init_slots::DMA_CONTROL, Cap::new(ObjType::DmaControl, 0, Rights::ALL));
 
     // Image: one frame capability per page, in address order. Code and
     // read-only data were loaded by the substrate from the boot volume, so

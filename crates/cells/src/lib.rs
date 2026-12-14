@@ -3,6 +3,8 @@
 
 #![no_std]
 
+pub mod virtio;
+
 /// A shared 4 KiB frame mapped in this cell, viewed as bytes.
 pub struct Shared(pub u64);
 

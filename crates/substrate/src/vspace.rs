@@ -109,6 +109,10 @@ pub fn unmap_cap_state(cap: &Cap) {
     if cap.aux[2] == 0 {
         return;
     }
+    if cap.aux[2] & 4 != 0 {
+        let space = ObjRef { addr: cap.aux[0], id: cap.aux[1] };
+        return crate::iommu::unmap(space, cap.aux[2] & !(PAGE_SIZE - 1));
+    }
     let space = ObjRef { addr: cap.aux[0], id: cap.aux[1] };
     let Some(space) = space.live(ObjType::AddressSpace) else { return };
     let vaddr = cap.aux[2] & !(PAGE_SIZE - 1);

@@ -19,6 +19,9 @@ pub const IRQ_NOTE: u64 = 10;
 /// attach. A cell has exactly one thread, so it may map them anywhere
 /// (spec I7).
 pub const SELF_SPACE: u64 = 13;
+/// The DMA address space its PCI device is bound to (IOMMU domain), if
+/// the machine has an IOMMU. See [`dma_address`].
+pub const IOSPACE: u64 = 14;
 /// First slot for capabilities the cell receives.
 pub const FIRST_FREE: u64 = 16;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
@@ -31,6 +34,30 @@ pub const HEAP_MAX: u64 = 64;
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
 /// Where [`map_attached`] maps received frames, one page per slot.
 pub const ATTACH_BASE: u64 = 0x0000_2000_0000_0000;
+/// A read-only copy of the PCI device's configuration space (`pci=`).
+pub const PCI_CONFIG: u64 = 0x0000_3000_0000_0000;
+/// Memory BAR `n` of the device is mapped (uncached) at
+/// `DEVICE_BASE + n * BAR_WINDOW`, up to [`BAR_MAX_PAGES`] pages each.
+pub const DEVICE_BASE: u64 = 0x0000_3000_1000_0000;
+pub const BAR_WINDOW: u64 = 0x1000_0000;
+pub const BAR_MAX_PAGES: u64 = 1024;
+
+/// Makes the frame in `slot` reachable by the cell's device and returns
+/// the address the device must use. Behind an IOMMU the frame is mapped
+/// into the device's I/O space at `iova`; without one the device uses
+/// physical addresses and its DMA is not confined.
+pub fn dma_address(slot: u64, iova: u64) -> Result<u64, crate::sys::Error> {
+    match crate::sys::iospace_map(
+        IOSPACE,
+        slot,
+        iova,
+        substrate_core::abi::perm::READ | substrate_core::abi::perm::WRITE,
+    ) {
+        Ok(()) => Ok(iova),
+        Err(crate::sys::Error::InvalidCap) => crate::sys::frame_phys(slot),
+        Err(e) => Err(e),
+    }
+}
 
 /// Maps a frame received in `slot` read-write and returns its address.
 pub fn map_attached(slot: u64) -> Result<u64, crate::sys::Error> {
@@ -61,15 +88,14 @@ macro_rules! manifest {
 }
 
 /// Entry point and panic handler for a cell: `cell_main!(main)` where
-/// `fn main(arg: u64) -> !`. `arg` is the first I/O port of a `pci=`
-/// device, otherwise 0.
+/// `fn main() -> !`.
 #[macro_export]
 macro_rules! cell_main {
     ($main:path) => {
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text.entry")]
-        extern "sysv64" fn _start(arg: u64) -> ! {
-            $main(arg)
+        extern "sysv64" fn _start() -> ! {
+            $main()
         }
 
         #[panic_handler]

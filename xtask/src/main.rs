@@ -209,6 +209,9 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let mut cmd = Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()));
     cmd.args(["-machine", "q35", "-cpu", "qemu64,+nx", "-m", "256M", "-smp", "1"])
         .args(["-display", "none", "-no-reboot", "-net", "none"])
+        // VT-d, so driver cells' DMA is confined. Interrupt remapping is not
+        // used yet.
+        .args(["-device", "intel-iommu,intremap=off"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
@@ -221,12 +224,13 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Attaches a raw disk image as a legacy (virtio 0.9.5) virtio-blk device,
-/// which is what the virtio-blk cell drives.
+/// Attaches a raw disk image as a virtio 1.x block device whose DMA goes
+/// through the IOMMU (`iommu_platform`), which is what the virtio-blk
+/// cell drives.
 fn attach_disk(cmd: &mut Command, image: &Path) {
     cmd.arg("-drive")
         .arg(format!("file={},if=none,id=d0,format=raw", image.display()))
-        .args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=off,disable-modern=on"]);
+        .args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]);
 }
 
 const WELCOME: &[u8] = b"Welcome to fluid. Every program you talk to here is a cell in its own address space.\n";
@@ -293,10 +297,18 @@ fn shell_session(esp: &Path, image: &Path, lines: &[&str]) -> Result<(i32, Strin
             }
             break s.code().unwrap_or(-1);
         }
-        if start.elapsed() > BOOT_TIMEOUT {
+        let broken = out.contains("panic in cell") || out.contains("faulted (vector");
+        if broken || start.elapsed() > BOOT_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("shell session did not finish within {}s", BOOT_TIMEOUT.as_secs()));
+            for l in out[printed..].lines() {
+                println!("  | {l}");
+            }
+            return Err(if broken {
+                "a cell crashed during the shell session".into()
+            } else {
+                format!("shell session did not finish within {}s", BOOT_TIMEOUT.as_secs())
+            });
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -324,6 +336,8 @@ fn cells_test() -> Result {
         &out,
         &[
             "supervisor: 4 cells running",
+            "virtio-blk: device DMA confined to its I/O space (IOMMU)",
+            "virtio-blk: self-check: DMA blocked once its mapping was removed",
             "readme.txt  85 bytes",
             "wrote 11 bytes to note.txt",
             "fluid> cat note.txt\nhello fluid\n",

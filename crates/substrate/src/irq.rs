@@ -126,13 +126,13 @@ pub fn port_out(port: u16, width: u64, value: u64) {
 }
 
 /// A device frame may only cover physical memory that is not RAM and not
-/// the substrate's own APIC registers (I2, I5).
+/// the substrate's own APIC or IOMMU registers (I2, I5).
 pub fn device_frame_allowed(phys: u64) -> bool {
     if !phys.is_multiple_of(PAGE_SIZE) {
         return false;
     }
     let lapic = apic::phys_base();
-    if phys == lapic || (0xfec0_0000..0xfed0_0000).contains(&phys) {
+    if phys == lapic || (0xfec0_0000..0xfed0_0000).contains(&phys) || crate::iommu::owns(phys) {
         return false;
     }
     let (p, n) = (MAP.load(Ordering::Relaxed), MAP_LEN.load(Ordering::Relaxed));

@@ -145,6 +145,8 @@ unsafe impl PhysAccess for FrameTables {
 pub const MMIO_BASE: u64 = 0xffff_fe00_0000_0000;
 pub const LAPIC_VIRT: u64 = MMIO_BASE;
 pub const IOAPIC_VIRT: u64 = MMIO_BASE + 0x1000;
+/// VT-d remapping unit registers (two pages).
+pub const IOMMU_VIRT: u64 = MMIO_BASE + 0x2000;
 
 /// The substrate's own address space. The upper half of every address
 /// space is a copy of this one's (PML4 entries 256..512), so all top-level
@@ -174,7 +176,7 @@ pub mod kernel_space {
     /// Builds the substrate's tables from scratch and switches to them,
     /// dropping the loader's identity mapping. After this, nothing the
     /// loader built is in use except the boot stack frames and `BootInfo`.
-    pub fn init(info: &BootInfo, lapic_phys: u64, ioapic_phys: Option<u64>) {
+    pub fn init(info: &BootInfo, lapic_phys: u64, ioapic_phys: Option<u64>, iommu_phys: Option<u64>) {
         let root = FrameTables.alloc_table_checked();
         // Global pages survive CR3 switches between address spaces.
         // SAFETY: PGE is architectural on every x86-64 CPU.
@@ -217,6 +219,13 @@ pub mod kernel_space {
         if let Some(io) = ioapic_phys {
             let f = WRITABLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH | GLOBAL;
             paging::map(&mut FrameTables, root, super::IOAPIC_VIRT, io, PageSize::Size4K, f).expect("ioapic");
+        }
+        if let Some(io) = iommu_phys {
+            let f = WRITABLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH | GLOBAL;
+            for i in 0..2 {
+                let (v, p) = (super::IOMMU_VIRT + i * PAGE_SIZE, io + i * PAGE_SIZE);
+                paging::map(&mut FrameTables, root, v, p, PageSize::Size4K, f).expect("iommu");
+            }
         }
 
         // SAFETY: the new tables map the image (including this code), the

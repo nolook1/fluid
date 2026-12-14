@@ -222,6 +222,8 @@ pub fn object_pages(kind: ObjType, size: u64) -> Option<u64> {
         ObjType::Frame | ObjType::Thread | ObjType::Endpoint | ObjType::Notification => Some(1),
         // Header, PML4 and at least one page-table frame.
         ObjType::AddressSpace => (3..=512).contains(&size).then_some(size),
+        // Header, root table and at least one more table.
+        ObjType::IoSpace => (3..=64).contains(&size).then_some(size),
         ObjType::CapTable => (1..=64).contains(&size).then_some(size),
         ObjType::Memory => (size >= 1).then_some(size),
         _ => None,
@@ -260,6 +262,9 @@ pub fn create(kind: ObjType, phys: u64, pages: u64) -> Cap {
                 pml4.add(256 + i).write(*e);
             }
         }
+        if kind == ObjType::IoSpace {
+            crate::iommu::create(phys, pages);
+        }
         cap.extra = pages;
         cap
     }
@@ -288,6 +293,7 @@ pub fn has_header(kind: ObjType) -> bool {
             | ObjType::DeviceMemory
             | ObjType::Interrupt
             | ObjType::InterruptControl
+            | ObjType::DmaControl
     )
 }
 
@@ -330,6 +336,7 @@ pub fn reap() {
             k if k == ObjType::Endpoint as u8 => crate::ipc::destroy_endpoint(obj),
             k if k == ObjType::Notification as u8 => crate::ipc::destroy_notification(obj),
             k if k == ObjType::AddressSpace as u8 => crate::vspace::destroy_space(obj),
+            k if k == ObjType::IoSpace as u8 => crate::iommu::destroy(obj),
             k if k == ObjType::CapTable as u8 => {
                 for i in 1..=table_slots(obj) {
                     let r = obj + i * SLOT_BYTES;

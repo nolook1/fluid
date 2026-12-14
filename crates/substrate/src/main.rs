@@ -18,6 +18,7 @@ mod apic;
 mod arch;
 mod cpu;
 mod init;
+mod iommu;
 mod ipc;
 mod irq;
 #[cfg(feature = "ktest")]
@@ -62,12 +63,19 @@ fn kmain(info: &BootInfo) -> ! {
     print_memory_summary(info);
     mm::frames::init(info);
     let madt = acpi::madt(info);
-    mm::kernel_space::init(info, apic::phys_base(), madt.as_ref().map(|m| m.ioapic_phys));
+    let dmar = acpi::dmar(info);
+    mm::kernel_space::init(
+        info,
+        apic::phys_base(),
+        madt.as_ref().map(|m| m.ioapic_phys),
+        dmar.map(|d| d.register_base),
+    );
     apic::init();
     if let Some(m) = &madt {
         apic::ioapic_init(m);
     }
     irq::init(info);
+    iommu::init(dmar);
     apic::start_timer(timer::PERIOD_MS);
     kprintln!(
         "frames: {} free; kernel tables at {:#x}; APIC timer {} ticks/ms",

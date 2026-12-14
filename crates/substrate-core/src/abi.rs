@@ -42,6 +42,8 @@ pub mod sys {
     pub const IRQ_ACK: u64 = 25;
     pub const FRAME_PHYS: u64 = 26;
     pub const PORTS_SPLIT: u64 = 27;
+    pub const IOSPACE_BIND: u64 = 28;
+    pub const IOSPACE_MAP: u64 = 29;
 }
 
 /// Packs a message label (32 bits), word count (0..=64) and capability
@@ -106,6 +108,8 @@ pub enum Error {
     WouldViolateIsolation = 9,
     NoReply = 10,
     InvalidSyscall = 11,
+    /// The hardware this call needs is absent (for example no IOMMU).
+    NotSupported = 12,
 }
 
 impl Error {
@@ -122,6 +126,7 @@ impl Error {
             8 => Error::WouldViolateWX,
             9 => Error::WouldViolateIsolation,
             10 => Error::NoReply,
+            12 => Error::NotSupported,
             _ => Error::InvalidSyscall,
         }
     }
@@ -147,6 +152,7 @@ pub mod kind {
     pub const DEVICE_MEMORY: u64 = 11;
     pub const INTERRUPT: u64 = 8;
     pub const INTERRUPT_CONTROL: u64 = 9;
+    pub const IO_SPACE: u64 = 12;
 }
 
 /// Message labels the substrate itself generates.
@@ -175,12 +181,14 @@ pub mod init_slots {
     pub const IO_PORTS: u64 = 5;
     /// Creates interrupt capabilities.
     pub const INTERRUPT_CONTROL: u64 = 6;
-    /// Physical address space that is not RAM (device registers) below 4 GiB.
+    /// Physical address space that is not RAM (device registers), below 64 TiB.
     pub const DEVICE_MEMORY: u64 = 7;
+    /// Binds PCI devices to I/O spaces (IOMMU domains).
+    pub const DMA_CONTROL: u64 = 8;
     /// First of the read+execute frame capabilities for init's own code
     /// and read-only data, in address order; the count is passed in `rsi`
     /// at entry and the first mapped address in `rdx`.
-    pub const IMAGE_FRAMES: u64 = 8;
+    pub const IMAGE_FRAMES: u64 = 9;
 }
 
 /// `(pages of the CapTable object, usable slots)` for `RETYPE` of a cap

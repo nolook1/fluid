@@ -61,6 +61,10 @@ pub enum ObjType {
     InterruptControl = 9,
     IoPorts = 10,
     DeviceMemory = 11,
+    /// A DMA address space for one device (an IOMMU domain).
+    IoSpace = 12,
+    /// Authority to bind devices to `IoSpace`s.
+    DmaControl = 13,
 }
 
 /// A capability: which object, with which rights, with which badge.

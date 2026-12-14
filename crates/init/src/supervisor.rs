@@ -105,9 +105,22 @@ fn pci_write(bdf: u32, off: u32, v: u32) {
     let _ = sys::port_out(slots::IO_PORTS, 0xcfc, 4, u64::from(v));
 }
 
-/// Finds a device on bus 0, enables I/O decoding and bus mastering, and
-/// returns its I/O BAR 0 as (first port, length).
-fn pci_device(vendor: u32, device: u32) -> Result<(u64, u64), &'static str> {
+#[derive(Clone, Copy, Default)]
+struct Bar {
+    io: bool,
+    base: u64,
+    len: u64,
+}
+
+/// A PCI function the supervisor hands to a driver cell.
+struct Device {
+    bdf: u32,
+    bars: [Bar; 6],
+}
+
+/// Finds a function on bus 0, sizes its BARs, and enables memory and I/O
+/// decoding and bus mastering.
+fn pci_device(vendor: u32, device: u32) -> Result<Device, &'static str> {
     for dev in 0..32u32 {
         for func in 0..8u32 {
             let bdf = dev << 3 | func;
@@ -115,20 +128,92 @@ fn pci_device(vendor: u32, device: u32) -> Result<(u64, u64), &'static str> {
                 continue;
             }
             let cmd = pci_read(bdf, 4) & 0xffff;
-            pci_write(bdf, 4, cmd & !3); // decoding off while sizing the BAR
-            let bar = pci_read(bdf, 0x10);
-            pci_write(bdf, 0x10, u32::MAX);
-            let mask = pci_read(bdf, 0x10);
-            pci_write(bdf, 0x10, bar);
-            if bar & 1 == 0 {
-                return Err("BAR 0 is not an I/O BAR");
+            pci_write(bdf, 4, cmd & !7); // decoding off while sizing the BARs
+            let mut bars = [Bar::default(); 6];
+            let mut i = 0;
+            while i < 6 {
+                let off = 0x10 + 4 * i as u32;
+                let lo = pci_read(bdf, off);
+                pci_write(bdf, off, u32::MAX);
+                let mask_lo = pci_read(bdf, off);
+                pci_write(bdf, off, lo);
+                let io = lo & 1 != 0;
+                let wide = !io && (lo >> 1) & 3 == 2;
+                let (mut base, mut mask) = if io {
+                    (u64::from(lo & !3), u64::from(mask_lo & !3) | 0xffff_ffff_0000_0000)
+                } else {
+                    (u64::from(lo & !0xf), u64::from(mask_lo & !0xf))
+                };
+                if wide && i < 5 {
+                    let hi = pci_read(bdf, off + 4);
+                    pci_write(bdf, off + 4, u32::MAX);
+                    let mask_hi = pci_read(bdf, off + 4);
+                    pci_write(bdf, off + 4, hi);
+                    base |= u64::from(hi) << 32;
+                    mask |= u64::from(mask_hi) << 32;
+                } else if !io {
+                    mask |= 0xffff_ffff_0000_0000;
+                }
+                let len = if mask_lo == 0 { 0 } else { (!mask).wrapping_add(1) };
+                bars[i] = Bar { io, base, len: if io { len & 0xffff } else { len } };
+                i += if wide { 2 } else { 1 };
             }
-            let len = u64::from((!(mask & !3)).wrapping_add(1) & 0xffff);
-            pci_write(bdf, 4, cmd | 1 | 4); // I/O space, bus master
-            return Ok((u64::from(bar & !3), len));
+            pci_write(bdf, 4, cmd | 7); // I/O space, memory space, bus master
+            return Ok(Device { bdf, bars });
         }
     }
     Err("PCI device not found")
+}
+
+/// Gives a driver cell its device: a copy of the configuration space,
+/// its memory BARs mapped uncached, its first I/O BAR as a port
+/// capability, and an I/O space bound to the device when there is an
+/// IOMMU.
+fn grant_device(d: &Device, space: u64, table: u64, s: &mut Slots) -> Result<bool, &'static str> {
+    let me = slots::SELF_CAP_TABLE;
+    let e = |_| "out of memory or slots";
+    let cfg = s.take();
+    sys::retype(slots::MEMORY, kind::FRAME, 1, me, cfg).map_err(e)?;
+    sys::map(slots::SELF_SPACE, cfg, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
+    for off in (0..256u32).step_by(4) {
+        // SAFETY: the frame is mapped read-write at SCRATCH.
+        unsafe { ((SCRATCH + u64::from(off)) as *mut u32).write_volatile(pci_read(d.bdf, off)) };
+    }
+    sys::unmap(cfg).map_err(e)?;
+    sys::map(space, cfg, abi::PCI_CONFIG, perm::READ).map_err(e)?;
+
+    let mut ports_done = false;
+    for (n, bar) in d.bars.iter().enumerate() {
+        if bar.len == 0 {
+            continue;
+        }
+        if bar.io {
+            if !ports_done {
+                sys::ports_split(slots::IO_PORTS, bar.base, bar.len, table, abi::PORTS).map_err(|_| "ports refused")?;
+                ports_done = true;
+            }
+            continue;
+        }
+        for page in 0..(bar.len / PAGE).min(abi::BAR_MAX_PAGES) {
+            let f = s.take();
+            sys::device_frame(slots::DEVICE_MEMORY, bar.base + page * PAGE, me, f).map_err(|_| "BAR refused")?;
+            let v = abi::DEVICE_BASE + n as u64 * abi::BAR_WINDOW + page * PAGE;
+            sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        }
+    }
+
+    let io = s.take();
+    sys::retype(slots::MEMORY, kind::IO_SPACE, 8, me, io).map_err(e)?;
+    match sys::iospace_bind(io, slots::DMA_CONTROL, u64::from(d.bdf)) {
+        Ok(()) => {
+            sys::derive(io, table, abi::IOSPACE, R | W, 0).map_err(e)?;
+            Ok(true)
+        }
+        Err(_) => {
+            let _ = sys::delete(io);
+            Ok(false)
+        }
+    }
 }
 
 struct Service {
@@ -229,14 +314,12 @@ fn start(
     }
 
     // Devices.
-    let mut arg = 0;
-    let mut ports = m.ports;
+    let mut confined = None;
     if let Some((ven, dev)) = m.pci {
-        let (first, len) = pci_device(ven, dev)?;
-        ports = Some((first, len));
-        arg = first;
+        let d = pci_device(ven, dev)?;
+        confined = Some(grant_device(&d, space, table, s)?);
     }
-    if let Some((first, count)) = ports {
+    if let Some((first, count)) = m.ports {
         sys::ports_split(slots::IO_PORTS, first, count, table, abi::PORTS).map_err(|_| "ports refused")?;
     }
     if let Some(line) = m.irq {
@@ -250,7 +333,12 @@ fn start(
     sys::derive(fault_ep, me, fault, W, id).map_err(e)?;
     sys::thread_configure(thread, space, table, fault, CELL_PRIORITY).map_err(|_| "thread configure")?;
     sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
-    sys::thread_start(thread, elf.entry, STACK_TOP - 8, arg).map_err(|_| "thread start")?;
+    sys::thread_start(thread, elf.entry, STACK_TOP - 8, 0).map_err(|_| "thread start")?;
+    match confined {
+        Some(true) => println!("supervisor: {}: device DMA confined to its I/O space (IOMMU)", m.name),
+        Some(false) => println!("supervisor: {}: no IOMMU for its device; DMA is NOT confined", m.name),
+        None => {}
+    }
     Ok(m.name)
 }
 
