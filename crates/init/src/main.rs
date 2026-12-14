@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod checkpoint;
 mod heap;
+mod lowering;
 mod sandbox;
 mod supervisor;
 mod tests;

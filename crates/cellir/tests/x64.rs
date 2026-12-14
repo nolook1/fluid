@@ -395,6 +395,7 @@ fn differential() {
     let mut g = Gen(0x2545_f491_4f6c_dd1d);
     let mut stats = [0usize; 2];
     let mut assigned = 0;
+    let (mut inlined, mut compared) = (0, 0);
     for round in 0..1500 {
         let mut m = random_module(&mut g);
         // Tables are drawn after the functions; regenerate the bodies once
@@ -418,17 +419,36 @@ fn differential() {
         }
         let f = (m.imports.len() + m.funcs.len() - 1) as u32;
         let s = m.sig_of(f).unwrap().clone();
+        // The IR optimiser's output, run by the interpreter, must agree
+        // with the original too, except after a trap on call depth: an
+        // inlined call does not count, so the optimised code gets further.
+        let mut exported = m.clone();
+        exported.exports.push(Export { name: b"f".to_vec(), func: f });
+        let (o, st) = opt::optimise(exported.clone(), &opt::Profile::DEFAULT);
+        validate(&o).unwrap_or_else(|e| panic!("optimised module invalid: {e:?} in {o:#?} from {exported:#?}"));
+        inlined += st.inlined;
+        let of = o.export(b"f").expect("export kept");
         for _ in 0..3 {
             let args: Vec<u64> = s.params.iter().map(|t| g.value(*t)).collect();
+            let want = interpret(&m, f, &args);
             match agree(&m, f, &args) {
                 Ok(_) => stats[0] += 1,
                 Err(_) => stats[1] += 1,
+            }
+            if let Some(want) = want.filter(|w| w.result != Err(Trap::StackExhausted)) {
+                let got = interpret(&o, of, &args).expect("optimised code ran out of fuel");
+                assert_eq!(got.result, want.result, "optimised result of f{args:?}: {o:#?} from {m:#?}");
+                assert!(got.mem == want.mem, "optimised memory differs");
+                assert_eq!(got.globals, want.globals, "optimised globals differ: {o:#?} from {m:#?}");
+                compared += 1;
             }
         }
         let _ = round;
     }
     eprintln!("differential: {} returned, {} trapped; {assigned} locals in registers", stats[0], stats[1]);
     assert!(assigned > 1000, "the allocator must use registers");
+    eprintln!("differential: IR optimiser: {inlined} calls inlined, {compared} runs compared");
+    assert!(inlined > 100 && compared > 1000, "the optimiser must be exercised");
     assert!(stats[0] > 500 && stats[1] > 500, "both outcomes must be well covered: {stats:?}");
 }
 
@@ -542,4 +562,52 @@ fn validator_rejects_clashing_homes() {
     let mut bad = good;
     bad.locs[4] = Loc::Const(7);
     assert_eq!(regalloc::check(&f, 2, &bad), Err(Reject::BadConstant));
+}
+
+/// Small constant-length copies and fills become loads and stores in the
+/// IR optimiser; overlap, traps and the memory left behind by a trap must
+/// not change.
+#[test]
+fn optimiser_small_copies_keep_semantics() {
+    use Ty::*;
+    let mut cases = 0;
+    for len in [1u64, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64] {
+        for (dst, src) in [(0u64, 8u64), (8, 0), (3, 5), (100, 100), (65530, 0), (0, 65530), (65536 - len, 70)] {
+            for fill in [false, true] {
+                // f(): fill memory with a pattern, then copy or fill.
+                let mut insts = vec![
+                    Inst::Const { dst: 0, value: dst },
+                    Inst::Const { dst: 1, value: src },
+                    Inst::Const { dst: 2, value: len },
+                    Inst::Const { dst: 3, value: 0x1ab },
+                ];
+                insts.push(if fill {
+                    Inst::MemFill { dst: 0, value: 3, len: 2 }
+                } else {
+                    Inst::MemCopy { dst: 0, src: 1, len: 2 }
+                });
+                let mut m =
+                    one(vec![I32, I32, I32, I32], sig(&[], None), vec![Block { insts, term: Term::Return(None) }]);
+                m.mem_max = 1;
+                m.data = vec![Data { offset: 0, bytes: (0..200u32).map(|i| (i * 7 + 1) as u8).collect() }];
+                m.exports.push(Export { name: b"f".to_vec(), func: 0 });
+                let (o, _) = opt::optimise(m.clone(), &opt::Profile::DEFAULT);
+                validate(&o).expect("valid");
+                assert!(
+                    !o.funcs[0]
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|i| matches!(i, Inst::MemCopy { .. } | Inst::MemFill { .. })),
+                    "len {len} not expanded"
+                );
+                let want = interpret(&m, 0, &[]).unwrap();
+                let got = interpret(&o, 0, &[]).unwrap();
+                assert_eq!(got, want, "len {len} dst {dst} src {src} fill {fill}");
+                agree(&o, 0, &[]).ok();
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 13 * 7 * 2);
 }

@@ -234,6 +234,10 @@ pub fn start(
         }
         let module = cellir::decode(member.image).map_err(|_| "not a valid IR module")?;
         cellir::validate(&module).map_err(|_| "IR does not validate")?;
+        // The IR optimiser is not trusted: its output is validated again.
+        let lowering = crate::lowering::get();
+        let (module, _) = cellir::opt::optimise(module, &lowering.profile);
+        cellir::validate(&module).map_err(|_| "optimised IR does not validate")?;
         let imports = imports(&module)?;
         let export = |name: &[u8], params: &[Ty], result: Option<Ty>| -> Result<Option<u32>, &'static str> {
             match module.export(name) {
@@ -282,7 +286,7 @@ pub fn start(
             None => 0,
         };
         // Code: compiled here, vouched for, read+execute in the host.
-        let compiled = cellir::x64::compile_fused(&module, &links[..nlinks]);
+        let compiled = cellir::x64::compile_with(&module, &links[..nlinks], &lowering.options);
         exits[k] = compiled.exit;
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();

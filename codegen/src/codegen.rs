@@ -298,6 +298,11 @@ struct Fx<'a, 'tcx> {
     local_addr: Vec<Local>,
     /// For each MIR local kept out of memory, the IR local holding it.
     reg: Vec<Option<Reg>>,
+    /// Addresses computed as another address plus a constant inside the
+    /// same object (a field, a frame slot): loads and stores through them
+    /// use the base and the instruction's offset instead. Rust guarantees
+    /// such offsets stay inside the object, so the sum never wraps.
+    derived: HashMap<Local, (Local, u64)>,
     local_layout: Vec<TyAndLayout<'tcx>>,
     bb: Vec<u32>,
     caller_location: Option<Local>,
@@ -324,6 +329,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             mir: None,
             local_addr: Vec::new(),
             reg: Vec::new(),
+            derived: HashMap::new(),
             local_layout: Vec::new(),
             bb: Vec::new(),
             caller_location: None,
@@ -401,17 +407,33 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.emit(Inst::Const { dst, value: 0 });
         dst
     }
+    /// An address inside the same object as `a` (see `derived`).
     fn add(&mut self, a: Local, off: u64) -> Local {
-        if off == 0 { a } else { self.bin_k(B::Add, a, off) }
+        if off == 0 {
+            return a;
+        }
+        let t = self.bin_k(B::Add, a, off);
+        let (base, k) = self.derived.get(&a).copied().unwrap_or((a, 0));
+        self.derived.insert(t, (base, k + off));
+        t
+    }
+    /// The base and offset to address `addr + offset` with.
+    fn based(&self, addr: Local, offset: u64) -> (Local, u32) {
+        match self.derived.get(&addr) {
+            Some(&(base, k)) if k + offset <= u32::MAX as u64 => (base, (k + offset) as u32),
+            _ => (addr, offset as u32),
+        }
     }
     fn load(&mut self, addr: Local, offset: u64, size: u64) -> R<Local> {
         let t = scalar_ty(size).ok_or("128-bit values")?;
         let dst = self.local(t);
-        self.emit(Inst::Load { dst, addr, offset: offset as u32, width: width(size), signed: false });
+        let (addr, offset) = self.based(addr, offset);
+        self.emit(Inst::Load { dst, addr, offset, width: width(size), signed: false });
         Ok(dst)
     }
     fn store(&mut self, addr: Local, offset: u64, size: u64, src: Local) {
-        self.emit(Inst::Store { src, addr, offset: offset as u32, width: width(size) });
+        let (addr, offset) = self.based(addr, offset);
+        self.emit(Inst::Store { src, addr, offset, width: width(size) });
     }
     fn memcopy(&mut self, dst: Local, src: Local, size: u64) {
         if size > 0 {
@@ -421,19 +443,20 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     }
     /// A fresh slot in the frame for a value of this layout.
     fn temp(&mut self, l: TyAndLayout<'tcx>) -> Local {
-        let align = l.align.abi.bytes().max(1);
-        self.frame = self.frame.next_multiple_of(align);
-        let off = self.frame;
-        self.frame += l.size.bytes().max(1);
-        let k = self.konst(T::I32, off);
-        self.bin(B::Add, self.fp, k)
+        self.temp_bytes(l.size.bytes(), l.align.abi.bytes())
     }
     fn temp_bytes(&mut self, size: u64, align: u64) -> Local {
         self.frame = self.frame.next_multiple_of(align.max(1));
         let off = self.frame;
         self.frame += size.max(1);
+        self.slot_addr(off)
+    }
+    /// The address of the frame slot at `off`: `fp + off`, in the frame.
+    fn slot_addr(&mut self, off: u64) -> Local {
         let k = self.konst(T::I32, off);
-        self.bin(B::Add, self.fp, k)
+        let a = self.bin(B::Add, self.fp, k);
+        self.derived.insert(a, (self.fp, off));
+        a
     }
     /// A 128-bit value from its halves, in a fresh temporary.
     fn make128(&mut self, lo: Local, hi: Local) -> V {
@@ -874,10 +897,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.cur = start;
         for i in 0..slots.len() {
             let a = match (slots[i], from_param[i], self.reg[i]) {
-                (Some(off), _, _) => {
-                    let k = self.konst(T::I32, off);
-                    self.bin(B::Add, self.fp, k)
-                }
+                (Some(off), _, _) => self.slot_addr(off),
                 (None, Some(p), _) => p,
                 (None, None, Some(r)) => r.a,
                 _ => unreachable!(),

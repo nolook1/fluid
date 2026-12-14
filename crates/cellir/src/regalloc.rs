@@ -83,19 +83,19 @@ impl Alloc {
 pub(crate) struct Set(Vec<u64>);
 
 impl Set {
-    fn new(n: usize) -> Set {
+    pub(crate) fn new(n: usize) -> Set {
         Set(vec![0; n.div_ceil(64).max(1)])
     }
     pub(crate) fn has(&self, l: Local) -> bool {
         self.0[l as usize / 64] & (1 << (l % 64)) != 0
     }
-    fn add(&mut self, l: Local) {
+    pub(crate) fn add(&mut self, l: Local) {
         self.0[l as usize / 64] |= 1 << (l % 64);
     }
-    fn del(&mut self, l: Local) {
+    pub(crate) fn del(&mut self, l: Local) {
         self.0[l as usize / 64] &= !(1 << (l % 64));
     }
-    fn union(&mut self, o: &Set) -> bool {
+    pub(crate) fn union(&mut self, o: &Set) -> bool {
         let mut changed = false;
         for (x, y) in self.0.iter_mut().zip(&o.0) {
             let n = *x | y;

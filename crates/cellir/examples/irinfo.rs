@@ -44,6 +44,24 @@ fn main() {
     }
     let data: usize = m.data.iter().map(|d| d.bytes.len()).sum();
     println!("  memory {}..{} pages, {data} bytes of data, table {}", m.mem_min, m.mem_max, m.table.len());
+    let before = NOW.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let t = std::time::Instant::now();
+    let (o, st) = cellir::opt::optimise(m.clone(), &cellir::opt::Profile::DEFAULT);
+    let peak = PEAK.load(Relaxed) - before;
+    println!("  IR optimiser: {st:?} in {:?}, peak heap {} KiB", t.elapsed(), peak / 1024);
+    cellir::validate(&o).expect("optimised module validates");
+    let before = NOW.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let t = std::time::Instant::now();
+    let c = cellir::x64::compile_with(&o, &[], &cellir::x64::Options::DEFAULT);
+    let peak = PEAK.load(Relaxed) - before;
+    println!(
+        "  optimised IR, optimised lowering: {} bytes in {:?}, peak heap {} KiB",
+        c.code.len(),
+        t.elapsed(),
+        peak / 1024
+    );
     for (what, opts) in
         [("unoptimised", cellir::x64::Options::UNOPTIMISED), ("optimised", cellir::x64::Options::DEFAULT)]
     {

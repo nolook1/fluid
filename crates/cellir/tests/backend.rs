@@ -64,8 +64,19 @@ impl Host for Out {
 
 #[test]
 fn rust_program_agrees() {
-    let m = fixture();
-    validate(&m).expect("valid");
+    let plain = fixture();
+    validate(&plain).expect("valid");
+    // The IR optimiser's output must agree too.
+    let (opt, st) = opt::optimise(plain.clone(), &opt::Profile::DEFAULT);
+    validate(&opt).expect("optimised module valid");
+    eprintln!("fixture optimised: {st:?}");
+    assert!(st.inlined > 0 && st.insts_after < st.insts_before);
+    for m in [plain, opt] {
+        agrees(m);
+    }
+}
+
+fn agrees(m: Module) {
     let run = m.export(b"run").expect("run");
     let boom = m.export(b"boom").expect("boom");
     eprintln!("fixture: {} functions, {} bytes of IR", m.funcs.len(), encode(&m).len());
