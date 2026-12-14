@@ -738,8 +738,24 @@ fn register_service(
 pub(crate) const CHECKPOINT_BASE: u64 = 0x1_0000_0000;
 pub(crate) const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 
-/// Pages of memory each cell's objects are carved from.
-const CELL_PAGES: u64 = 192;
+/// Pages a cell's grants may take besides what [`cell_pages`] counts
+/// (configuration-space copy, I/O space, notifications), with room to spare.
+const GRANT_PAGES: u64 = 16;
+
+/// Pages of memory cell `image`'s objects are carved from: exactly what
+/// `start` retypes from it (Phase 10; it was a fixed 768 KiB, of which
+/// cells used about a third).
+fn cell_pages(image: &'static [u8], m: &Manifest) -> Result<u64, &'static str> {
+    let elf = Elf::parse(image).map_err(|_| "not a valid ELF executable")?;
+    let (mut code, mut data) = (0, 0);
+    for seg in elf.load_segments() {
+        let n = page_range(seg.vaddr, seg.vaddr + seg.mem_size).count() as u64;
+        if seg.writable() { data += n } else { code += n }
+    }
+    let writable = data + STACK_PAGES + m.heap;
+    let shadows = if m.checkpoint { writable } else { 0 };
+    Ok(table_pages(m) + SPACE_PAGES + 1 + code + writable + 1 + shadows + m.memory + GRANT_PAGES)
+}
 /// Restarts after which a cell is left stopped.
 const MAX_RESTARTS: u32 = 1000;
 /// Pages of memory the sandbox host and its IR cells are carved from.
@@ -1207,7 +1223,7 @@ impl Supervisor {
         let r = if cell.mem == 0 {
             let mem = self.s.take();
             let m = native_manifest(cell.image).and_then(parse)?;
-            let pages = CELL_PAGES + m.memory + table_pages(&m) - TABLE_PAGES;
+            let pages = cell_pages(cell.image, &m)?;
             sys::retype(slots::MEMORY, kind::MEMORY, pages, slots::SELF_CAP_TABLE, mem).map_err(|_| "out of memory")?;
             cell.mem = mem;
             cell.first_slot = self.s.0;
@@ -1294,8 +1310,33 @@ impl Supervisor {
             1 => total * PAGE,
             2 => self.cells.iter().flatten().filter(|c| c.thread != 0 || c.rung == rung::SANDBOX).count() as u64,
             3 => used,
+            4 => {
+                self.memory_report(used);
+                0
+            }
             _ => 0,
         }
+    }
+
+    /// Prints where init's memory went, cell by cell (`MEMINFO` 4).
+    fn memory_report(&self, used: u64) {
+        let kib = |m: u64| sys::memory_usage(m).map_or((0, 0), |(size, used, _, _)| (size >> 10, used >> 10));
+        let mut cells = 0;
+        for c in self.cells.iter().flatten().filter(|c| c.mem != 0) {
+            let (size, u) = kib(c.mem);
+            cells += size;
+            println!("supervisor: memory: {} {u} of {size} KiB", c.name);
+        }
+        if let Some(h) = &self.host {
+            let (size, u) = kib(h.mem);
+            cells += size;
+            println!("supervisor: memory: sandbox host and its IR cells {u} of {size} KiB");
+        }
+        println!(
+            "supervisor: memory: {} KiB handed out by init, {cells} KiB of it in cells' blocks, {} KiB in init's heap",
+            used >> 10,
+            crate::heap::mapped() >> 10
+        );
     }
 
     /// The board changed: tell the policy.

@@ -181,7 +181,11 @@ pub fn reply(t: u64) -> Result<(), Error> {
         // Replies carry words and the passport, never capabilities.
         transfer(t, c, 0, false, true);
     }
-    // The request is answered: the replier no longer works for it.
+    // The request is answered: the replier no longer works for it, and
+    // what it spent of the request's energy budget is spent for the
+    // caller too.
+    tcb(c).passport = substrate_core::passport::returned(&tcb(c).passport, &tcb(t).passport);
+    tcb(c).last_reply = (tcb(t).passport.energy_budget, tcb(t).passport.flags);
     tcb(t).passport = Default::default();
     tcb(c).state = ThreadState::Inactive;
     sched::make_ready(c);

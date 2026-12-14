@@ -766,6 +766,7 @@ fn desktop_test() -> Result {
         "@wait supervisor: moved kv to the sandbox rung",
         "@sleep 500",
         "@shot desktop-test",
+        "mem",
         // Idle: nothing typed or moved for ten seconds.
         "wakeups",
         "@sleep 10000",
@@ -953,6 +954,8 @@ fn cells_test() -> Result {
         "fb",
         "kvtest 150",
         "bench 10000",
+        "energy 10000",
+        "energy 1",
         "trace cat readme.txt",
         "halt",
     ];
@@ -975,6 +978,15 @@ fn cells_test() -> Result {
     )?;
     if code != QEMU_SUCCESS {
         return Err(format!("cells test: first boot exited with status {code}"));
+    }
+    // Energy budgets (Phase 10): the same work spent part of a 10 s
+    // budget, and all of a 1 ms one, across shell, pinger and ping.
+    let spent: Vec<&str> = out.lines().filter(|l| l.starts_with("energy: budget")).collect();
+    match spent[..] {
+        [big, small] if big.contains(" us spent;") && small.contains("spent, the rest ran as background work") => {
+            eprintln!("xtask: cells test: energy budgets: {big} | {small}")
+        }
+        _ => return Err(format!("cells test: energy budgets not accounted as expected: {spent:?}")),
     }
     let (native, local) = pinger(&out)?;
     eprintln!(

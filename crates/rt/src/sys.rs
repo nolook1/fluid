@@ -311,6 +311,13 @@ pub fn idle_counters() -> (u64, u64) {
     (r[0], r[1])
 }
 
+/// `(energy budget left, flags)` of the request the last reply to this
+/// thread answered (Phase 10; see `substrate_core::passport`).
+pub fn last_reply_budget() -> (u64, u64) {
+    let r = raw(sys::TSC_KHZ, [2, 0, 0, 0, 0, 0]).1;
+    (r[0], r[1])
+}
+
 /// Time-stamp counter frequency in kHz, as the substrate calibrated it.
 pub fn tsc_khz() -> u64 {
     raw(sys::TSC_KHZ, [0; 6]).1[0]

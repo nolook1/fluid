@@ -127,9 +127,10 @@ progress.** A compositor cell draws windows, a pointer and a launcher;
 virtio keyboard and tablet driver cells use MSI-X; Notes and Monitor are
 app cells started on demand from the launcher. The substrate's timer
 stops when the processor is idle. `cargo xtask desktop` clicks the
-launcher, types into Notes, and measures: 33 MiB of usable RAM in use
-(92 MiB counting the substrate image and unreclaimed boot memory) and one
-wakeup in 10 idle seconds, in QEMU. `desktop` in the shell starts it
+launcher, types into Notes, and measures: 22 MiB of usable RAM in use
+(81 MiB counting the substrate image and unreclaimed boot memory) and one
+wakeup in 10 idle seconds, in QEMU. Passports carry energy budgets (CPU
+time, charged across cells; `energy MS` in the shell). `desktop` in the shell starts it
 (`cargo xtask run --window` shows it in a QEMU window). See `spec/cells.md` §10.
 
 | Path | What |

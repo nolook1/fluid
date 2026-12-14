@@ -145,6 +145,34 @@ impl Shell {
         self.out(b" ms\n");
     }
 
+    /// Runs a ping benchmark (through pinger and ping) as a request with
+    /// an energy budget of `ms` milliseconds of CPU time, and reports what
+    /// the request spent across both cells (Phase 10).
+    fn energy(&mut self, ms: u64) {
+        let budget = ms * 1_000_000;
+        rt::ipc::set_passport(rt::abi::Passport { energy_budget: budget, ..Default::default() });
+        let t0 = rt::sys::rdtsc();
+        let r = BenchClient::new(USES + 5).remote(2000);
+        let wall_us = (rt::sys::rdtsc() - t0) * 1000 / rt::sys::tsc_khz().max(1);
+        rt::ipc::set_passport(rt::abi::Passport::default());
+        let (left, flags) = rt::sys::last_reply_budget();
+        if r.is_err() {
+            self.out(b"energy: the benchmark failed\n");
+            return;
+        }
+        self.out(b"energy: budget ");
+        self.number(ms * 1000);
+        self.out(b" us; ");
+        if flags & rt::trace::EXHAUSTED != 0 {
+            self.out(b"spent, the rest ran as background work; ");
+        } else {
+            self.number((budget - left) / 1000);
+            self.out(b" us spent; ");
+        }
+        self.number(wall_us);
+        self.out(b" us wall-clock\n");
+    }
+
     /// Starts the graphical desktop, if the display is a compositor.
     fn desktop(&mut self) {
         let mut c = CompositorClient::new(self.display.ep);
@@ -399,7 +427,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -455,6 +483,13 @@ impl Shell {
             b"fb" => self.fb(),
             b"desktop" => self.desktop(),
             b"wakeups" => self.wakeups(),
+            b"energy" => {
+                let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
+                self.energy(n.clamp(1, 60_000));
+            }
+            b"mem" => {
+                let _ = rt::sys::call(rt::cell::SUPERVISOR, rt::cell::MEMINFO, [4, 0, 0, 0]);
+            }
             b"kvtest" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.kvtest(n.clamp(1, 200));

@@ -547,6 +547,18 @@ the part init handed out.
 move asked for meanwhile is refused with `DEFERRED`, and the policy asks
 again on its next decision.
 
+**Memory.** A cell's memory block is sized to what `start` carves from
+it: page tables, table, thread, image, stack, IPC buffer, heap,
+checkpoint shadows, `memory=` and 16 pages for grants. `MEMINFO` 4 makes
+the supervisor print every cell's block (`mem` in the shell).
+
+**Energy budgets.** A passport's `energy_budget` is CPU time in
+nanoseconds. The substrate charges a thread's time in user mode to its
+current passport; a reply hands what is left back to the caller; a
+request that has spent it carries `EXHAUSTED` and runs after every
+other ready thread of its priority. `energy MS` in the shell runs the
+ping benchmark on such a budget and reports what it spent.
+
 **Idle.** Nothing in the desktop has a timer. The substrate stops its
 own timer when the processor goes idle (tickless idle), so an untouched
 desktop takes interrupts only from devices. `wakeups` in the shell

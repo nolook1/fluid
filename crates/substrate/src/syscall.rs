@@ -82,6 +82,12 @@ pub fn dispatch(t: u64) {
         sys::THREAD_READ_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, false)),
         sys::THREAD_WRITE_REGISTERS => other_thread(t, a0).and_then(|th| thread_registers(t, th, true)),
         sys::THREAD_ABANDON_REPLY => other_thread(t, a0).map(ipc::abandon_reply),
+        sys::TSC_KHZ if a0 == 2 => {
+            // SAFETY: `t` is the live, current thread.
+            let last = unsafe { object::get::<Tcb>(t).last_reply };
+            (regs(t).rdi, regs(t).rsi) = last;
+            Ok(())
+        }
         sys::TSC_KHZ if a0 == 1 => {
             regs(t).rdi = crate::timer::ticks();
             regs(t).rsi = crate::timer::wakeups();
