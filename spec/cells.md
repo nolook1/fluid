@@ -317,7 +317,7 @@ image. Every `kvtest` check passes across both moves, and the table
 right only for stateless servers). Capabilities a cell holds (attached
 frames, received endpoints) do not move; clients re-attach. A cell that
 never returns to its server loop cannot be moved. One move at a time.
-Cells without an endpoint (the shell) cannot move. Dormant instances cost
+Cells without an endpoint (the shell) cannot move, and neither can drivers: an interrupt, ports or a PCI function belong to one placement at a time and are not handed over yet, so a driver gets no dormant instance and stays on the rung it starts on. Dormant instances cost
 their memory in the sandbox whether or not they are ever used. The
 supervisor and mover are trusted: a bug in either can break the
 invariants they enforce.

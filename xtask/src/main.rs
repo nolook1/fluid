@@ -604,6 +604,8 @@ impl Ppm {
 
 fn cells_test() -> Result {
     eprintln!("xtask: cells test: shell, file system and block driver, each a cell in its own address space");
+    // Fixed placement, so the crossing cost below is the address-space
+    // rung's (the policy would move ping into the sandbox mid-bench).
     let mut b = Build::new(true, &["qemu-exit"]);
     b.policy = false;
     let esp = build(&b)?;
@@ -893,6 +895,29 @@ fn placement_test() -> Result {
     }
     if code != QEMU_SUCCESS {
         return Err(format!("placement test: exited with status {code}"));
+    }
+    // The configuration `cargo xtask run` boots: every cell in its own
+    // address space at first. Drivers own hardware, so they get no
+    // dormant sandbox instance (one would claim their interrupt twice).
+    eprintln!("xtask: placement test: the default configuration (cargo xtask run)");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let (code, run_out) =
+        shell_session(&esp, &image, &["kvtest 150", "kv stats", "cat readme.txt", "halt"], None, false)?;
+    for w in [
+        "supervisor: started cell console (badge 1)\n",
+        "cells running in their own address spaces, none in the sandbox; placement is dynamic",
+        "supervisor: moved kv to the sandbox rung",
+        "kvtest: 150 keys stored, updated and checked; all correct",
+        "kv: 150 keys",
+        "Welcome to fluid.",
+    ] {
+        if !run_out.contains(w) {
+            return Err(format!("placement test (default configuration): expected {w:?} in the output"));
+        }
+    }
+    if code != QEMU_SUCCESS || run_out.contains("not started") {
+        return Err(format!("placement test (default configuration): a cell did not start, or status {code}"));
     }
     let moves: Vec<&str> = out.lines().filter(|l| l.starts_with("supervisor: moved kv")).collect();
     for m in &moves {

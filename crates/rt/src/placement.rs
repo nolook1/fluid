@@ -51,7 +51,9 @@ pub struct Entry {
     pub trust: u64,
     /// The manifest says `secrets=yes`.
     pub secrets: u64,
-    /// An IR build exists, so it can run in the sandbox.
+    /// It can move between rungs: it has an IR build and an endpoint, and
+    /// owns no hardware (interrupts, ports and devices are not handed
+    /// over yet).
     pub has_ir: u64,
     /// Requests served (reported by its server loop every [`LOAD_EVERY`]).
     pub requests: u64,

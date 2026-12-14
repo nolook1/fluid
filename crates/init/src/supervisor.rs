@@ -691,7 +691,7 @@ fn refusal(code: u64) -> &'static str {
     match code {
         placement::refused::NOT_FIRST_PARTY => "it is not first-party code, so it stays behind a hardware boundary",
         placement::refused::SECRETS => "it holds secrets, so it never shares an address space",
-        placement::refused::NO_IR => "it has no IR build",
+        placement::refused::NO_IR => "it has no IR build, no endpoint, or owns hardware that cannot be handed over",
         placement::refused::BUSY => "already there, or another move is in progress",
         _ => "invalid request",
     }
@@ -749,7 +749,12 @@ impl Supervisor {
             e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
             e.trust = trust_of(name);
             e.secrets = u64::from(m.secrets);
-            e.has_ir = u64::from(ir_image(name).is_some() && m.pci.is_none() && m.provides.is_some());
+            // Movable to the sandbox: an IR build, an endpoint to be asked
+            // on, and no hardware. A device's interrupt, ports or PCI
+            // function belong to one placement at a time and cannot be
+            // handed over yet, so a driver stays on the rung it starts on.
+            let hardware = m.pci.is_some() || m.irq.is_some() || m.ports.is_some();
+            e.has_ir = u64::from(ir_image(name).is_some() && !hardware && m.provides.is_some());
             e.rung = rung::ADDRESS_SPACE;
             manifests[i] = Some(m);
         }
@@ -759,7 +764,9 @@ impl Supervisor {
             let e = board().cells[i];
             let wanted = listed(SANDBOX, name);
             let ir = ir_image(name);
-            if manifests[i].is_none() || ir.is_none() || !(wanted || !fixed) {
+            // Dormant instances only for cells that can move in later;
+            // one for a driver would claim its interrupt and ports twice.
+            if manifests[i].is_none() || ir.is_none() || !(wanted || (!fixed && e.has_ir != 0)) {
                 continue;
             }
             // An IR cell that provides no service can still start there;
@@ -838,6 +845,12 @@ impl Supervisor {
                 Ok(()) => println!("supervisor: started cell {name} (badge {})", i + 1),
                 Err(why) => {
                     println!("supervisor: cell {name} not started: {why}");
+                    if name == "console" {
+                        println!(
+                            "supervisor: WARNING: without the console cell the shell can neither print nor read \
+                             keys; the system runs but you cannot use it from the serial line"
+                        );
+                    }
                     self.cells[i] = None;
                     board().cells[i] = Entry::default();
                 }
@@ -865,12 +878,17 @@ impl Supervisor {
         }
         let list = core::str::from_utf8(&list[..n]).unwrap_or("?");
         let dormant = self.members.len - self.cells.iter().flatten().filter(|c| c.rung == rung::SANDBOX).count();
-        println!(
-            "supervisor: {native} cells running in their own address spaces, {} in the sandbox ({list}); placement \
-             is {}",
-            self.members.len - dormant,
-            if fixed { "fixed" } else { "dynamic" }
-        );
+        let placement = if fixed { "fixed" } else { "dynamic" };
+        match self.members.len - dormant {
+            0 => println!(
+                "supervisor: {native} cells running in their own address spaces, none in the sandbox; placement is \
+                 {placement}"
+            ),
+            n => println!(
+                "supervisor: {native} cells running in their own address spaces, {n} in the sandbox ({list}); \
+                 placement is {placement}"
+            ),
+        }
         if dormant > 0 {
             println!("supervisor: {dormant} more IR cells compiled and dormant in the sandbox, ready to move in");
         }
@@ -1216,6 +1234,11 @@ impl Supervisor {
             return Err(placement::refused::BUSY);
         }
         placement::allowed(&board().cells[i], to)?;
+        // Only cells that could move in can move at all: a driver started
+        // in the sandbox keeps its interrupt and ports there.
+        if board().cells[i].has_ir == 0 {
+            return Err(placement::refused::NO_IR);
+        }
         if to == rung::SANDBOX && (cell.k.is_none() || self.host.is_none()) {
             return Err(placement::refused::NO_IR);
         }
