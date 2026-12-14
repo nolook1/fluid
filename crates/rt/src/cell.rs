@@ -108,6 +108,38 @@ pub fn heap(i: u64) -> u64 {
     (&raw const __fluid_heap) as usize as u64 + i * 4096
 }
 
+/// The cell's manifest, registered by `cell_main!` before `main` runs.
+static mut MANIFEST: &[u8] = b"";
+
+#[doc(hidden)]
+pub fn set_manifest(m: &'static [u8]) {
+    // SAFETY: written once, by the cell's entry point, before any other
+    // code of the cell runs.
+    unsafe { (&raw mut MANIFEST).write(m) };
+}
+
+/// The cell's name, from its manifest (empty before `main`).
+pub fn name() -> &'static str {
+    // SAFETY: only written before `main`.
+    let m: &'static [u8] = unsafe { (&raw const MANIFEST).read() };
+    // By hand rather than with `str` methods: this is linked into every
+    // cell, and IR cells pay for code size (no optimiser yet).
+    let mut i = 0;
+    while i + 5 <= m.len() {
+        if (i == 0 || m[i - 1] == b'\n') && &m[i..i + 5] == b"name=" {
+            let start = i + 5;
+            let mut end = start;
+            while end < m.len() && m[end] != b'\n' && m[end].is_ascii() {
+                end += 1;
+            }
+            // SAFETY: the bytes in `start..end` are ASCII, so UTF-8.
+            return unsafe { core::str::from_utf8_unchecked(&m[start..end]) };
+        }
+        i += 1;
+    }
+    "?"
+}
+
 /// Declares the cell's manifest: a `key=value` text placed in the ELF
 /// section `.fluid_manifest`, which the supervisor reads before loading
 /// the cell. Keys (v0): `name`, `provides`, `uses` (comma-separated;
@@ -139,12 +171,14 @@ macro_rules! cell_main {
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text.entry")]
         extern "sysv64" fn _start() -> ! {
+            $crate::cell::set_manifest(&MANIFEST);
             $main()
         }
 
         #[cfg(target_arch = "x86")]
         #[unsafe(no_mangle)]
         extern "C" fn _start() {
+            $crate::cell::set_manifest(&MANIFEST);
             $main()
         }
 
@@ -152,6 +186,12 @@ macro_rules! cell_main {
         #[unsafe(no_mangle)]
         extern "C" fn fluid_resume() {
             $crate::idl::resume()
+        }
+
+        #[cfg(target_arch = "x86")]
+        #[unsafe(no_mangle)]
+        extern "C" fn fluid_resume_sp() -> u64 {
+            $crate::idl::resume_sp()
         }
 
         #[cfg(target_arch = "x86")]

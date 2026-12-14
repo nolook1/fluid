@@ -21,8 +21,10 @@ fn ep<'a>(e: u64) -> &'a mut Endpoint {
 /// Copies a message from `from` to `to`: label and words 0..4 from
 /// registers (or the fault message), longer words, capabilities (only if
 /// `grant`) and the passport through the two IPC buffers. Sets the
-/// receiver's badge, message info and result.
-fn transfer(from: u64, to: u64, badge: u64, grant: bool) {
+/// receiver's badge, message info and result. A request (not a reply)
+/// also becomes the receiver's current passport, limited by the
+/// sender's (`substrate_core::passport::outgoing`).
+fn transfer(from: u64, to: u64, badge: u64, grant: bool, reply: bool) {
     let f = tcb(from);
     let (info, regs) = if f.is_fault {
         let m = f.fault_msg;
@@ -34,12 +36,21 @@ fn transfer(from: u64, to: u64, badge: u64, grant: bool) {
     let mut words = abi::info_words(info).min(abi::MAX_WORDS);
     let mut received = 0;
     let fbuf = if f.is_fault { None } else { object::ipc_buffer(from) };
+    let asked = fbuf.as_ref().map_or(f.passport, |b| b.passport);
+    let passport = if reply { asked } else { substrate_core::passport::outgoing(&f.passport, &asked) };
+    if !reply {
+        tcb(to).passport = passport;
+    }
     match (fbuf, object::ipc_buffer(to)) {
         (Some(src), Some(dst)) => {
             if words > 4 {
                 dst.words[4..words as usize].copy_from_slice(&src.words[4..words as usize]);
             }
-            dst.passport = src.passport;
+            // A reply leaves the caller's passport alone, so a client's
+            // passport lasts across its calls.
+            if !reply {
+                dst.passport = passport;
+            }
             if grant {
                 let send = src.send_caps;
                 let slots = dst.recv_slots;
@@ -120,7 +131,7 @@ pub fn send(t: u64, e: u64, badge: u64, grant: bool, is_call: bool) {
     if ep(e).waiting == EP_RECEIVERS {
         let r = ep(e).head;
         unlink(e, r);
-        transfer(t, r, badge, grant);
+        transfer(t, r, badge, grant, false);
         sched::make_ready(r);
         if is_call {
             tcb(r).reply_to = object::obj_ref(t);
@@ -141,7 +152,7 @@ pub fn recv(t: u64, e: u64) {
     if ep(e).waiting == EP_SENDERS {
         let s = ep(e).head;
         unlink(e, s);
-        transfer(s, t, tcb(s).send_badge, tcb(s).send_grant);
+        transfer(s, t, tcb(s).send_badge, tcb(s).send_grant, false);
         if tcb(s).is_call {
             tcb(s).state = ThreadState::BlockedReply;
             tcb(t).reply_to = object::obj_ref(s);
@@ -168,8 +179,10 @@ pub fn reply(t: u64) -> Result<(), Error> {
         tcb(c).is_fault = false;
     } else {
         // Replies carry words and the passport, never capabilities.
-        transfer(t, c, 0, false);
+        transfer(t, c, 0, false, true);
     }
+    // The request is answered: the replier no longer works for it.
+    tcb(t).passport = Default::default();
     tcb(c).state = ThreadState::Inactive;
     sched::make_ready(c);
     Ok(())

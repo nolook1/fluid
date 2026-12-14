@@ -278,7 +278,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, net, fb, stress N, kvtest N, bench N|crash|crash-ping, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -339,6 +339,17 @@ impl Shell {
             b"stress" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.stress(n.clamp(1, 60));
+            }
+            b"trace" if !rest.is_empty() => {
+                // Every request the command makes, and every request those
+                // make in turn, carries this trace and a 50 ms deadline.
+                let id = rt::trace::begin(50_000_000);
+                let t0 = rt::sys::rdtsc();
+                let go_on = self.run(rest);
+                let us = (rt::sys::rdtsc() - t0) * 1000 / rt::sys::tsc_khz().max(1);
+                rt::trace::end();
+                rt::println!("trace {id:08x}: shell ran the command in {us} us");
+                return go_on;
             }
             b"bench" if rest == b"crash-ping" => {
                 let r = BenchClient::new(USES + 5).crash_server();

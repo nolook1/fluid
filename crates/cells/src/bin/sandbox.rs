@@ -97,9 +97,21 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     }
     i.state.store(0, Ordering::Release);
     let status = match mode {
-        sandbox::RESUME if i.resume != 0 => {
+        sandbox::RESUME if i.resume != 0 && i.resume_sp != 0 => {
             rt::println!("sandbox: {} resumes its server loop", i.name());
-            run(p, i.resume, &[])
+            // The loop's stack starts where it first did: the frames below
+            // belong to what the rollback abandoned.
+            match run(p, i.resume_sp, &[]) {
+                0 if i.ctx.result != 0 && i.ctx.result < i.ctx.mem_size => {
+                    // SAFETY: global 0 (the stack pointer) is the first u64
+                    // at `globals`, which the supervisor mapped for this
+                    // instance; this thread holds its lock.
+                    unsafe { (i.ctx.globals as *mut u64).write(i.ctx.result) };
+                    run(p, i.resume, &[])
+                }
+                0 => run(p, i.start, &[]),
+                status => status,
+            }
         }
         _ => run(p, i.start, &[]),
     };

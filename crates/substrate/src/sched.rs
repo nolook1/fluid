@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Threads and the scheduler mechanism (spec §7.3): strict priority with
-//! round-robin inside a priority, preempted by the timer.
+//! Threads and the scheduler mechanism (spec §7.3): strict priority,
+//! preempted by the timer. Inside a priority the ready thread with the
+//! earliest passport deadline runs first (`substrate_core::passport`);
+//! threads without one run round-robin after them.
 //!
 //! The substrate has one kernel stack per CPU and never blocks inside the
 //! kernel: entering saves the user registers into the current thread's
@@ -102,16 +104,25 @@ pub fn preempt() {
 }
 
 fn pick() -> u64 {
-    let mut q = Q.lock();
+    let q = Q.lock();
     for p in (0..PRIORITIES).rev() {
-        let t = q.head[p];
-        if t != 0 {
-            drop(q);
-            dequeue(t);
-            return t;
+        let mut t = q.head[p];
+        if t == 0 {
+            continue;
         }
+        // Earliest deadline; the first in the queue among equals.
+        let (mut best, mut n) = (t, tcb(t).next);
+        while n != 0 {
+            if substrate_core::passport::earlier(tcb(n).passport.deadline_ns, tcb(best).passport.deadline_ns) {
+                best = n;
+            }
+            n = tcb(n).next;
+        }
+        t = best;
+        drop(q);
+        dequeue(t);
+        return t;
     }
-    let _ = &mut q;
     0
 }
 

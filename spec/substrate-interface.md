@@ -1,6 +1,6 @@
 # Substrate interface specification v0
 
-Status: **v0.3, implemented through Phase 3** except where §13 says otherwise.
+Status: **v0.5, implemented through Phase 4, with Phase 5 passports**, except where §13 says otherwise.
 §13 also lists every place where the implementation narrowed this
 document; where they differ, §13 describes what the code does today.
 
@@ -185,9 +185,10 @@ protect(space: CapIdx, vaddr: u64, perms: Perms)          // copy-on-write check
 
 ### 7.3 Threads and scheduling
 
-The substrate's scheduler is a mechanism: strict priority, round-robin within
-a priority, fixed time slice. Deadlines from passports (Phase 5) will select
-among ready threads; *which* deadlines to honour is user-mode policy.
+The substrate's scheduler is a mechanism: strict priority, fixed time slice.
+Within a priority, the ready thread whose current passport (§7.4) has the
+earliest deadline runs first; threads without a deadline follow,
+round-robin. *Which* deadlines requests carry is user-mode policy.
 
 ```
 thread_configure(t: CapIdx, space: CapIdx, cspace: CapIdx, ipc_buffer: CapIdx, fault_ep: CapIdx?, prio: u8)
@@ -219,11 +220,13 @@ Message = {
 Passport = { deadline_ns: u64, energy_budget: u64, trace_id: u128, flags: u32 }
 ```
 
-The substrate copies the passport from caller to callee on every `call` and
-`send` and never lets a callee widen it (a server can tighten the deadline
-for downstream work; it cannot relax it). In Phase 1 the passport is carried
-but not interpreted, so that adding deadline scheduling later is not an ABI
-break. *Open: O3.*
+Every thread has a *current passport*: the one of the last `call` or
+`send` it received, cleared when it replies. On `call` and `send` the
+receiver gets the passport the sender put in its IPC buffer, limited by the
+sender's current passport (`substrate_core::passport::outgoing`): a deadline
+or energy budget can only tighten downstream, never relax, and a trace id
+cannot be dropped or replaced. Replies leave the caller's passport as it
+was. The rule is model-checked (Kani). *Decided (O3), Phase 5.*
 
 `call` creates a one-shot reply right held by the callee. Using it twice, or
 after the caller was destroyed, returns `NoReply`. Conversely, if the callee
@@ -329,10 +332,13 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
   and the capability derivation tree (I3) in `substrate-core`, in CI.
   Verus for full proofs once the interface stabilises after Phase 5, as the
   roadmap's verification track says.
-- **O3 Passport semantics.** Whether the substrate enforces "deadline can only
-  tighten" or leaves it to IDL stubs. Enforcing is cheap and keeps a
-  compromised server from inflating priority downstream; it does put a
-  policy-shaped rule in the substrate.
+- **O3 Passport semantics.** *Decided in Phase 5:* the substrate enforces
+  "only tighten" (§7.4). It costs a few comparisons per message and keeps a
+  compromised server from inflating priority downstream; the rule is a
+  pure function in `substrate-core` with a Kani proof. IR cells calling
+  each other directly in the sandbox bypass the substrate, so there the
+  sandbox host copies the caller's passport as is (they are first-party
+  code).
 - **O4 Multicore.** v0 assumes one CPU. TLB shootdown (I4) and per-CPU ready
   queues need a v1 of this spec before SMP.
 - **O5 Fused-group recovery.** Fused cells share a thread and address space;
@@ -340,7 +346,7 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
   (for example a transaction-boundary marker in the passport) is open until
   Phase 8.
 
-## 13. Implementation status (v0.4, end of Phase 4)
+## 13. Implementation status (v0.5, Phase 5)
 
 | Area | Status in code |
 | --- | --- |
@@ -352,8 +358,8 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | `map` / `unmap` / `protect` | One mapping (CPU or I/O) per `Frame` capability; map a frame twice by deriving a second capability. `unmap(frame)` and `protect(frame, perms)` take the frame capability instead of `(space, vaddr)`. `protect` switches a data mapping between read-only and read-write only; code and I/O mappings cannot be changed. Deleting or revoking a frame capability removes its mapping (I4), including I/O mappings. |
 | I5, I6 | Enforced. |
 | I7 | v0 approximation, with "cell" read as "thread": an address space holding executable code from a frame without `Trusted` may have at most one thread bound. The substrate sets `Trusted` for init's boot-loaded image; `vouch(code_signing, frame, table, index)` (Phase 4) sets it on a read+execute copy of a frame that is not writable, for whoever holds `CodeSigning` (init's supervisor, for the code its IR compiler writes and for the sandbox host built into init). The supervisor then deletes its own writable capability to the frame, so nothing can write vouched code; the substrate does not check that last step itself (it cannot see whether another, writable capability to the same frame survives). Native cells loaded by the supervisor stay untrusted and single-threaded. The `Secret` mark is **not yet implemented**. |
-| Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`, `thread_read_registers` / `thread_write_registers` (general registers, rip, rsp and the status flags, through the caller's IPC buffer; segments and IF/IOPL cannot be changed), `thread_abandon_reply`. 32 priorities, round-robin, 10 ms time slice. |
-| IPC | As §7.4: up to 64 words (4 in registers, the rest in the IPC buffer), up to 4 capabilities (each a `derive` into a receiver-chosen slot; needs `Grant`), and the passport, which is copied from sender to receiver. The rule that a callee may not widen a passport is **not yet checked**; nothing interprets passports yet. Replies carry words and the passport, never capabilities. A notification has at most one waiter. |
+| Threads | `thread_configure`, `thread_start`, `thread_suspend`, `set_ipc_buffer`, `thread_read_registers` / `thread_write_registers` (general registers, rip, rsp and the status flags, through the caller's IPC buffer; segments and IF/IOPL cannot be changed), `thread_abandon_reply`. 32 priorities, 10 ms time slice; within a priority, earliest passport deadline first, then round-robin (Phase 5; the scan is linear in the threads ready at that priority). |
+| IPC | As §7.4: up to 64 words (4 in registers, the rest in the IPC buffer), up to 4 capabilities (each a `derive` into a receiver-chosen slot; needs `Grant`), and the passport, limited by the sender's current passport as §7.4 says (Phase 5). Replies carry words, never capabilities, and leave the caller's passport alone. A notification has at most one waiter. |
 | Faults | As §7.5. Fault messages have label `FAULT | vector` and words (address, rip, error code, 0). |
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI is not implemented. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |

@@ -198,6 +198,9 @@ pub struct Tcb {
     /// itself. When the frame is revoked this slot empties, so the substrate
     /// can never write into memory that has been reused.
     pub ipc_buffer: Slot,
+    /// The passport of the request this thread is working on (see
+    /// `substrate_core::passport`); zero when none.
+    pub passport: substrate_core::abi::Passport,
 }
 
 /// Slot reference of a thread's embedded IPC-buffer slot.

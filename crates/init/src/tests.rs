@@ -39,6 +39,7 @@ pub fn run(boot: &Boot, s: &mut Slots) {
         ("timer_preempts_threads", timer_preempts_threads),
         ("untrusted_code_needs_its_own_space", untrusted_code_needs_its_own_space),
         ("revoke_memory_reclaims_everything", revoke_memory_reclaims_everything),
+        ("earliest_deadline_runs_first", earliest_deadline_runs_first),
     ];
     for (name, test) in tests {
         sys::print("utest: ");
@@ -321,5 +322,62 @@ fn revoke_memory_reclaims_everything(_: &Boot, s: &mut Slots) {
     }
     for i in 0..16 {
         sys::retype(m, kind::ENDPOINT, 1, slots::SELF_CAP_TABLE, first + i).unwrap();
+    }
+}
+
+/// Order in which the deadline workers ran (worker ids, 1-based).
+static RAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static RAN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Receives one message (which sets this thread's passport), then waits
+/// to be released, records that it ran, and reports done.
+extern "sysv64" fn deadline_worker(arg: u64) -> ! {
+    let (id, ep, go, done) = (arg & 0xff, (arg >> 8) & 0xffff, (arg >> 24) & 0xffff, arg >> 40);
+    sys::recv(ep).unwrap();
+    sys::wait(go).unwrap();
+    let n = RAN_COUNT.fetch_add(1, Ordering::AcqRel);
+    RAN[n as usize].store(id, Ordering::Release);
+    sys::signal(done).unwrap();
+    loop {
+        sys::wait(go).ok();
+    }
+}
+
+fn earliest_deadline_runs_first(_: &Boot, s: &mut Slots) {
+    // Two workers at one priority, below ours. Worker 1 gets a request
+    // without a deadline, worker 2 one with a deadline. Both are then made
+    // ready, worker 1 first: round-robin would run it first, but the
+    // scheduler must pick worker 2, whose current passport has a deadline.
+    let me = slots::SELF_CAP_TABLE;
+    let done = s.take();
+    sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, done).unwrap();
+    let mut workers = [(0u64, 0u64, 0u64); 2];
+    for (i, w) in workers.iter_mut().enumerate() {
+        let (th, stack, ep, go) = (s.take(), s.take(), s.take(), s.take());
+        sys::retype(slots::MEMORY, kind::THREAD, 1, me, th).unwrap();
+        sys::retype(slots::MEMORY, kind::FRAME, 1, me, stack).unwrap();
+        sys::retype(slots::MEMORY, kind::ENDPOINT, 1, me, ep).unwrap();
+        sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, go).unwrap();
+        let top = CHILD_STACK + 0x10000 * (i as u64 + 1);
+        sys::map(slots::SELF_SPACE, stack, top - 0x1000, perm::READ | perm::WRITE).unwrap();
+        sys::thread_configure(th, slots::SELF_SPACE, me, 0, 15).unwrap();
+        let arg = (i as u64 + 1) | ep << 8 | go << 24 | done << 40;
+        sys::thread_start(th, deadline_worker as *const () as u64, top - 8, arg).unwrap();
+        *w = (th, ep, go);
+    }
+    // `send` returns once the worker has received.
+    sys::send(workers[0].1, 1, [0; 4]).unwrap();
+    rt::ipc::set_passport(rt::abi::Passport { deadline_ns: 1_000_000, ..Default::default() });
+    sys::send(workers[1].1, 1, [0; 4]).unwrap();
+    rt::ipc::set_passport(rt::abi::Passport::default());
+    sys::signal(workers[0].2).unwrap();
+    sys::signal(workers[1].2).unwrap();
+    while RAN_COUNT.load(Ordering::Acquire) < 2 {
+        sys::wait(done).unwrap();
+    }
+    let order = [RAN[0].load(Ordering::Acquire), RAN[1].load(Ordering::Acquire)];
+    assert_eq!(order, [2, 1], "the worker with a deadline must run first");
+    for (th, _, _) in workers {
+        sys::delete(th).unwrap();
     }
 }

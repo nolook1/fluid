@@ -193,6 +193,7 @@ pub fn start(
         let entry = export(b"_start", &[], None)?.ok_or("IR cell has no _start")?;
         let dispatch = export(b"fluid_dispatch", &[Ty::I64; 7], Some(Ty::I64))?;
         let resume = export(b"fluid_resume", &[], None)?;
+        let resume_sp = export(b"fluid_resume_sp", &[], Some(Ty::I64))?;
         // Pages to checkpoint: (frame, address in the host).
         let mut shadowed = [(0u64, 0u64); MAX_SHADOWED];
         let mut nshadowed = 0;
@@ -282,6 +283,7 @@ pub fn start(
             start: u64::from(compiled.funcs[entry as usize]),
             dispatch: dispatch.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
             resume: resume.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
+            resume_sp: resume_sp.map_or(0, |f| u64::from(compiled.funcs[f as usize])),
             imports,
             routes,
             attach_base: mem_bytes,

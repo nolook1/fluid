@@ -155,11 +155,13 @@ pub struct Instance {
     pub name: [u8; 16],
     /// The cell's badge (its supervisor id).
     pub id: u64,
-    /// Offsets in the code of `_start`, `fluid_dispatch` and
-    /// `fluid_resume` (0: none). The entry trampoline is at offset 0.
+    /// Offsets in the code of `_start`, `fluid_dispatch`, `fluid_resume`
+    /// and `fluid_resume_sp` (0: none). The entry trampoline is at
+    /// offset 0.
     pub start: u64,
     pub dispatch: u64,
     pub resume: u64,
+    pub resume_sp: u64,
     /// Host import number of each of the module's imports.
     pub imports: [u8; import::MAX],
     /// For each service in the cell's `uses=` list: the instance in this

@@ -352,6 +352,24 @@ struct Screenshot<'a> {
 
 /// Boots with a disk, types `lines` into the shell (each after the next
 /// prompt), and returns the exit status and everything printed.
+/// Prompts in the shell's output. The console driver writes the prompt
+/// byte by byte, so a log line from the supervisor (which runs at a higher
+/// priority and prints each line at once) can land in the middle of it;
+/// such lines are left out before counting.
+fn prompts(out: &str) -> usize {
+    let mut clean = String::with_capacity(out.len());
+    let mut rest = out;
+    while let Some(i) = rest.find("supervisor: ") {
+        clean.push_str(&rest[..i]);
+        rest = match rest[i..].find('\n') {
+            Some(j) => &rest[i + j + 1..],
+            None => "",
+        };
+    }
+    clean.push_str(rest);
+    clean.matches("fluid> ").count()
+}
+
 fn shell_session(
     esp: &Path,
     image: &Path,
@@ -359,7 +377,6 @@ fn shell_session(
     shot: Option<&Screenshot>,
     allow_crashes: bool,
 ) -> Result<(i32, String)> {
-    const PROMPT: &str = "fluid> ";
     let mut cmd = qemu(esp, true)?;
     let monitor = esp.with_extension("monitor.sock");
     let _ = fs::remove_file(&monitor);
@@ -406,7 +423,7 @@ fn shell_session(
             if out.contains(w) {
                 sent += 1;
             }
-        } else if sent < lines.len() && out.matches(PROMPT).count() > typed {
+        } else if sent < lines.len() && prompts(&out) > typed {
             stdin.write_all(format!("{}\r", lines[sent]).as_bytes()).map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())?;
             sent += 1;
@@ -575,9 +592,11 @@ fn cells_test() -> Result {
         "fb",
         "kvtest 150",
         "bench 10000",
+        "trace cat readme.txt",
         "halt",
     ];
     let (code, out) = shell_session(&esp, &image, &script, Some(&shot), false)?;
+    trace(&out, &["fs", "virtio-blk", "console"])?;
     expect(
         &out,
         &[
@@ -650,6 +669,30 @@ fn pinger(out: &str) -> Result<(u64, u64)> {
 /// Phase 4's "done when": the same console driver cell, unchanged, runs
 /// as an IR cell on the sandbox rung (the shell, on its own rung, talks
 /// to it as before), and the crossing cost of each rung is measured.
+/// Checks that the shell's `trace` command left one trace line from each
+/// of `cells`, all with the trace id the shell reported, and prints them.
+fn trace(out: &str, cells: &[&str]) -> Result {
+    let id = out
+        .lines()
+        .find_map(|l| l.strip_prefix("trace ")?.split_once(": shell ran the command"))
+        .map(|(id, _)| id.to_string())
+        .ok_or("trace: the shell did not report a trace")?;
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with(&format!("trace {id}: "))).collect();
+    for c in cells {
+        if !lines.iter().any(|l| l.starts_with(&format!("trace {id}: {c} served"))) {
+            return Err(format!("trace: no line from {c} for trace {id}"));
+        }
+    }
+    let touched: std::collections::BTreeSet<&str> =
+        lines.iter().filter_map(|l| l.split(": ").nth(1)?.split(' ').next()).collect();
+    eprintln!(
+        "xtask: trace {id}: one request touched {} ({} traced operations)",
+        touched.into_iter().collect::<Vec<_>>().join(", "),
+        lines.len() - 1
+    );
+    Ok(())
+}
+
 fn sandbox_test() -> Result {
     eprintln!(
         "xtask: sandbox test: shell, console driver, key-value store, ping and pinger as IR cells in one address \
@@ -670,10 +713,11 @@ fn sandbox_test() -> Result {
         &[
             "ls",
             "cat readme.txt",
-            "kvtest 50",
+            "kvtest 150",
             "bench 10000",
             "bench crash",
             "cat readme.txt",
+            "trace cat readme.txt",
             "bench crash-ping",
             "bench 100",
             "halt",
@@ -682,6 +726,7 @@ fn sandbox_test() -> Result {
         true,
     )?;
     let _ = fs::write(root().join("target").join("sandbox-test.log"), &out);
+    trace(&out, &["fs", "virtio-blk", "console"])?;
     for w in [
         "supervisor: started cell console (badge 1) in the sandbox",
         "supervisor: started cell kv (badge 5) in the sandbox",
@@ -690,7 +735,7 @@ fn sandbox_test() -> Result {
         "direct calls,",
         "readme.txt  85 bytes",
         "Welcome to fluid.",
-        "kvtest: 50 keys stored, updated and checked; all correct",
+        "kvtest: 150 keys stored, updated and checked; all correct",
         "kv rolled back to its last checkpoint in",
         "sandbox: kv resumes its server loop",
         "sandbox: cell pinger aborted",

@@ -168,6 +168,7 @@ pub fn serve(
     // the reply label and value.
     let mut handle = |m: &Msg| -> (u64, u64) {
         BADGE.store(m.badge, Ordering::Relaxed);
+        let traced = crate::trace::current().map(|p| (p, crate::sys::rdtsc()));
         let result = if m.label == ATTACH {
             if m.caps == 1 {
                 let r = attach(slot.get());
@@ -179,6 +180,9 @@ pub fn serve(
         } else {
             dispatch(m)
         };
+        if let Some((p, t0)) = traced {
+            crate::trace::served(&p, m.label, m.badge, t0);
+        }
         // The request is complete: this state is the new checkpoint. A
         // crash in the next request rolls back to here.
         commit();
@@ -201,6 +205,21 @@ pub fn serve(
     // this loop on a fresh stack (`resume`): `handle` and `slot` live in
     // this frame, which the checkpoint holds.
     let mut run = || {
+        #[cfg(target_arch = "x86")]
+        {
+            // Where this frame is in the cell's stack (in its memory): a
+            // resumed loop starts its stack here again, so that resuming
+            // after resuming does not stack frames on frames.
+            let here = 0u8;
+            let at = core::hint::black_box(&raw const here) as usize as u64;
+            // SAFETY: written by this cell's only server loop, read by
+            // `resume_sp`; one thread runs the cell's code at a time.
+            unsafe {
+                if (&raw const RESUME_SP).read() == 0 {
+                    (&raw mut RESUME_SP).write(at & !15);
+                }
+            }
+        }
         let mut next = ipc::recv(ep, &[slot.get()]);
         loop {
             let (label, value) = match next {
@@ -224,6 +243,21 @@ pub fn serve(
 /// The server loop, for [`resume`] (IR cells only).
 #[cfg(target_arch = "x86")]
 static mut RESUME: Option<*mut (dyn FnMut() + 'static)> = None;
+
+/// The stack pointer to resume the server loop with (IR cells only).
+#[cfg(target_arch = "x86")]
+static mut RESUME_SP: u64 = 0;
+
+/// Where the sandbox host must set the cell's stack pointer (global 0)
+/// before calling [`resume`] (exported as `fluid_resume_sp`); 0 if the
+/// loop never ran. Every frame below it belongs to the loop or to calls
+/// it made, which a rollback abandons; the frames above, `serve`'s among
+/// them, are kept.
+#[cfg(target_arch = "x86")]
+pub fn resume_sp() -> u64 {
+    // SAFETY: see `serve`.
+    unsafe { (&raw const RESUME_SP).read() }
+}
 
 /// Re-enters the server loop after the sandbox host rolled the cell back
 /// to its last checkpoint (exported as `fluid_resume`). The request the
