@@ -284,15 +284,17 @@ fn timer_preempts_threads(_: &Boot, s: &mut Slots) {
     sys::map(slots::SELF_SPACE, stack, CHILD_STACK, perm::READ | perm::WRITE).unwrap();
     sys::thread_configure(th, slots::SELF_SPACE, slots::SELF_CAP_TABLE, 0, 16).unwrap();
     sys::thread_start(th, spinner as *const () as u64, CHILD_STACK + 0x1000 - 8, 0).unwrap();
-    let mut spins = 0u64;
-    while SPIN_COUNTER.load(Ordering::Relaxed) == 0 {
-        spins += 1;
-        core::hint::spin_loop();
+    // Neither side yields, so each change we see needs a timer preemption
+    // from us to the spinner, and seeing it needs one back to us. Wait for
+    // three changes.
+    for _ in 0..3 {
+        let seen = SPIN_COUNTER.load(Ordering::Relaxed);
+        while SPIN_COUNTER.load(Ordering::Relaxed) == seen {
+            core::hint::spin_loop();
+        }
     }
-    assert!(spins > 0);
     // Leave the spinner bound to this space for the next test, but stop it.
     sys::raw(sys::sys::THREAD_SUSPEND, [th, 0, 0, 0, 0, 0]);
-    s.0 += 0;
     SPINNER.store(th, Ordering::Relaxed);
 }
 
