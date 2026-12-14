@@ -2,8 +2,8 @@
 
 Status: **Phase 4, in progress.** The format, validator, reference
 interpreter and the x86-64 compiler are implemented in `crates/cellir`;
-the Wasm frontend translates real rustc output; the sandbox rung is not
-built yet.
+the rustc backend (`codegen/`) builds real Rust programs into IR; the
+sandbox rung is not built yet.
 
 ## 1. Purpose
 
@@ -151,22 +151,55 @@ off-by-one bounds check, a wrong shift, sign- or zero-extension swapped,
 `clz` of zero, the select condition inverted, raw instead of canonical
 signatures, the memmove direction, the growth limit) are all caught.
 
-## 7. Frontend: Rust through WebAssembly
+## 7. Frontend: a rustc backend
 
-Cells are built with stable rustc for `wasm32-unknown-unknown`, and
-`cellir::wasm::translate` turns the module into IR (pending Sebastian's
-choice between this route and a custom rustc backend; see the design
-doc's Phase 4). Each position of Wasm's operand stack becomes an IR local
-per type; `block`, `loop` and `if` become basic blocks; a branch copies
-its operands to the positions its label expects. Floating point, SIMD,
-reference values, imported memories, tables or globals, passive segments
-and start functions are rejected. Everything accepted is validated again
-as IR, so a translator bug can make a module wrong but not unsafe.
+`codegen/` is a rustc code-generation backend (`-Zcodegen-backend`)
+built against a pinned nightly (`rustc_private`). Cells are built for
+the `fluid-cell` target (`codegen/targets/fluid-cell.json`: 32-bit
+pointers, no floating-point unit, panics abort) with `-Zbuild-std=core`,
+so `core` and `compiler_builtins` go through the same backend.
 
-`tests/wasm.rs` builds a fixture program (sorting, trait objects,
-128-bit arithmetic, recursion, `core::fmt`, a panic) for wasm32,
-translates it, and runs it in the interpreter and as compiled code; both
-must match the same source compiled natively, output bytes included.
+**Lowering.** Monomorphised MIR is lowered one function at a time.
+Version 1 favours simplicity: every MIR local lives in a frame on a
+shadow stack in linear memory (global 0 is the stack pointer; the
+prologue traps if the stack would wrap or reach the first 16 bytes), and
+IR locals only carry values between loads and stores. Integer values are
+kept zero-extended to their size; signed operations sign-extend first.
+128-bit integers live in memory and are lowered to 64-bit halves
+(division calls `compiler_builtins`). A call passes each argument by its
+layout: a scalar as one IR value, a scalar pair as two, anything else by
+a pointer to a copy the caller made; results come back as one IR value or
+through a pointer the caller passes first. Function pointers are table
+indices. Intrinsics the backend does not implement use their fallback
+bodies when rustc provides one.
+
+**Objects and linking.** Each codegen unit becomes an IR object:
+functions whose calls name symbols, data, and relocations (an address of
+data, or a function's table index). Rlibs carry these objects. Linking a
+cell merges the objects of the cell and of every crate it uses, keeps
+what is reachable from its `#[no_mangle]` exports, lays out memory (the
+stack at `[0, 64 KiB)`, then data, then the heap), assigns table slots
+(slot 0 is the null function pointer), turns undefined functions into
+imports, and validates the result.
+
+**Not supported yet** (such functions compile to a trap; set
+`FLUID_CG_VERBOSE=1` to list them): floating point, inline assembly,
+coroutines, thread locals, 128-bit multiplication with overflow, enums
+with niche layouts and explicit discriminants, and trait upcasting. A
+failed assertion (bounds, overflow) traps instead of calling the panic
+machinery, so its message is lost; with `panic=abort` a panic is a trap
+either way.
+
+**Testing.** `crates/cellir/tests/backend.rs` builds a fixture program
+(sorting, trait objects, `core::fmt`, 128-bit arithmetic, recursion, a
+panic) through the backend and runs the linked module in the
+interpreter and as compiled code; both must match the same source
+compiled natively, output bytes included.
+
+**Prior art.** rustc's own alternative backends (Cranelift, GCC) use the
+same `CodegenBackend` interface; this one shares no code with them.
+Lowering MIR locals to a shadow stack in linear memory mirrors what
+compilers targeting WebAssembly do.
 
 ## 8. Binary format
 
@@ -183,7 +216,7 @@ never panics; it checks form only, and validation checks meaning.
 
 The model is close to WebAssembly's (one bounds-checked linear memory,
 typed signatures, checked indirect calls, 64 KiB pages) on purpose, so
-that a Wasm module translates one to one. It differs in using
+that the two are easy to compare and reason about. It differs in using
 three-address code over typed locals and unstructured blocks, like the
 IRs of Cranelift and LLVM, rather than a stack machine with structured
 control flow, which makes the validator and a simple compiler smaller.

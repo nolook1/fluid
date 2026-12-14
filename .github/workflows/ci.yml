@@ -21,6 +21,8 @@ jobs:
         # rustup is preinstalled on GitHub runners; rust-toolchain.toml pins
         # the version, components and targets.
         run: rustup show active-toolchain || rustup toolchain install
+      - name: Install the backend's pinned nightly (codegen/rust-toolchain.toml)
+        run: cd codegen && (rustup show active-toolchain || rustup toolchain install)
       - name: fmt, clippy, host tests, QEMU boot tests, GDB check, reproducibility
         run: cargo xtask ci
 

@@ -58,6 +58,8 @@ recovery times. See `spec/cells.md` §4.
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!` |
 | `crates/interfaces` | Console, Block, Fs, Net, Display and Kv interfaces |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
+| `crates/cellir` | the cell IR: format, validator, reference interpreter, x86-64 compiler (spec/ir.md) |
+| `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
 | `crates/cells` | the cells: console, virtio-blk, virtio-net, framebuffer, kv, fs, shell |
 | `crates/init` | the first user process: the supervisor (loading, restart, checkpoints), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |

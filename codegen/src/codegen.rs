@@ -24,7 +24,7 @@ use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc, Scalar
 use rustc_middle::mir::{
     self, BasicBlock, ConstValue, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutCx, LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{LayoutCx, LayoutOf, TyAndLayout};
 use rustc_middle::ty::{self, EarlyBinder, Instance, InstanceKind, List, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 
@@ -405,6 +405,25 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let k = self.konst(T::I32, off);
         self.bin(B::Add, self.fp, k)
     }
+    fn temp_bytes(&mut self, size: u64, align: u64) -> Local {
+        self.frame = self.frame.next_multiple_of(align.max(1));
+        let off = self.frame;
+        self.frame += size.max(1);
+        let k = self.konst(T::I32, off);
+        self.bin(B::Add, self.fp, k)
+    }
+    /// A 128-bit value from its halves, in a fresh temporary.
+    fn make128(&mut self, lo: Local, hi: Local) -> V {
+        let t = self.temp_bytes(16, 16);
+        self.store(t, 0, 8, lo);
+        self.store(t, 8, 8, hi);
+        V::Mem(t)
+    }
+    fn halves(&mut self, v: V, l: TyAndLayout<'tcx>) -> R<(Local, Local)> {
+        let m = self.in_mem(v, l)?;
+        Ok((self.load(m, 0, 8)?, self.load(m, 8, 8)?))
+    }
+
     /// Keeps a value's low `size` bytes (zero-extended).
     fn trunc(&mut self, v: Local, size: u64) -> Local {
         if size < 4 { self.bin_k(B::And, v, (1u64 << (size * 8)) - 1) } else { v }
@@ -418,7 +437,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
     /// Converts an IR value to type `t` (zero-extending or wrapping).
-    fn to_ty(&mut self, v: Local, t: T) -> Local {
+    fn convert(&mut self, v: Local, t: T) -> Local {
         match (self.ty_of(v), t) {
             (T::I32, T::I64) => self.un(U::ExtendU, v, T::I64),
             (T::I64, T::I32) => self.un(U::Wrap, v, T::I32),
@@ -556,6 +575,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         match cv {
             ConstValue::ZeroSized => Ok(V::Zst),
             ConstValue::Scalar(s) => match l.backend_repr {
+                BackendRepr::Scalar(sc) if sc.size(dl).bytes() == 16 => {
+                    let Scalar::Int(i) = s else { return Err("128-bit pointer") };
+                    let bits = i.to_bits_unchecked();
+                    let lo = self.konst(T::I64, bits as u64);
+                    let hi = self.konst(T::I64, (bits >> 64) as u64);
+                    Ok(self.make128(lo, hi))
+                }
                 BackendRepr::Scalar(sc) => Ok(V::Imm(self.scalar(s, sc.size(dl).bytes())?)),
                 _ => Err("scalar constant with a non-scalar layout"),
             },
@@ -888,7 +914,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                             let s = if size == 8 && tsize <= 4 { self.un(U::ExtendS, s, T::I64) } else { s };
                             self.trunc(s, size)
                         } else {
-                            let r = self.to_ty(raw, t);
+                            let r = self.convert(raw, t);
                             self.trunc(r, size)
                         };
                         Ok(v)
@@ -905,7 +931,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         let rel = self.trunc(rel, tsize);
                         let span = (niche_variants.last.as_u32() - niche_variants.start.as_u32()) as u64;
                         let inr = self.bin_k(B::LeU, rel, span);
-                        let rel = self.to_ty(rel, t);
+                        let rel = self.convert(rel, t);
                         let var = self.bin_k(B::Add, rel, niche_variants.start.as_u32() as u64);
                         let un = self.konst(t, untagged_variant.as_u32() as u64);
                         Ok(self.select(inr, var, un))
@@ -975,8 +1001,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.store_val(V::Imm(d), dest.addr, dest.layout)
             }
             Rvalue::Cast(kind, op, ty) => {
-                let ty = self.mono(*ty);
-                let v = self.cast(*kind, op, ty, dest.layout)?;
+                let _ = ty;
+                let v = self.cast(*kind, op, dest.layout)?;
                 self.store_val(v, dest.addr, dest.layout)
             }
             Rvalue::UnaryOp(op, a) => {
@@ -990,6 +1016,18 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         },
                         _ => V::Zst,
                     },
+                    mir::UnOp::Not | mir::UnOp::Neg if l.size.bytes() == 16 => {
+                        let (lo, hi) = self.halves(v, l)?;
+                        if *op == mir::UnOp::Not {
+                            let a = self.bin_k(B::Xor, lo, u64::MAX);
+                            let b = self.bin_k(B::Xor, hi, u64::MAX);
+                            self.make128(a, b)
+                        } else {
+                            let z = self.konst(T::I64, 0);
+                            let (a, b) = self.add128((z, z), (lo, hi), true);
+                            self.make128(a, b)
+                        }
+                    }
                     mir::UnOp::Not => {
                         let x = self.imm(v, l)?;
                         let size = l.size.bytes();
@@ -1074,11 +1112,34 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
-    fn cast(&mut self, kind: mir::CastKind, op: &Operand<'tcx>, to: Ty<'tcx>, tl: TyAndLayout<'tcx>) -> R<V> {
+    fn cast(&mut self, kind: mir::CastKind, op: &Operand<'tcx>, tl: TyAndLayout<'tcx>) -> R<V> {
         use mir::CastKind as C;
         use rustc_middle::ty::adjustment::PointerCoercion as PC;
         let (v, fl) = self.operand(op)?;
         match kind {
+            C::IntToInt if fl.size.bytes() == 16 || tl.size.bytes() == 16 => {
+                let (s, signed) = self.int_info(fl.ty);
+                let d = tl.size.bytes();
+                if s == 16 && d == 16 {
+                    return Ok(v);
+                }
+                if s == 16 {
+                    let (lo, _) = self.halves(v, fl)?;
+                    let t = scalar_ty(d).ok_or("cast")?;
+                    let w = self.convert(lo, t);
+                    return Ok(V::Imm(self.trunc(w, d)));
+                }
+                let signed = signed && !fl.ty.is_bool() && !fl.ty.is_char();
+                let x = self.imm(v, fl)?;
+                let lo = if signed {
+                    let e = self.sext(x, s);
+                    if self.ty_of(e) == T::I32 { self.un(U::ExtendS, e, T::I64) } else { e }
+                } else {
+                    self.convert(x, T::I64)
+                };
+                let hi = if signed { self.bin_k(B::ShrS, lo, 63) } else { self.konst(T::I64, 0) };
+                Ok(self.make128(lo, hi))
+            }
             C::IntToInt => {
                 let (s, signed) = self.int_info(fl.ty);
                 let signed = signed && !fl.ty.is_bool() && !fl.ty.is_char();
@@ -1092,10 +1153,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                             if dt == T::I64 && self.ty_of(e) == T::I32 { self.un(U::ExtendS, e, T::I64) } else { e };
                         self.trunc(e, d)
                     } else {
-                        self.to_ty(x, dt)
+                        self.convert(x, dt)
                     }
                 } else {
-                    let w = self.to_ty(x, dt);
+                    let w = self.convert(x, dt);
                     self.trunc(w, d)
                 };
                 Ok(V::Imm(r))
@@ -1141,10 +1202,6 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             },
             _ => Err("floating point"),
         }
-        .map(|r| {
-            let _ = to;
-            r
-        })
     }
 
     /// Thin-to-fat (and smart-pointer) unsizing.
@@ -1218,11 +1275,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 _ => return Err("arithmetic on fat pointers"),
             }));
         }
+        if al.size.bytes() == 16 && !al.ty.is_raw_ptr() {
+            let signed = matches!(al.ty.kind(), ty::Int(_));
+            return self.binop128(op, (av, al), (bv, bl), signed);
+        }
         let x = self.imm(av, al)?;
         let y = self.imm(bv, bl)?;
         if op == M::Offset {
             let pointee = self.layout(al.ty.builtin_deref(true).ok_or("offset")?)?;
-            let y = self.to_ty(y, T::I32);
+            let y = self.convert(y, T::I32);
             let s = self.bin_k(B::Mul, y, pointee.size.bytes());
             return Ok(V::Imm(self.bin(B::Add, x, s)));
         }
@@ -1255,7 +1316,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             M::Shl | M::ShlUnchecked | M::Shr | M::ShrUnchecked => {
                 let t = self.ty_of(x);
-                let y = self.to_ty(y, t);
+                let y = self.convert(y, t);
                 let amt = self.bin_k(B::And, y, bits - 1);
                 let r = match op {
                     M::Shl | M::ShlUnchecked => self.bin(B::Shl, x, amt),
@@ -1293,13 +1354,208 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }))
     }
 
+    /// The full 128-bit product of two u64 values, from 32-bit limbs.
+    fn mul_wide(&mut self, a: Local, b: Local) -> (Local, Local) {
+        let m = self.konst(T::I64, 0xffff_ffff);
+        let a0 = self.bin(B::And, a, m);
+        let a1 = self.bin_k(B::ShrU, a, 32);
+        let b0 = self.bin(B::And, b, m);
+        let b1 = self.bin_k(B::ShrU, b, 32);
+        let p00 = self.bin(B::Mul, a0, b0);
+        let p01 = self.bin(B::Mul, a0, b1);
+        let p10 = self.bin(B::Mul, a1, b0);
+        let p11 = self.bin(B::Mul, a1, b1);
+        let c = self.bin_k(B::ShrU, p00, 32);
+        let x = self.bin(B::And, p01, m);
+        let y = self.bin(B::And, p10, m);
+        let mid = self.bin(B::Add, c, x);
+        let mid = self.bin(B::Add, mid, y);
+        let lo0 = self.bin(B::And, p00, m);
+        let mids = self.bin_k(B::Shl, mid, 32);
+        let lo = self.bin(B::Or, lo0, mids);
+        let h1 = self.bin_k(B::ShrU, p01, 32);
+        let h2 = self.bin_k(B::ShrU, p10, 32);
+        let h3 = self.bin_k(B::ShrU, mid, 32);
+        let hi = self.bin(B::Add, p11, h1);
+        let hi = self.bin(B::Add, hi, h2);
+        let hi = self.bin(B::Add, hi, h3);
+        (lo, hi)
+    }
+
+    fn lt128(&mut self, (al, ah): (Local, Local), (bl, bh): (Local, Local), signed: bool) -> Local {
+        let hl = self.bin(if signed { B::LtS } else { B::LtU }, ah, bh);
+        let he = self.bin(B::Eq, ah, bh);
+        let ll = self.bin(B::LtU, al, bl);
+        let both = self.bin(B::And, he, ll);
+        self.bin(B::Or, hl, both)
+    }
+
+    fn add128(&mut self, (al, ah): (Local, Local), (bl, bh): (Local, Local), sub: bool) -> (Local, Local) {
+        if sub {
+            let lo = self.bin(B::Sub, al, bl);
+            let borrow = self.bin(B::LtU, al, bl);
+            let borrow = self.convert(borrow, T::I64);
+            let hi = self.bin(B::Sub, ah, bh);
+            (lo, self.bin(B::Sub, hi, borrow))
+        } else {
+            let lo = self.bin(B::Add, al, bl);
+            let carry = self.bin(B::LtU, lo, al);
+            let carry = self.convert(carry, T::I64);
+            let hi = self.bin(B::Add, ah, bh);
+            (lo, self.bin(B::Add, hi, carry))
+        }
+    }
+
+    fn shift128(&mut self, op: B, (al, ah): (Local, Local), s: Local) -> (Local, Local) {
+        let s = self.convert(s, T::I64);
+        let s = self.bin_k(B::And, s, 127);
+        let sl = self.bin_k(B::And, s, 63);
+        let big = self.bin_k(B::GeU, s, 64);
+        let zero = self.konst(T::I64, 0);
+        let sz = self.bin(B::Eq, sl, zero);
+        let k64 = self.konst(T::I64, 64);
+        let inv = self.bin(B::Sub, k64, sl);
+        match op {
+            B::Shl => {
+                let lo_s = self.bin(B::Shl, al, sl);
+                let a = self.bin(B::Shl, ah, sl);
+                let carry = self.bin(B::ShrU, al, inv);
+                let carry = self.select(sz, zero, carry);
+                let hi_s = self.bin(B::Or, a, carry);
+                let lo = self.select(big, zero, lo_s);
+                let hi = self.select(big, lo_s, hi_s);
+                (lo, hi)
+            }
+            _ => {
+                let hi_s = self.bin(op, ah, sl);
+                let a = self.bin(B::ShrU, al, sl);
+                let carry = self.bin(B::Shl, ah, inv);
+                let carry = self.select(sz, zero, carry);
+                let lo_s = self.bin(B::Or, a, carry);
+                let fill = if op == B::ShrS { self.bin_k(B::ShrS, ah, 63) } else { zero };
+                let lo = self.select(big, hi_s, lo_s);
+                let hi = self.select(big, fill, hi_s);
+                (lo, hi)
+            }
+        }
+    }
+
+    fn binop128(
+        &mut self,
+        op: mir::BinOp,
+        (av, al): (V, TyAndLayout<'tcx>),
+        (bv, bl): (V, TyAndLayout<'tcx>),
+        signed: bool,
+    ) -> R<V> {
+        use mir::BinOp as M;
+        let a = self.halves(av, al)?;
+        // Shift amounts may be any integer type.
+        if matches!(op, M::Shl | M::ShlUnchecked | M::Shr | M::ShrUnchecked) {
+            let s = if bl.size.bytes() == 16 { self.halves(bv, bl)?.0 } else { self.imm(bv, bl)? };
+            let o = match op {
+                M::Shl | M::ShlUnchecked => B::Shl,
+                _ if signed => B::ShrS,
+                _ => B::ShrU,
+            };
+            let (lo, hi) = self.shift128(o, a, s);
+            return Ok(self.make128(lo, hi));
+        }
+        let b = self.halves(bv, bl)?;
+        let pair = |s: &mut Self, o: B| {
+            let lo = s.bin(o, a.0, b.0);
+            let hi = s.bin(o, a.1, b.1);
+            s.make128(lo, hi)
+        };
+        Ok(match op {
+            M::Add | M::AddUnchecked | M::Sub | M::SubUnchecked => {
+                let (lo, hi) = self.add128(a, b, matches!(op, M::Sub | M::SubUnchecked));
+                self.make128(lo, hi)
+            }
+            M::BitAnd => pair(self, B::And),
+            M::BitOr => pair(self, B::Or),
+            M::BitXor => pair(self, B::Xor),
+            M::Mul | M::MulUnchecked => {
+                let (lo, hi) = self.mul_wide(a.0, b.0);
+                let c1 = self.bin(B::Mul, a.0, b.1);
+                let c2 = self.bin(B::Mul, a.1, b.0);
+                let hi = self.bin(B::Add, hi, c1);
+                let hi = self.bin(B::Add, hi, c2);
+                self.make128(lo, hi)
+            }
+            M::Div | M::Rem => {
+                // compiler_builtins provides these, compiled by this backend.
+                let name = match (op, signed) {
+                    (M::Div, false) => "__udivti3",
+                    (M::Div, true) => "__divti3",
+                    (_, false) => "__umodti3",
+                    _ => "__modti3",
+                };
+                let out = self.temp_bytes(16, 16);
+                let pa = self.make128(a.0, a.1);
+                let pb = self.make128(b.0, b.1);
+                let (V::Mem(pa), V::Mem(pb)) = (pa, pb) else { unreachable!() };
+                let sig = self.cgu.sig(Sig { params: vec![T::I32, T::I32, T::I32], result: None });
+                let f = self.cgu.fn_sym(name, sig);
+                self.emit(Inst::Call { func: f, args: vec![out, pa, pb], ret: None });
+                V::Mem(out)
+            }
+            M::Eq | M::Ne => {
+                let e0 = self.bin(B::Eq, a.0, b.0);
+                let e1 = self.bin(B::Eq, a.1, b.1);
+                let e = self.bin(B::And, e0, e1);
+                V::Imm(if op == M::Eq { e } else { self.bin_k(B::Xor, e, 1) })
+            }
+            M::Lt | M::Ge => {
+                let lt = self.lt128(a, b, signed);
+                V::Imm(if op == M::Lt { lt } else { self.bin_k(B::Xor, lt, 1) })
+            }
+            M::Gt | M::Le => {
+                let gt = self.lt128(b, a, signed);
+                V::Imm(if op == M::Gt { gt } else { self.bin_k(B::Xor, gt, 1) })
+            }
+            M::Cmp => {
+                let lt = self.lt128(a, b, signed);
+                let gt = self.lt128(b, a, signed);
+                let d = self.bin(B::Sub, gt, lt);
+                V::Imm(self.trunc(d, 1))
+            }
+            M::AddWithOverflow | M::SubWithOverflow => {
+                let sub = op == M::SubWithOverflow;
+                let r = self.add128(a, b, sub);
+                let ov = if signed {
+                    let t = if sub {
+                        let p = self.bin(B::Xor, a.1, b.1);
+                        let q = self.bin(B::Xor, a.1, r.1);
+                        self.bin(B::And, p, q)
+                    } else {
+                        let p = self.bin(B::Xor, a.1, r.1);
+                        let q = self.bin(B::Xor, b.1, r.1);
+                        self.bin(B::And, p, q)
+                    };
+                    let sh = self.bin_k(B::ShrU, t, 63);
+                    self.convert(sh, T::I32)
+                } else if sub {
+                    self.lt128(a, b, false)
+                } else {
+                    self.lt128(r, a, false)
+                };
+                let t = self.temp_bytes(32, 16);
+                self.store(t, 0, 8, r.0);
+                self.store(t, 8, 8, r.1);
+                self.store(t, 16, 1, ov);
+                V::Mem(t)
+            }
+            _ => return Err("128-bit multiplication with overflow"),
+        })
+    }
+
     fn overflow(&mut self, op: mir::BinOp, x: Local, y: Local, size: u64, signed: bool) -> R<(Local, Local)> {
         use mir::BinOp as M;
         let bits = size * 8;
         let sign = |s: &mut Self, v: Local| {
             let sh = s.bin_k(B::ShrU, v, bits - 1);
             let one = s.bin_k(B::And, sh, 1);
-            s.to_ty(one, T::I32)
+            s.convert(one, T::I32)
         };
         match op {
             M::AddWithOverflow | M::SubWithOverflow => {
@@ -1331,7 +1587,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         let b = self.sext(y, size);
                         (self.un(U::ExtendS, a, T::I64), self.un(U::ExtendS, b, T::I64))
                     } else {
-                        (self.to_ty(x, T::I64), self.to_ty(y, T::I64))
+                        (self.convert(x, T::I64), self.convert(y, T::I64))
                     };
                     let wide = self.bin(B::Mul, p, q);
                     let r = self.un(U::Wrap, wide, T::I32);
@@ -1390,11 +1646,23 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let (v, l) = self.operand(discr)?;
-                let x = self.imm(v, l)?;
+                let wide = if l.size.bytes() == 16 { Some(self.halves(v, l)?) } else { None };
+                let x = match wide {
+                    Some((lo, _)) => lo,
+                    None => self.imm(v, l)?,
+                };
                 let t = self.ty_of(x);
                 for (val, target) in targets.iter() {
                     let k = self.konst(t, val as u64);
                     let eq = self.bin(B::Eq, x, k);
+                    let eq = match wide {
+                        Some((_, hi)) => {
+                            let kh = self.konst(T::I64, (val >> 64) as u64);
+                            let e2 = self.bin(B::Eq, hi, kh);
+                            self.bin(B::And, eq, e2)
+                        }
+                        None => eq,
+                    };
                     let next = self.block();
                     let to = goto(self, target);
                     self.term(Term::Branch { cond: eq, then: to, other: next });
@@ -1435,7 +1703,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let ty = p.layout.ty;
                 let inst = Instance::resolve_drop_glue(self.tcx, ty);
                 let next = goto(self, *target);
-                if let InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) = inst.def {
+                let noop = matches!(inst.def, InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)));
+                if noop || !ty.needs_drop(self.tcx, TypingEnv::fully_monomorphized()) {
                     self.term(Term::Jump(next));
                     return Ok(());
                 }
@@ -1527,6 +1796,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         let v = self.load_val(at, fl)?;
                         vals.push((v, fl));
                     }
+                }
+                if let InstanceKind::Shim(ty::ShimKind::DropGlue(_, t)) = inst.def
+                    && t.is_none_or(|t| !t.needs_drop(self.tcx, TypingEnv::fully_monomorphized()))
+                {
+                    return Ok(()); // dropping this type does nothing
                 }
                 if let InstanceKind::Intrinsic(idef) = inst.def {
                     if self.intrinsic(inst, idef, &vals, dest, span)? {
@@ -1620,7 +1894,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 Pass::Skip => {}
                 Pass::One(t) => {
                     let x = self.imm(v, l)?;
-                    args.push(self.to_ty(x, *t));
+                    args.push(self.convert(x, *t));
                 }
                 Pass::Two(..) => {
                     let (x, y) = self.pair(v, l)?;
@@ -1647,7 +1921,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         if let Some(d) = dest {
             match (ret, sret) {
                 (Some(r), _) => {
-                    let r = if d.layout.size.bytes() <= 4 { self.to_ty(r, T::I32) } else { r };
+                    let r = if d.layout.size.bytes() <= 4 { self.convert(r, T::I32) } else { r };
                     self.store_val(V::Imm(r), d.addr, d.layout)?
                 }
                 (None, Some(t)) => self.memcopy(d.addr, t, d.layout.size.bytes()),
@@ -1738,7 +2012,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         self.un(U::Ctz, x, self.ty_of(x))
                     }
                 };
-                let r = self.to_ty(r, T::I32);
+                let r = self.convert(r, T::I32);
                 self.store_val(V::Imm(r), dest.addr, dest.layout)?;
             }
             "rotate_left" | "rotate_right" => {
@@ -1746,7 +2020,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let x = arg(self, 0)?;
                 let s = arg(self, 1)?;
                 let t = self.ty_of(x);
-                let s = self.to_ty(s, t);
+                let s = self.convert(s, t);
                 let r = if size >= 4 {
                     self.bin(if n == "rotate_left" { B::Rotl } else { B::Rotr }, x, s)
                 } else {
@@ -1794,6 +2068,72 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 };
                 let v = self.binop_vals(op, vals[0], vals[1])?;
                 self.store_val(v, dest.addr, dest.layout)?;
+            }
+            "saturating_add" | "saturating_sub" if vals[0].1.size.bytes() <= 8 => {
+                use mir::BinOp as M;
+                let size = vals[0].1.size.bytes();
+                let signed = matches!(vals[0].1.ty.kind(), ty::Int(_));
+                let (x, y) = (arg(self, 0)?, arg(self, 1)?);
+                let op = if n == "saturating_add" { M::AddWithOverflow } else { M::SubWithOverflow };
+                let (r, ov) = self.overflow(op, x, y, size, signed)?;
+                let t = self.ty_of(r);
+                let bits = size * 8;
+                let all = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let sat = if signed {
+                    // Overflow towards the sign of x: MIN if x < 0, else MAX.
+                    let xs = self.bin_k(B::ShrU, x, bits - 1);
+                    let xs = self.bin_k(B::And, xs, 1);
+                    let max = self.konst(t, all >> 1);
+                    let min = self.konst(t, (all >> 1) + 1);
+                    let neg = self.convert(xs, T::I32);
+                    self.select(neg, min, max)
+                } else if n == "saturating_add" {
+                    self.konst(t, all)
+                } else {
+                    self.konst(t, 0)
+                };
+                let r = self.select(ov, sat, r);
+                self.store_val(V::Imm(r), dest.addr, dest.layout)?;
+            }
+            "compare_bytes" | "raw_eq" => {
+                // A byte loop: the first difference decides.
+                let (a, b, len) = if n == "raw_eq" {
+                    let l = self.layout(tyarg(0))?;
+                    (arg(self, 0)?, arg(self, 1)?, self.konst(T::I32, l.size.bytes()))
+                } else {
+                    (arg(self, 0)?, arg(self, 1)?, arg(self, 2)?)
+                };
+                let i = self.local(T::I32);
+                let res = self.local(T::I32);
+                self.emit(Inst::Const { dst: i, value: 0 });
+                self.emit(Inst::Const { dst: res, value: 0 });
+                let head = self.block();
+                let body = self.block();
+                let differ = self.block();
+                let done = self.block();
+                self.term(Term::Jump(head));
+                self.cur = head;
+                let more = self.bin(B::LtU, i, len);
+                self.term(Term::Branch { cond: more, then: body, other: done });
+                self.cur = body;
+                let pa = self.bin(B::Add, a, i);
+                let pb = self.bin(B::Add, b, i);
+                let x = self.load(pa, 0, 1)?;
+                let y = self.load(pb, 0, 1)?;
+                let one = self.konst(T::I32, 1);
+                self.emit(Inst::Bin { op: B::Add, dst: i, a: i, b: one });
+                let ne = self.bin(B::Ne, x, y);
+                let next = head;
+                self.term(Term::Branch { cond: ne, then: differ, other: next });
+                self.cur = differ;
+                let lt = self.bin(B::LtU, x, y);
+                let m1 = self.konst(T::I32, u32::MAX as u64);
+                let r = self.select(lt, m1, one);
+                self.emit(Inst::Copy { dst: res, src: r });
+                self.term(Term::Jump(done));
+                self.cur = done;
+                let out = if n == "raw_eq" { self.un(U::Eqz, res, T::I32) } else { res };
+                self.store_val(V::Imm(out), dest.addr, dest.layout)?;
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let l = self.layout(tyarg(0))?;
@@ -1873,7 +2213,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let size = vals[1].1.size.bytes();
                 let old = self.load(p, 0, size)?;
                 let v = arg(self, 1)?;
-                let v = self.to_ty(v, self.ty_of(old));
+                let v = self.convert(v, self.ty_of(old));
                 let new = match n {
                     "atomic_xchg" => v,
                     "atomic_xadd" => self.bin(B::Add, old, v),

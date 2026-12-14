@@ -1,5 +1,6 @@
-# Built for wasm32 by tests/wasm.rs; the same program also runs natively
-# there, and the three results must agree.
+# Built by tests/backend.rs with the cell IR rustc backend (codegen/) for
+# the fluid-cell target; the same program also runs natively there, and
+# the results must agree.
 [package]
 name = "cellir-fixture"
 version = "0.1.0"
@@ -7,12 +8,11 @@ edition = "2024"
 license = "MPL-2.0"
 publish = false
 
-[lib]
-crate-type = ["cdylib"]
-path = "src/lib.rs"
+[[bin]]
+name = "cellir-fixture"
+path = "src/main.rs"
 
 [profile.release]
 panic = "abort"
-opt-level = 2
 
 [workspace]

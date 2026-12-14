@@ -728,6 +728,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result {
 
 fn ci() -> Result {
     status(cargo().current_dir(root()).args(["fmt", "--all", "--check"]), "cargo fmt --check")?;
+    // The rustc backend has its own pinned nightly: run its fmt and
+    // clippy through the rustup proxy in its directory.
+    for args in [&["fmt", "--check"][..], &["clippy", "--quiet", "--", "-D", "warnings"][..]] {
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(root().join("codegen")).args(args).env_remove("RUSTUP_TOOLCHAIN").env_remove("RUSTC");
+        status(&mut cmd, "codegen fmt/clippy")?;
+    }
     for (pkg, target, features) in [
         ("boot-abi", None, ""),
         ("substrate-core", None, ""),

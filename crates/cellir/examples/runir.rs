@@ -10,7 +10,11 @@ struct Print;
 
 impl Host for Print {
     fn call(&mut self, _: u32, name: &[u8], args: &[u64], _: &mut [u8]) -> Result<Option<u64>, Trap> {
-        println!("import {}{args:?}", String::from_utf8_lossy(name));
+        if name == b"put" {
+            print!("{}", args[0] as u8 as char);
+        } else {
+            println!("import {}{args:?}", String::from_utf8_lossy(name));
+        }
         Ok(Some(0))
     }
 }

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 #![no_std]
+#![no_main]
 
 mod prog;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
+    loop {}
 }
 
-#[link(wasm_import_module = "test")]
+// Undefined here, so the IR linker makes it an import named `put`.
 unsafe extern "C" {
     fn put(b: u32);
 }
