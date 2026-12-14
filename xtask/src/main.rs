@@ -1322,6 +1322,34 @@ fn fused_test() -> Result {
 /// memory, into the host's data and into other cells; each store must
 /// fault, roll back only the store cell, and leave the others working. Then the cost of
 /// the keys on the sandbox rung's storage path, in instructions.
+/// ERIM's rule for the sandbox host's binary: every `wrpkru` (0F 01 EF)
+/// in it, at any byte offset, is followed by a check of the value
+/// written, so a hijacked jump to it cannot set other rights. Opening:
+/// `test eax, eax; jz/jnz`. Closing: `mov ecx, eax; and ecx, 3; cmp ecx,
+/// 3; je/jne` (key 0, the host's, stays shut). Returns how many there are.
+fn checked_gates(b: &Build) -> Result<usize> {
+    let host = read(&b.target_dir.join("user").join(KERNEL_TARGET).join(b.profile()).join("sandbox"))?;
+    let open = |t: &[u8]| t.len() >= 3 && t[..2] == [0x85, 0xc0] && matches!(t[2], 0x74 | 0x75);
+    let close = |t: &[u8]| {
+        t.len() >= 9 && t[..8] == [0x89, 0xc1, 0x83, 0xe1, 0x03, 0x83, 0xf9, 0x03] && matches!(t[8], 0x74 | 0x75)
+    };
+    let mut n = 0;
+    for (i, w) in host.windows(3).enumerate() {
+        if w == [0x0f, 0x01, 0xef] {
+            let tail = &host[i + 3..];
+            if !open(tail) && !close(tail) {
+                return Err(format!("memory-key test: a wrpkru at offset {i:#x} of the sandbox host is not checked"));
+            }
+            n += 1;
+        }
+    }
+    if n < 4 {
+        return Err(format!("memory-key test: only {n} wrpkru in the sandbox host; its gates are missing"));
+    }
+    eprintln!("xtask: memory-key test: all {n} wrpkru in the sandbox host are followed by a check of the value");
+    Ok(n)
+}
+
 fn keys_test() -> Result {
     eprintln!("xtask: memory-key test: a planted compiler bug stores outside the cell");
     let image = root().join("target").join("keys-test.img");
@@ -1330,6 +1358,7 @@ fn keys_test() -> Result {
     b.policy = false;
     b.sandbox = sandbox;
     let esp = build(&b)?;
+    checked_gates(&b)?;
     PKU.store(true, Ordering::Relaxed);
     ICOUNT.store(true, Ordering::Relaxed);
     disk::create(&image, &[("readme.txt", WELCOME)])?;

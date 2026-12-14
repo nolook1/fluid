@@ -11,6 +11,7 @@ name = "cellir"
 version = "0.1.0"
 dependencies = [
  "rt",
+ "sandbox-core",
 ]
 
 [[package]]
@@ -39,6 +40,7 @@ dependencies = [
  "boot-abi",
  "cellir",
  "rt",
+ "sandbox-core",
  "substrate-core",
  "supervisor-core",
 ]

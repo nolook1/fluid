@@ -225,6 +225,7 @@ pub fn start(
     let mut exits = [0u32; sb::MAX_INSTANCES as usize];
     let mut ir_hash = [[0u8; 32]; sb::MAX_INSTANCES as usize];
     let mut code_hash = [[0u8; 32]; sb::MAX_INSTANCES as usize];
+    let mut scanned = 0;
     for (k, (member, man)) in members.iter().zip(manifests).enumerate() {
         let k64 = k as u64;
         // The memory-key rung: this cell's pages and its thread's stack get
@@ -295,6 +296,19 @@ pub fn start(
         ir_hash[k] = cellir::sha256::sha256(member.image);
         let compiled = crate::codecache::get(member.name, &ir_hash[k], &module, &links[..nlinks], lowering, s);
         exits[k] = compiled.exit;
+        // No instruction that changes key rights or enters the substrate,
+        // at any byte offset (ERIM's inspection): a hijacked cell finds
+        // none in its own code, only the host's gated ones.
+        if let Some((at, what)) = sandbox_core::scan(&compiled.code) {
+            let around = &compiled.code[at.saturating_sub(8)..(at + 8).min(compiled.code.len())];
+            rt::println!(
+                "supervisor: refused {}: its compiled code holds `{}` at offset {at:#x} ({around:02x?})",
+                member.name,
+                what.name()
+            );
+            return Err("compiled code holds a forbidden instruction");
+        }
+        scanned += compiled.code.len();
         code_hash[k] = cellir::sha256::sha256(&compiled.code);
         for (i, chunk) in compiled.code.chunks(PAGE as usize).enumerate() {
             let f = s.take();
@@ -487,6 +501,10 @@ pub fn start(
             compiled.code.len().div_ceil(1024)
         );
     }
+    rt::println!(
+        "supervisor: scanned {} KiB of compiled cell code: no wrpkru, xrstor, syscall or wrfsbase at any byte offset",
+        scanned.div_ceil(1024)
+    );
     for (k, &t) in threads.iter().enumerate().take(members.len()) {
         if !active.get(k).copied().unwrap_or(false) {
             // Dormant (placed elsewhere): nothing may call into it directly.

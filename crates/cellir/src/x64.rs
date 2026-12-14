@@ -239,9 +239,23 @@ enum Target {
 struct Asm {
     b: Vec<u8>,
     fixups: Vec<(usize, Target)>,
+    /// `nop`s to put at each pad point (see [`compile_with`]), and where
+    /// each pad point ended up.
+    pads: Vec<u32>,
+    points: Vec<usize>,
 }
 
 impl Asm {
+    /// A place where padding may go: before each function, each block and
+    /// the trap stubs. Emits its `nop`s and records where it is.
+    fn pad_point(&mut self) {
+        let n = self.pads.get(self.points.len()).copied().unwrap_or(0);
+        for _ in 0..n {
+            self.byte(0x90);
+        }
+        self.points.push(self.b.len());
+    }
+
     fn byte(&mut self, v: u8) {
         self.b.push(v)
     }
@@ -420,9 +434,44 @@ pub fn compile_fused(m: &Module, links: &[Link]) -> Compiled {
 }
 
 /// [`compile_fused`] with explicit options.
+///
+/// The code never contains, at any byte offset, an instruction that
+/// changes protection-key rights or enters the substrate
+/// ([`sandbox_core::scan`]): such bytes turn up inside jump displacements
+/// now and then (`jmp` with a displacement of 0x50f holds `0f 05`,
+/// `syscall`). When the scan finds one, the compiler moves the code
+/// around it by padding the pad point (function or block start) after or
+/// before the one holding it with a `nop`, which changes the displacement,
+/// and compiles again. Deterministic: the same module and options give
+/// the same code. If padding cannot get rid of a sequence (an immediate
+/// holding one, for example, which no cell has hit yet), the code is
+/// returned with it, and the supervisor's own scan refuses it.
 pub fn compile_with(m: &Module, links: &[Link], opts: &Options) -> Compiled {
+    let mut pads = Vec::new();
+    let mut attempt = 0;
+    loop {
+        let (c, points) = compile_padded(m, links, opts, &pads);
+        let Some((at, _)) = sandbox_core::scan(&c.code) else { return c };
+        if attempt == MAX_PAD_ATTEMPTS {
+            return c;
+        }
+        // Shift the code holding the sequence against what its
+        // displacement points to: pad the next point on even attempts
+        // (for forward jumps), this one on odd ones (backward).
+        let p = points.iter().rposition(|&o| o <= at).unwrap_or(0);
+        let p = if attempt % 2 == 0 { p + 1 } else { p }.min(points.len() - 1);
+        pads.resize(points.len(), 0);
+        pads[p] += 1;
+        attempt += 1;
+    }
+}
+
+/// How often [`compile_with`] pads and compiles again before giving up.
+const MAX_PAD_ATTEMPTS: u32 = 64;
+
+fn compile_padded(m: &Module, links: &[Link], opts: &Options, pads: &[u32]) -> (Compiled, Vec<usize>) {
     let canon = canonical(m);
-    let mut a = Asm { b: Vec::new(), fixups: Vec::new() };
+    let mut a = Asm { b: Vec::new(), fixups: Vec::new(), pads: pads.to_vec(), points: Vec::new() };
     let exit = trampoline(&mut a);
     let mut funcs = Vec::new();
     let mut sigs = Vec::new();
@@ -442,10 +491,12 @@ pub fn compile_with(m: &Module, links: &[Link], opts: &Options) -> Compiled {
         }
     }
     for f in &m.funcs {
+        a.pad_point();
         funcs.push(a.b.len() as u32);
         sigs.push(canon[f.sig as usize]);
         function(&mut a, m, &canon, f, opts);
     }
+    a.pad_point();
     // Trap stubs: eax = code, then the trampoline's exit path.
     let mut traps = [0usize; 8];
     for (c, t) in traps.iter_mut().enumerate().skip(1) {
@@ -464,7 +515,7 @@ pub fn compile_with(m: &Module, links: &[Link], opts: &Options) -> Compiled {
         let rel = to as i64 - (at as i64 + 4);
         a.b[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
-    Compiled { code: a.b, funcs, sigs, exit: exit as u32 }
+    (Compiled { code: a.b, funcs, sigs, exit: exit as u32 }, a.points)
 }
 
 /// Emits the entry trampoline; returns the offset of its exit path.
@@ -988,6 +1039,7 @@ fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, opts: &Options) {
     let start = a.fixups.len();
     let mut blocks = vec![0usize; f.blocks.len()];
     for (i, b) in f.blocks.iter().enumerate() {
+        a.pad_point();
         blocks[i] = a.b.len();
         let next = i as u32 + 1;
         // A comparison (or `eqz`) whose result only decides this block's

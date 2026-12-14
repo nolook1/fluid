@@ -102,10 +102,52 @@ static KEYS: AtomicBool = AtomicBool::new(false);
 /// the import gate restores it. Host memory (key 0), so no cell reaches it.
 static mut CURRENT: [u32; sandbox::MAX_INSTANCES as usize] = [0; sandbox::MAX_INSTANCES as usize];
 
-fn wrpkru(v: u32) {
+// Every `wrpkru` in the host is followed by a check of the value it
+// wrote (ERIM's gates): compiled cell code holds no `wrpkru` of its own
+// (`sandbox_core::scan`), so code whose control flow was hijacked can
+// only jump to one of these, and the check stops it (`ud2`, a fault in
+// the host) unless the value is one the gate is meant to write. Opening
+// writes 0 and nothing else; closing must leave the host's key 0 shut.
+
+/// Opens every key, for host code.
+fn open_keys() {
     // SAFETY: only called with keys on (CR4.PKE); PKRU only limits data
-    // accesses to user pages, and the caller picks what it allows.
-    unsafe { core::arch::asm!("wrpkru", in("eax") v, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
+    // accesses to user pages.
+    unsafe {
+        core::arch::asm!(
+            "xor eax, eax",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "wrpkru",
+            "test eax, eax",
+            "jz 2f",
+            "ud2",
+            "2:",
+            out("eax") _, out("ecx") _, out("edx") _,
+            options(nostack),
+        )
+    };
+}
+
+/// Sets the keys cell code runs with: `v` must shut key 0 (the host).
+fn close_keys(v: u32) {
+    // SAFETY: as above; the check after `wrpkru` faults on a value that
+    // leaves the host open, whoever jumped there.
+    unsafe {
+        core::arch::asm!(
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "wrpkru",
+            "mov ecx, eax",
+            "and ecx, 3",
+            "cmp ecx, 3",
+            "je 2f",
+            "ud2",
+            "2:",
+            inout("eax") v => _, out("ecx") _, out("edx") _,
+            options(nostack),
+        )
+    };
 }
 
 /// The keys instance `p`'s code may use on thread `t`: its own, those of
@@ -125,7 +167,8 @@ fn allowed(p: *mut Instance, t: u64) -> u32 {
 // The import gate for the memory-key rung: open every key (eax = ecx =
 // edx = 0), run the host's import handler, then restore the PKRU the
 // handler returns in the high half of rax (the running cell's), and
-// return its status. The arguments in rdx and rcx survive the wrpkru in
+// return its status. Each `wrpkru` is checked as in `open_keys` and
+// `close_keys`. The arguments in rdx and rcx survive the wrpkru in
 // r9 and r8; rbx is pushed only to keep the stack aligned.
 core::arch::global_asm!(
     ".global fluid_bridge_gate",
@@ -137,6 +180,8 @@ core::arch::global_asm!(
     "    xor ecx, ecx",
     "    xor edx, edx",
     "    wrpkru",
+    "    test eax, eax",
+    "    jnz 9f",
     "    mov rdx, r9",
     "    mov rcx, r8",
     "    call {inner}",
@@ -145,9 +190,14 @@ core::arch::global_asm!(
     "    xor ecx, ecx",
     "    xor edx, edx",
     "    wrpkru",
+    "    mov ecx, eax",
+    "    and ecx, 3",
+    "    cmp ecx, 3",
+    "    jne 9f",
     "    mov eax, r8d",
     "    pop rbx",
     "    ret",
+    "9:  ud2",
     inner = sym bridge_keyed,
 );
 
@@ -303,11 +353,11 @@ fn run(p: *mut Instance, off: u64, args: &[u64]) -> u32 {
         let outer = (*current)[t];
         (*current)[t] = pkru;
         if keys {
-            wrpkru(pkru);
+            close_keys(pkru);
         }
         let status = entry(ctx, args.as_ptr(), args.len() as u64, code + off);
         if keys {
-            wrpkru(0);
+            open_keys();
         }
         (*current)[t] = outer;
         status

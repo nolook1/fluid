@@ -303,13 +303,15 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// For the window size the sandbox host uses (112 slots) and any
+    /// first slot, count, window and slot: a symbolic size makes the
+    /// solver's multiplication too slow, as in `sandbox-core`.
     #[kani::proof]
     fn windows_confine() {
-        let window: (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let window: (u64, u64, u64) = (kani::any(), 112, kani::any());
         let (k, s): (u64, u64) = (kani::any(), kani::any());
-        // The call number holds a 16-bit window index; tables hold far
-        // fewer than 2^32 slots. (Bounds keep the solver's multiplier small.)
-        kani::assume(k < 1 << 16 && window.1 < 1 << 32);
+        // The call number holds a 16-bit window index.
+        kani::assume(k < 1 << 16);
         if let Some(r) = thread_window_slot(window, k, s) {
             let (first, size, count) = window;
             assert!(k < count && s >= 1 && s < size);
