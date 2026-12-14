@@ -103,22 +103,11 @@ fn ir_image(name: &str) -> Option<&'static [u8]> {
 
 /// Window in init's own space used to fill a cell's pages.
 pub(crate) const SCRATCH: u64 = 0x3000_0000;
-const STACK_PAGES: u64 = 16;
 const STACK_TOP: u64 = 0x0000_7000_0000_0000;
-const TABLE_PAGES: u64 = 4;
-/// Most pages a manifest's `memory=` may ask for.
-const MAX_MEMORY: u64 = 512;
-/// Most extra slots a manifest's `slots=` may ask for.
-const MAX_SLOTS: u64 = 1024;
-
-/// Table pages for a cell: room for two slots per page of `memory=`
-/// (a cell makes frames from it and may map each twice), and the extra
-/// slots it asks for with `slots=` (a compositor receives every page of
-/// its clients' surfaces).
-fn table_pages(m: &Manifest) -> u64 {
-    TABLE_PAGES + (2 * m.memory + m.slots).div_ceil(48)
-}
-const SPACE_PAGES: u64 = 24;
+// Manifests and the memory a cell gets: pure, tested and proved there.
+pub(crate) use supervisor_core::{IRQ_MSI, Manifest, parse};
+use supervisor_core::{SPACE_PAGES, STACK_PAGES, table_pages};
+const _: () = assert!(supervisor_core::HEAP_MAX == abi::HEAP_MAX);
 pub(crate) const CELL_PRIORITY: u64 = 10;
 pub(crate) const PAGE: u64 = 4096;
 
@@ -126,104 +115,6 @@ pub(crate) const R: u8 = 1;
 pub(crate) const W: u8 = 2;
 pub(crate) const X: u8 = 4;
 const GRANT: u8 = 8;
-
-/// `irq=msi` in a manifest.
-pub(crate) const IRQ_MSI: u64 = u64::MAX;
-
-/// A parsed manifest.
-#[derive(Default)]
-pub(crate) struct Manifest<'a> {
-    pub name: &'a str,
-    pub provides: Option<&'a str>,
-    pub uses: &'a str,
-    pub ports: Option<(u64, u64)>,
-    /// An ISA line, or [`IRQ_MSI`] (`irq=msi`: a message-signalled
-    /// interrupt the driver programs into its device).
-    pub irq: Option<u64>,
-    pub pci: Option<(u32, u32, u32)>,
-    pub heap: u64,
-    pub checkpoint: bool,
-    /// It holds secrets: it never shares an address space.
-    pub secrets: bool,
-    /// It is the placement policy: it gets the board.
-    pub placement: bool,
-    /// `start=demand`: registered at boot, started only when a launcher
-    /// asks (Phase 10, on-demand services).
-    pub demand: bool,
-    /// `launcher=yes`: may ask the supervisor to start `start=demand` cells.
-    pub launcher: bool,
-    /// `notify=yes`: gets a notification at `IRQ_NOTE` without an
-    /// interrupt (to sleep on, e.g. for window events).
-    pub notify: bool,
-    /// `outbox=yes`: gets an outbox page that outlives its restarts, so
-    /// that it can replay irreversible requests (`rt::outbox`). Needs
-    /// `provides=`.
-    pub outbox: bool,
-    /// Pages of untyped memory it gets for its own objects (`memory=`),
-    /// with its own table to make them in.
-    pub memory: u64,
-    /// Extra capability slots (`slots=`), for frames it is handed.
-    pub slots: u64,
-    /// The service its page faults go to (`pager=`), instead of the
-    /// supervisor.
-    pub pager: Option<&'a str>,
-}
-
-fn number(s: &str) -> Result<u64, &'static str> {
-    let r = match s.strip_prefix("0x") {
-        Some(hex) => u64::from_str_radix(hex, 16),
-        None => s.parse(),
-    };
-    r.map_err(|_| "bad number in manifest")
-}
-
-pub(crate) fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
-    let mut m = Manifest::default();
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
-        match k {
-            "name" => m.name = v,
-            "provides" => m.provides = Some(v),
-            "uses" => m.uses = v,
-            "ports" => {
-                let (first, count) = v.split_once('+').ok_or("ports= wants first+count")?;
-                m.ports = Some((number(first)?, number(count)?));
-            }
-            "irq" if v == "msi" => m.irq = Some(IRQ_MSI),
-            "irq" => m.irq = Some(number(v.strip_prefix("isa:").ok_or("irq= supports isa:N or msi")?)?),
-            "pci" => {
-                // `vendor:device`, or `vendor:device#n` for the n-th such
-                // function (two virtio input devices share an id).
-                let (id, nth) = match v.split_once('#') {
-                    Some((id, n)) => (id, number(n)? as u32),
-                    None => (v, 0),
-                };
-                let (ven, dev) = id.split_once(':').ok_or("pci= wants vendor:device")?;
-                let hex = |s| u32::from_str_radix(s, 16).map_err(|_| "bad pci id");
-                m.pci = Some((hex(ven)?, hex(dev)?, nth));
-            }
-            "heap" => m.heap = number(v)?,
-            "checkpoint" => m.checkpoint = v == "yes",
-            "secrets" => m.secrets = v == "yes",
-            "placement" => m.placement = v == "yes",
-            "start" => m.demand = v == "demand",
-            "launcher" => m.launcher = v == "yes",
-            "notify" => m.notify = v == "yes",
-            "outbox" => m.outbox = v == "yes",
-            "memory" => m.memory = number(v)?,
-            "slots" => m.slots = number(v)?,
-            "pager" => m.pager = Some(v),
-            _ => return Err("unknown manifest key"),
-        }
-    }
-    if m.name.is_empty() || m.heap > abi::HEAP_MAX {
-        return Err("manifest needs a name and at most HEAP_MAX heap pages");
-    }
-    if m.memory > MAX_MEMORY || m.slots > MAX_SLOTS {
-        return Err("manifest asks for more memory= than a cell may have");
-    }
-    Ok(m)
-}
 
 fn manifest<'a>(elf: &Elf<'a>) -> Result<&'a str, &'static str> {
     const PT_NOTE: u32 = 4;
@@ -676,8 +567,6 @@ pub(crate) fn grant(
         if svc.outbox != 0 && base == 0 {
             sys::derive(svc.outbox, table, abi::OUTBOX, R | W, 0).map_err(e)?;
         }
-    } else if m.outbox {
-        return Err("outbox=yes needs provides=");
     }
     sys::derive(fault_ep, table, base + abi::SUPERVISOR, W, id).map_err(e)?;
     for (i, want) in m.uses.split(',').filter(|u| !u.is_empty()).enumerate() {
@@ -758,10 +647,6 @@ fn register_service(
 pub(crate) const CHECKPOINT_BASE: u64 = 0x1_0000_0000;
 pub(crate) const CHECKPOINT_WINDOW: u64 = 0x100_0000;
 
-/// Pages a cell's grants may take besides what [`cell_pages`] counts
-/// (configuration-space copy, I/O space, notifications), with room to spare.
-const GRANT_PAGES: u64 = 16;
-
 /// Pages of memory cell `image`'s objects are carved from: exactly what
 /// `start` retypes from it (Phase 10; it was a fixed 768 KiB, of which
 /// cells used about a third).
@@ -772,9 +657,7 @@ fn cell_pages(image: &'static [u8], m: &Manifest) -> Result<u64, &'static str> {
         let n = page_range(seg.vaddr, seg.vaddr + seg.mem_size).count() as u64;
         if seg.writable() { data += n } else { code += n }
     }
-    let writable = data + STACK_PAGES + m.heap;
-    let shadows = if m.checkpoint { writable } else { 0 };
-    Ok(table_pages(m) + SPACE_PAGES + 1 + code + writable + 1 + shadows + m.memory + GRANT_PAGES)
+    Ok(supervisor_core::cell_pages(m, code, data))
 }
 /// Restarts after which a cell is left stopped.
 const MAX_RESTARTS: u32 = 1000;
@@ -1142,32 +1025,23 @@ impl Supervisor {
             };
             let find = |n: &str| self.members.get().iter().position(|m| m.name == n);
             let why = match (find(client), find(server)) {
-                (Some(c), Some(s)) if !active[c] || !active[s] => Err("both must start in the sandbox"),
                 (Some(c), Some(s)) => {
                     let man = |k: usize| manifests[self.members.get()[k].id as usize - 1].as_ref();
-                    let (mc, ms) = (man(c), man(s));
-                    let provides = ms.and_then(|m| m.provides).unwrap_or("");
-                    let users = manifests
-                        .iter()
-                        .flatten()
-                        .filter(|m| m.uses.split(',').any(|u| u.trim_end_matches('?') == provides))
-                        .count();
-                    if [client, server].iter().any(|n| trust_of(n) != placement::trust::FIRST_PARTY) {
-                        Err("only first-party cells fuse")
-                    } else if mc.is_none_or(|m| m.secrets || !m.checkpoint)
-                        || ms.is_none_or(|m| m.secrets || !m.checkpoint)
-                    {
-                        Err("both must keep checkpoints and hold no secrets")
-                    } else if provides.is_empty()
-                        || !mc.is_some_and(|m| m.uses.split(',').any(|u| u.trim_end_matches('?') == provides))
-                    {
-                        Err("the client does not use the server")
-                    } else if users != 1 {
-                        Err("the server has other clients")
-                    } else if self.members.get()[s].fused_into.is_some() {
-                        Err("the server is already fused")
-                    } else {
-                        Ok((c, s))
+                    match (man(c), man(s)) {
+                        (Some(mc), Some(ms)) => {
+                            let provides = ms.provides.unwrap_or("");
+                            let first = |n: &str| trust_of(n) == placement::trust::FIRST_PARTY;
+                            supervisor_core::may_fuse(&supervisor_core::FusePair {
+                                client: mc,
+                                server: ms,
+                                first_party: (first(client), first(server)),
+                                active: (active[c], active[s]),
+                                users: manifests.iter().flatten().filter(|m| m.uses(provides)).count(),
+                                server_fused: self.members.get()[s].fused_into.is_some(),
+                            })
+                            .map(|()| (c, s))
+                        }
+                        _ => Err("both must be IR cells placed in the sandbox"),
                     }
                 }
                 _ => Err("both must be IR cells placed in the sandbox"),
@@ -1668,30 +1542,32 @@ impl Supervisor {
     }
 
     fn check_move(&self, i: usize, to: u64) -> Result<(), u64> {
+        use supervisor_core::Refusal;
         let cell = self.cells.get(i).and_then(|c| c.as_ref()).ok_or(placement::refused::INVALID)?;
-        if self.moving.is_some() || cell.rung == to || self.mover == 0 {
+        let busy = self.moving.is_some() || cell.rung == to || self.mover == 0;
+        if busy {
             return Err(placement::refused::BUSY);
         }
+        // The invariants first (trust, secrets), whoever asked.
         placement::allowed(&board().cells[i], to)?;
-        // A fused group stays together where it is (fused calls bypass the
-        // host, so neither half can leave while the other calls it).
-        if let Some(k) = cell.k
-            && (self.members.get()[k].fused_into.is_some() || self.fused_into(k).next().is_some())
-        {
-            return Err(placement::refused::BUSY);
-        }
-        // Only cells that could move in can move at all: a driver started
-        // in the sandbox keeps its interrupt and ports there.
-        if board().cells[i].has_ir == 0 {
-            return Err(placement::refused::NO_IR);
-        }
-        if to == rung::SANDBOX && (cell.k.is_none() || self.host.is_none()) {
-            return Err(placement::refused::NO_IR);
-        }
-        if cell.endpoint == 0 {
-            return Err(placement::refused::INVALID);
-        }
-        Ok(())
+        let fused =
+            cell.k.is_some_and(|k| self.members.get()[k].fused_into.is_some() || self.fused_into(k).next().is_some());
+        supervisor_core::may_move(&supervisor_core::MoveFacts {
+            busy,
+            same_rung: cell.rung == to,
+            fused,
+            // Only cells that could move in can move at all: a driver
+            // started in the sandbox keeps its interrupt and ports there.
+            has_ir: board().cells[i].has_ir != 0,
+            to_sandbox: to == rung::SANDBOX,
+            sandbox_ready: cell.k.is_some() && self.host.is_some(),
+            endpoint: cell.endpoint != 0,
+        })
+        .map_err(|r| match r {
+            Refusal::Busy => placement::refused::BUSY,
+            Refusal::NoIr => placement::refused::NO_IR,
+            Refusal::Invalid => placement::refused::INVALID,
+        })
     }
 
     /// Starts moving cell `i`: asks it (through the mover) to save its

@@ -21,7 +21,8 @@
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
-//! * `verify`             run the Kani model checks in `substrate-core`
+//! * `verify`             run the Kani model checks in `substrate-core`,
+//!   `sandbox-core`, `supervisor-core` and `ecs`
 //! * `ci`                 everything CI runs: fmt, clippy, size, test, gdb
 //!   check, repro (Kani runs as a separate CI job)
 //!
@@ -1862,6 +1863,8 @@ fn test() -> Result {
             "--package",
             "sandbox-core",
             "--package",
+            "supervisor-core",
+            "--package",
             "ecs",
         ]),
         "host tests",
@@ -1989,6 +1992,7 @@ fn ci() -> Result {
         ("boot-abi", None, ""),
         ("substrate-core", None, ""),
         ("sandbox-core", None, ""),
+        ("supervisor-core", None, ""),
         ("ecs", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
@@ -2059,7 +2063,7 @@ fn size() -> Result {
 fn verify() -> Result {
     // The substrate's data structures, the sandbox host's rules, and the
     // ECS batch plan.
-    for c in ["substrate-core", "sandbox-core", "ecs"] {
+    for c in ["substrate-core", "sandbox-core", "supervisor-core", "ecs"] {
         status(cargo().current_dir(root().join("crates").join(c)).arg("kani"), &format!("cargo kani ({c})"))?;
     }
     Ok(())

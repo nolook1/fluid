@@ -40,6 +40,7 @@ dependencies = [
  "cellir",
  "rt",
  "substrate-core",
+ "supervisor-core",
 ]
 
 [[package]]
@@ -82,6 +83,10 @@ dependencies = [
 
 [[package]]
 name = "substrate-core"
+version = "0.1.0"
+
+[[package]]
+name = "supervisor-core"
 version = "0.1.0"
 
 [[package]]
