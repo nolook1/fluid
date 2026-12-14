@@ -5,22 +5,10 @@
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
 use cellir::interp::{Host, Instance};
-use cellir::x64::{Ctx, compile, trap_of};
 use cellir::*;
 
-/// Anonymous memory with the given protection, by raw system call.
-fn mmap(len: usize, prot: u64) -> *mut u8 {
-    let ret: i64;
-    // SAFETY: mmap with a null hint, anonymous and private, has no
-    // preconditions; the result is checked below.
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") 9i64 => ret, in("rdi") 0u64, in("rsi") len,
-            in("rdx") prot, in("r10") 0x22u64, in("r8") -1i64, in("r9") 0u64,
-            lateout("rcx") _, lateout("r11") _);
-    }
-    assert!(ret > 0, "mmap failed: {ret}");
-    ret as *mut u8
-}
+mod common;
+use common::Outcome;
 
 /// The deterministic import both sides use: `test.mix(a: i64, b: i32) -> i64`.
 /// It also flips byte 0 of memory, so both must pass the same memory.
@@ -42,37 +30,6 @@ impl Host for Mix {
     }
 }
 
-#[repr(C)]
-struct Native {
-    ctx: Ctx,
-    mem: Vec<u8>,
-}
-
-extern "sysv64" fn host(ctx: *mut Ctx, _import: u32, args: *const u64, n: u32) -> u32 {
-    // SAFETY: ctx is the first field of the Native that `run` passed in,
-    // and the compiled stub passes `n` arguments at `args`.
-    let (native, args) = unsafe { (&mut *(ctx as *mut Native), core::slice::from_raw_parts(args, n as usize)) };
-    let size = native.ctx.mem_size as usize;
-    match mix(args, &mut native.mem[..size]) {
-        Ok(v) => {
-            native.ctx.result = v.unwrap_or(0);
-            0
-        }
-        Err(Trap::Host(c)) => {
-            native.ctx.result = c as u64;
-            x64::code::HOST
-        }
-        Err(_) => unreachable!(),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct Outcome {
-    result: Result<Option<u64>, Trap>,
-    mem: Vec<u8>,
-    globals: Vec<u64>,
-}
-
 fn interpret(m: &Module, f: FuncId, args: &[u64]) -> Option<Outcome> {
     let mut inst = Instance::new(m).expect("valid");
     let mut fuel = 10_000_000;
@@ -83,51 +40,13 @@ fn interpret(m: &Module, f: FuncId, args: &[u64]) -> Option<Outcome> {
     Some(Outcome { result, mem: inst.mem, globals: inst.globals })
 }
 
-fn native(m: &Module, f: FuncId, args: &[u64]) -> Outcome {
-    let c = compile(m);
-    let code = mmap(c.code.len().max(1), 7);
-    // SAFETY: `code` is a fresh mapping at least that long.
-    unsafe { core::ptr::copy_nonoverlapping(c.code.as_ptr(), code, c.code.len()) };
-    let mut n = Native { ctx: Ctx::default(), mem: vec![0; (m.mem_max as u64 * PAGE) as usize] };
-    for d in &m.data {
-        n.mem[d.offset as usize..][..d.bytes.len()].copy_from_slice(&d.bytes);
-    }
-    let mut globals: Vec<u64> = m.globals.iter().map(|g| g.init).collect();
-    let table = c.table(m, code as u64);
-    let probe = 0u8;
-    n.ctx = Ctx {
-        mem_base: n.mem.as_mut_ptr() as u64,
-        mem_size: m.mem_min as u64 * PAGE,
-        globals: globals.as_mut_ptr() as u64,
-        table: table.as_ptr() as u64,
-        host: host as *const () as u64,
-        stack_limit: (&probe as *const u8 as u64) - (6 << 20),
-        mem_max_pages: m.mem_max as u64,
-        ..Ctx::default()
-    };
-    type Entry = extern "sysv64" fn(*mut Ctx, *const u64, u64, u64) -> u32;
-    // SAFETY: offset 0 of the compiled code is the entry trampoline with
-    // this signature, and the context points at live memory, globals and
-    // table for the whole call.
-    let entry: Entry = unsafe { core::mem::transmute(code) };
-    let status = entry(&mut n.ctx, args.as_ptr(), args.len() as u64, code as u64 + c.funcs[f as usize] as u64);
-    let result = match trap_of(status, n.ctx.result) {
-        Some(t) => Err(t),
-        None => Ok(m.sig_of(f).unwrap().result.map(|_| n.ctx.result)),
-    };
-    let size = n.ctx.mem_size as usize;
-    n.mem.truncate(size);
-    Outcome { result, mem: n.mem, globals }
-}
-
 /// Runs both and requires the same outcome. Big native stack so the
 /// recursion test reaches the depth limit, not the stack limit.
 fn agree(m: &Module, f: FuncId, args: &[u64]) -> Result<Option<u64>, Trap> {
     validate(m).expect("valid");
     let Some(want) = interpret(m, f, args) else { return Err(Trap::Fuel) };
     let (m2, args2) = (m.clone(), args.to_vec());
-    let got =
-        std::thread::Builder::new().stack_size(8 << 20).spawn(move || native(&m2, f, &args2)).unwrap().join().unwrap();
+    let got = common::on_big_stack(move || common::run(&m2, f, &args2, &mut Mix));
     assert_eq!(got.result, want.result, "result of f{f}{args:?} in {m:#?}");
     assert!(got.mem == want.mem, "memory differs");
     assert_eq!(got.globals, want.globals, "globals differ");

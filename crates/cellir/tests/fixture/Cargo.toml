@@ -1,0 +1,18 @@
+# Built for wasm32 by tests/wasm.rs; the same program also runs natively
+# there, and the three results must agree.
+[package]
+name = "cellir-fixture"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[workspace]

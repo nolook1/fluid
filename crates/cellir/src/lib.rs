@@ -24,6 +24,7 @@ pub mod decode;
 pub mod encode;
 pub mod interp;
 pub mod validate;
+pub mod wasm;
 pub mod x64;
 
 pub use decode::decode;

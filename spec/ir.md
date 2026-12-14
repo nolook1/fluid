@@ -2,7 +2,8 @@
 
 Status: **Phase 4, in progress.** The format, validator, reference
 interpreter and the x86-64 compiler are implemented in `crates/cellir`;
-the frontend and the sandbox rung are not yet.
+the Wasm frontend translates real rustc output; the sandbox rung is not
+built yet.
 
 ## 1. Purpose
 
@@ -150,7 +151,24 @@ off-by-one bounds check, a wrong shift, sign- or zero-extension swapped,
 `clz` of zero, the select condition inverted, raw instead of canonical
 signatures, the memmove direction, the growth limit) are all caught.
 
-## 7. Binary format
+## 7. Frontend: Rust through WebAssembly
+
+Cells are built with stable rustc for `wasm32-unknown-unknown`, and
+`cellir::wasm::translate` turns the module into IR (pending Sebastian's
+choice between this route and a custom rustc backend; see the design
+doc's Phase 4). Each position of Wasm's operand stack becomes an IR local
+per type; `block`, `loop` and `if` become basic blocks; a branch copies
+its operands to the positions its label expects. Floating point, SIMD,
+reference values, imported memories, tables or globals, passive segments
+and start functions are rejected. Everything accepted is validated again
+as IR, so a translator bug can make a module wrong but not unsafe.
+
+`tests/wasm.rs` builds a fixture program (sorting, trait objects,
+128-bit arithmetic, recursion, `core::fmt`, a panic) for wasm32,
+translates it, and runs it in the interpreter and as compiled code; both
+must match the same source compiled natively, output bytes included.
+
+## 8. Binary format
 
 Magic `00 66 69 72` (`\0fir`), version byte `01`, then, each as a count
 followed by its items: signatures, imports, globals, the memory limits
@@ -161,7 +179,7 @@ follow the order of §3 (see `encode.rs`). The decoder checks every count
 against the bytes left before allocating, rejects trailing bytes, and
 never panics; it checks form only, and validation checks meaning.
 
-## 8. Prior art
+## 9. Prior art
 
 The model is close to WebAssembly's (one bounds-checked linear memory,
 typed signatures, checked indirect calls, 64 KiB pages) on purpose, so
