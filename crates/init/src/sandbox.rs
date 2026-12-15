@@ -495,8 +495,18 @@ pub fn start(
         // other cells' code in direct calls.
         sys::thread_window(thread, sb::SLOT_BASE, sb::WINDOW, sb::MAX_INSTANCES).map_err(e)?;
         threads[k] = thread;
+        let (mut accesses, mut covered) = (0, 0);
+        if lowering.options.optimise {
+            for f in &module.funcs {
+                let insts = f.blocks.iter().flat_map(|b| &b.insts);
+                accesses +=
+                    insts.filter(|i| matches!(i, cellir::Inst::Load { .. } | cellir::Inst::Store { .. })).count();
+                covered += cellir::bounds::redundant(f).iter().flatten().filter(|x| **x).count();
+            }
+        }
         rt::println!(
-            "supervisor: {} has {} KiB of code in the sandbox",
+            "supervisor: {} has {} KiB of code in the sandbox; {covered} of {accesses} bounds checks left out \
+             (covered by earlier ones)",
             member.name,
             compiled.code.len().div_ceil(1024)
         );

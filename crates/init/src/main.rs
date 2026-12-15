@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod checkpoint;
 mod codecache;
+mod diskcache;
 mod heap;
 mod lowering;
 mod sandbox;

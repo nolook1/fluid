@@ -6,14 +6,14 @@
 
 use cells::Shared;
 use interfaces::{
-    Bench, BenchClient, Compositor, CompositorClient, Console, ConsoleClient, Display, DisplayClient, FS_DATA,
-    FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net, NetClient, Pressure, PressureClient, Store, StoreClient,
-    pager,
+    Audio, AudioClient, Bench, BenchClient, Compositor, CompositorClient, Console, ConsoleClient, Display,
+    DisplayClient, FS_DATA, FS_MAX_DATA, FS_NAME, Fs, FsClient, Kv, KvClient, Net, NetClient, Pressure, PressureClient,
+    Store, StoreClient, pager,
 };
 use rt::cell::{HEAP_FRAMES, USES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?,pressure?,store?\nheap=3\n");
+rt::manifest!(b"name=shell\nuses=console,fs,net?,display?,kv?,bench?,pressure?,store?,audio?\nheap=3\nlauncher=yes\n");
 rt::cell_main!(main);
 
 struct Shell {
@@ -41,6 +41,26 @@ impl Shell {
     fn outs(&mut self, parts: &[&[u8]]) {
         for p in parts {
             self.out(p);
+        }
+    }
+
+    /// Plays a tone through the sound cell, starting it first (it starts
+    /// on demand).
+    fn beep(&mut self, hz: u64, ms: u64) {
+        let name = u64::from_le_bytes(*b"audio\0\0\0");
+        match rt::sys::call(rt::cell::SUPERVISOR, rt::cell::LAUNCH, [name, 0, 0, 0]).map(|m| m.words[0]) {
+            Ok(0 | 1) => {}
+            _ => return self.out(b"beep: no sound device\n"),
+        }
+        match AudioClient::new(USES + 8).tone(hz, ms, 8000) {
+            Ok(frames) => {
+                self.out(b"beep: played ");
+                self.number(frames);
+                self.out(b" frames of a ");
+                self.number(hz);
+                self.out(b" Hz tone\n");
+            }
+            Err(_) => self.out(b"beep: the sound cell failed\n"),
         }
     }
 
@@ -312,6 +332,45 @@ impl Shell {
         self.out(b"bench check: 6 values; the compiled bit counting agrees with the loops\n");
     }
 
+    /// What frame handover could save on the file path: cycles per read
+    /// of one block's worth through fs and the block driver, against the
+    /// one copy of it that fs makes (from the block driver's frame into
+    /// the client's).
+    fn bench_fs(&mut self) {
+        const ROUNDS: u64 = 200;
+        let len = FS_MAX_DATA;
+        let nl = self.name(b"bench.tmp");
+        self.fs_buf.bytes()[FS_DATA as usize..].fill(0x5a);
+        if self.fs.write(nl, len).is_err() {
+            return self.out(b"bench fs: could not write the file\n");
+        }
+        let t0 = rt::sys::rdtsc();
+        for _ in 0..ROUNDS {
+            if self.fs.read(nl) != Ok(len) {
+                return self.out(b"bench fs: a read failed\n");
+            }
+        }
+        let read = (rt::sys::rdtsc() - t0) / ROUNDS;
+        let mut copy = [0u8; 4096];
+        let t0 = rt::sys::rdtsc();
+        for _ in 0..ROUNDS {
+            let from = core::hint::black_box(&self.fs_buf.bytes()[FS_DATA as usize..]);
+            copy[..from.len()].copy_from_slice(from);
+            core::hint::black_box(&mut copy);
+        }
+        let copied = (rt::sys::rdtsc() - t0) / ROUNDS;
+        let _ = self.fs.remove(nl);
+        self.out(b"bench fs: ");
+        self.number(read);
+        self.out(b" cycles per read of 3840 bytes through fs and the block driver; the copy fs makes takes ");
+        self.number(copied);
+        self.out(b" (");
+        self.number(copied * 1000 / read.max(1) / 10);
+        self.out(b".");
+        self.number(copied * 1000 / read.max(1) % 10);
+        self.out(b"%)\n");
+    }
+
     fn bench(&mut self, n: u64) {
         let mut b = BenchClient::new(USES + 5);
         match (b.remote(n), b.local(n)) {
@@ -427,7 +486,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, stress N, kvtest N, bench N|check|crash|crash-ping|outbox, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS], stress N, kvtest N, bench N|check|crash|crash-ping|outbox|fs, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -486,6 +545,14 @@ impl Shell {
             b"energy" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));
                 self.energy(n.clamp(1, 60_000));
+            }
+            b"beep" => {
+                let num = |s: &[u8], d: u64| match s.iter().take_while(|c| c.is_ascii_digit()).count() {
+                    0 => d,
+                    n => s[..n].iter().fold(0u64, |a, c| a * 10 + u64::from(c - b'0')),
+                };
+                let (hz, ms) = split(rest);
+                self.beep(num(hz, 440).clamp(20, 20_000), num(ms, 500).clamp(1, 5000));
             }
             b"mem" => {
                 let _ = rt::sys::call(rt::cell::SUPERVISOR, rt::cell::MEMINFO, [4, 0, 0, 0]);
@@ -559,6 +626,7 @@ impl Shell {
                 });
             }
             b"bench" if rest == b"check" => self.check(),
+            b"bench" if rest == b"fs" => self.bench_fs(),
             b"bench" if rest == b"outbox" => {
                 // Each request bumps ping's counter, then crashes the
                 // pinger; the replay must not bump it again.

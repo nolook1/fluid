@@ -7,6 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
+name = "audio"
+path = "src/bin/audio.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "console"
 path = "src/bin/console.rs"
 test = false
