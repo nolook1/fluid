@@ -6,6 +6,7 @@
 //! * ask the supervisor for system information without `sysinfo=yes`;
 //! * ask who another cell is, and to launch a cell;
 //! * inject a key press into the compositor, as if it were a keyboard;
+//! * draw on the screen outside its window (over another's title bar);
 //! * title its window as another app, to pass as it;
 //! * read the user's documents without the user picking them: guess
 //!   other apps' handles, list the documents, open one by path.
@@ -47,6 +48,8 @@ fn main() -> ! {
     // A key press, as a keyboard driver would send it ('q').
     let injected = win.compositor.input(1, 16, 1);
     report("key injection", injected.is_err());
+    // Paint a fake title bar straight onto the screen.
+    report("raw drawing", win.compositor.fill(100 | 100 << 16, 300 | 30 << 16, 0x00ff_ffff).is_err());
     // The user's documents, without the user choosing any.
     let mut docs = FilesClient::new(cell::USES + 1);
     match docs.attach(HEAP_FRAMES + 44) {

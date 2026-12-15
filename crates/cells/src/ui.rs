@@ -236,10 +236,12 @@ impl Surface {
     /// Draws `t` with its line box's top at `y`; returns the x after it.
     pub fn text(&mut self, f: &Face, x: i32, y: i32, t: &str, rgb: u32) -> i32 {
         let base = y + i32::from(f.ascent);
-        let mut pen = (x as u32) << 6;
+        // In 1/64 pixels, signed: text may start left of the surface.
+        let mut pen = x.saturating_mul(64);
         for c in t.chars() {
             let g = f.glyph(c);
-            let gx = ((pen + 32) >> 6) as i32 + i32::from(g.x);
+            let gx = (pen + 32) >> 6;
+            let gx = gx + i32::from(g.x);
             let gy = base + i32::from(g.y);
             if gx < self.clip.x + self.clip.w && gx + i32::from(g.w) > self.clip.x {
                 for row in 0..u32::from(g.h) {
@@ -248,9 +250,9 @@ impl Surface {
                     }
                 }
             }
-            pen = pen.wrapping_add(u32::from(g.adv));
+            pen = pen.saturating_add(i32::from(g.adv));
         }
-        ((pen + 32) >> 6) as i32
+        (pen + 32) >> 6
     }
 
     /// Draws `t` cut to `w` pixels, with an ellipsis if it was cut.
@@ -331,6 +333,12 @@ impl Button {
     }
     pub fn hit(&self, x: i32, y: i32) -> bool {
         self.r.has(x, y)
+    }
+    /// Whether a release at (`x`, `y`) clicks it: the press that started
+    /// at `press` must have started on it too, so dragging onto a button
+    /// does not press it.
+    pub fn clicked(&self, press: (i32, i32), x: i32, y: i32) -> bool {
+        self.hit(press.0, press.1) && self.hit(x, y)
     }
 }
 
@@ -624,7 +632,16 @@ impl<const N: usize> Editor<N> {
         let (mut n, mut found) = (0, None);
         wrap(self.face, t, w, |s, e| {
             if n == line {
-                found = Some(s + self.face.index_at(&t[s..e], x.max(0) as u32));
+                let mut at = s + self.face.index_at(&t[s..e], x.max(0) as u32);
+                // The end of a line that wraps is the start of the next
+                // one: stay on this line, before its last character.
+                if at == e && e > s && e < t.len() && t.as_bytes()[e] != b'\n' {
+                    at -= 1;
+                    while !t.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                }
+                found = Some(at);
                 return false;
             }
             n += 1;
@@ -663,7 +680,11 @@ impl<const N: usize> Editor<N> {
             }
             key::ENTER => self.text.insert('\n'),
             key::TAB => {
-                self.text.insert(' ') && self.text.insert(' ') && self.text.insert(' ') && self.text.insert(' ')
+                let mut changed = false;
+                for _ in 0..4 {
+                    changed |= self.text.insert(' ');
+                }
+                changed
             }
             _ => self.text.edit_key(ch, code),
         };

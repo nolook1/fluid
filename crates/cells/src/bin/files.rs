@@ -71,6 +71,8 @@ struct App {
     field: TextField<PATH_MAX>,
     pointer: (i32, i32),
     last: Option<(usize, u64)>,
+    /// Where the left button went down.
+    press: (i32, i32),
     status: &'static str,
 }
 
@@ -282,6 +284,7 @@ impl App {
             }
             Event::Key { code, .. } => self.list.key(code),
             Event::Button { x, y, down: true, button: 0 } => {
+                self.press = (x, y);
                 if let Some(row) = self.list.hit(x, y) {
                     let now = sys::rdtsc();
                     let double = self.last.is_some_and(|(r, t)| r == row && now - t < sys::tsc_khz() * 400);
@@ -296,25 +299,26 @@ impl App {
                 true
             }
             Event::Button { x, y, down: false, button: 0 } => {
+                let p = self.press;
                 if self.prompt != Prompt::None {
-                    if OK.hit(x, y) {
+                    if OK.clicked(p, x, y) {
                         self.confirm();
-                    } else if CANCEL.hit(x, y) {
+                    } else if CANCEL.clicked(p, x, y) {
                         self.prompt = Prompt::None;
                     }
-                } else if UP.hit(x, y) && self.dir.n > 0 {
+                } else if UP.clicked(p, x, y) && self.dir.n > 0 {
                     self.up();
-                } else if NEW.hit(x, y) {
+                } else if NEW.clicked(p, x, y) {
                     self.prompt = Prompt::NewFolder;
                     self.field.text.clear();
-                } else if RENAME.hit(x, y) && self.selected().is_some_and(|i| !i.folder()) {
+                } else if RENAME.clicked(p, x, y) && self.selected().is_some_and(|i| !i.folder()) {
                     self.prompt = Prompt::Rename;
                     let it = self.selected().unwrap_or(self.dir);
                     let name = &it.path()[self.dir.n..];
                     let mut b = [0u8; PATH_MAX];
                     b[..name.len()].copy_from_slice(name.as_bytes());
                     self.field.text.set(core::str::from_utf8(&b[..name.len()]).unwrap_or(""));
-                } else if DELETE.hit(x, y) {
+                } else if DELETE.clicked(p, x, y) {
                     self.delete();
                 }
                 true
@@ -357,6 +361,7 @@ fn main() -> ! {
         field: TextField::default(),
         pointer: (-1, -1),
         last: None,
+        press: (-1, -1),
         status: "",
     };
     app.reload();

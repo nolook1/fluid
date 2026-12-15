@@ -764,6 +764,14 @@ impl Compositor for Desktop {
     }
 
     fn fill(&mut self, xy: u64, wh: u64, color: u64) -> Result<u64, u64> {
+        // Raw screen access, for the plain console before the desktop:
+        // never for an app, and for no one once windows are on screen
+        // (it could paint over another window's title bar).
+        let (kind, name) = self.who(rt::idl::badge());
+        if self.on || kind & cell::cellinfo::APP != 0 {
+            rt::println!("compositor: refused raw drawing from {}", name.as_str());
+            return Err(err::DENIED);
+        }
         let (x, y, w, h) = (xy & 0xffff, xy >> 16 & 0xffff, wh & 0xffff, wh >> 16 & 0xffff);
         let mode = if self.on { (W, H) } else { PLAIN };
         if x + w > u64::from(mode.0) || y + h > u64::from(mode.1) {
@@ -921,6 +929,9 @@ impl Compositor for Desktop {
     }
 
     fn desktop(&mut self) -> Result<u64, u64> {
+        if self.who(rt::idl::badge()).0 & cell::cellinfo::APP != 0 {
+            return Err(err::DENIED);
+        }
         if !self.on {
             self.on = true;
             while self.napps < MAX_APPS {

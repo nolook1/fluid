@@ -629,7 +629,10 @@ the title the app asked for only after it, in grey. An app titled
 
 **Input comes from drivers.** `Compositor::input` is accepted only from
 cells that drive a device (by `CELLINFO`); anyone else gets `DENIED`, so
-an app cannot type into or click on other windows.
+an app cannot type into or click on other windows. Raw drawing (`Compositor::fill`) is refused to apps, and to every
+cell once the desktop is on, so an app draws only inside its window.
+Buttons act only when the press started on them, so dragging onto
+Clear, Delete or the picker's Save does nothing.
 
 **An app that crashes costs its own window.** The supervisor restarts
 it, which revokes its memory and with it the frames the compositor was

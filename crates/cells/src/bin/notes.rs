@@ -53,6 +53,8 @@ struct Notes {
     focused: bool,
     pointer: (i32, i32),
     down: bool,
+    /// Where the left button went down.
+    press: (i32, i32),
 }
 
 impl Notes {
@@ -120,15 +122,19 @@ impl Notes {
             }
             Event::Button { x, y, down, button: 0 } => {
                 self.down = down;
+                if down {
+                    self.press = (x, y);
+                }
+                let p = self.press;
                 if down && EDIT.has(x, y) {
                     self.ed.click(EDIT, x, y);
-                } else if !down && CLEAR.hit(x, y) {
+                } else if !down && CLEAR.clicked(p, x, y) {
                     self.ed.text.clear();
                     self.ed.top = 0;
                     self.dirty = true;
-                } else if !down && OPEN.hit(x, y) {
+                } else if !down && OPEN.clicked(p, x, y) {
                     self.status = self.open();
-                } else if !down && SAVE.hit(x, y) {
+                } else if !down && SAVE.clicked(p, x, y) {
                     self.status = self.save();
                 }
                 true
@@ -262,6 +268,7 @@ fn main() -> ! {
         focused: true,
         pointer: (-1, -1),
         down: false,
+        press: (-1, -1),
     };
     n.draw();
     rt::println!("notes: window open");

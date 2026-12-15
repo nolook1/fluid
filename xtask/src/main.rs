@@ -937,6 +937,7 @@ fn desktop_test() -> Result {
         "intruder: who is cell 1: refused",
         "intruder: launch notes: refused",
         "intruder: key injection: refused",
+        "intruder: raw drawing: refused",
         "intruder: guess file handles: refused",
         "intruder: list documents: refused",
         "intruder: open a document by name: refused",

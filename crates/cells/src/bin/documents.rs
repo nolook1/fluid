@@ -223,6 +223,9 @@ struct Picker<'a> {
     pointer: (i32, i32),
     /// Last click: row and when, for double clicks.
     last: Option<(usize, u64)>,
+    /// Where the left button went down: a button acts only if the press
+    /// started on it, so dragging onto Save does not save.
+    press: (i32, i32),
 }
 
 const LIST: Rect = Rect::new(12, 62, W - 24, H - 62 - 96);
@@ -363,6 +366,7 @@ impl Picker<'_> {
                     None
                 }
                 Event::Button { x, y, down: true, button: 0 } => {
+                    self.press = (x, y);
                     if let Some(row) = self.list.hit(x, y) {
                         let now = sys::rdtsc();
                         let double = self.last.is_some_and(|(r, t)| r == row && now - t < sys::tsc_khz() * 400);
@@ -378,12 +382,13 @@ impl Picker<'_> {
                     }
                 }
                 Event::Button { x, y, down: false, button: 0 } => {
-                    if CANCEL.hit(x, y) {
+                    let p = self.press;
+                    if CANCEL.clicked(p, x, y) {
                         Some(Outcome::Cancelled)
-                    } else if self.ok().hit(x, y) {
+                    } else if self.ok().clicked(p, x, y) {
                         self.activate()
                     } else {
-                        if self.dir.n > 0 && UP.hit(x, y) {
+                        if self.dir.n > 0 && UP.clicked(p, x, y) {
                             self.up();
                         }
                         None
@@ -454,6 +459,7 @@ impl Files for Service {
             name,
             pointer: (-1, -1),
             last: None,
+            press: (-1, -1),
         };
         let outcome = p.run();
         p.win.close();
