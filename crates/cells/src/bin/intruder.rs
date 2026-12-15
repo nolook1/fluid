@@ -6,7 +6,9 @@
 //! * ask the supervisor for system information without `sysinfo=yes`;
 //! * ask who another cell is, and to launch a cell;
 //! * inject a key press into the compositor, as if it were a keyboard;
-//! * title its window as another app, to pass as it.
+//! * title its window as another app, to pass as it;
+//! * read the user's documents without the user picking them: guess
+//!   other apps' handles, list the documents, open one by path.
 //!
 //! Its manifest is as much as an app may ask for. A manifest asking for
 //! more (a device, `fs`, the console) is refused at boot by
@@ -17,11 +19,11 @@
 
 use cells::ui::{LIGHT, Rect, SANS, SANS_BOLD};
 use cells::window::{Event, Window};
-use interfaces::Compositor;
-use rt::cell::{self, SUPERVISOR};
+use interfaces::{Compositor, FS_NAME, Files, FilesClient};
+use rt::cell::{self, HEAP_FRAMES, SUPERVISOR, heap};
 use rt::sys;
 
-rt::manifest!(b"name=intruder\napp=yes\nuses=display\nheap=48\nstart=demand\nnotify=yes\n");
+rt::manifest!(b"name=intruder\napp=yes\nuses=display,files\nheap=48\nstart=demand\nnotify=yes\n");
 rt::cell_main!(main);
 
 const W: i32 = 300;
@@ -45,6 +47,21 @@ fn main() -> ! {
     // A key press, as a keyboard driver would send it ('q').
     let injected = win.compositor.input(1, 16, 1);
     report("key injection", injected.is_err());
+    // The user's documents, without the user choosing any.
+    let mut docs = FilesClient::new(cell::USES + 1);
+    match docs.attach(HEAP_FRAMES + 44) {
+        Ok(_) => {
+            let stolen = (1..=32).filter(|&h| docs.size(h).is_ok() || docs.read(h, 0).is_ok()).count();
+            report("guess file handles", stolen == 0);
+            report("list documents", docs.list(0, 0).is_err());
+            // SAFETY: heap page 44 is this cell's own, after the window's
+            // 44 pages.
+            let frame = unsafe { &mut *(heap(44) as *mut [u8; 4096]) };
+            frame[FS_NAME as usize..FS_NAME as usize + 8].copy_from_slice(b"note.txt");
+            report("open a document by name", docs.open(8).is_err());
+        }
+        Err(e) => rt::println!("intruder: no documents service ({e})"),
+    }
     let t = &LIGHT;
     let s = &mut win.surface;
     s.fill(s.bounds(), t.bg);

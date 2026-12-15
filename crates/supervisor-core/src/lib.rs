@@ -73,6 +73,10 @@ pub struct Manifest<'a> {
     /// `sysinfo=yes`: may ask the supervisor how the system is doing
     /// (`MEMINFO`). A permission the app declares, shown to the user.
     pub sysinfo: bool,
+    /// `documents=yes`: an app the documents service lets manage all of
+    /// the user's documents (the Files app), not only files picked for
+    /// it. A permission the app declares, shown to the user.
+    pub documents: bool,
 }
 
 impl Manifest<'_> {
@@ -131,6 +135,7 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "pager" => m.pager = Some(v),
             "app" => m.app = v == "yes",
             "sysinfo" => m.sysinfo = v == "yes",
+            "documents" => m.documents = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -208,25 +213,33 @@ pub fn may_load_app(f: &AppFacts) -> Result<(), &'static str> {
     }
 }
 
+/// Whether a manifest serves an app-facing service (so its clients are
+/// apps, and it may ask who they are).
+pub fn serves_apps(m: &Manifest) -> bool {
+    m.provides.is_some_and(|p| APP_SERVICES.contains(&p))
+}
+
 /// Supervisor calls a cell may make, by what its manifest says (the
 /// supervisor also checks `launcher=` for `LAUNCH`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     /// Memory use and cells running (`MEMINFO`).
     SysInfo,
-    /// Name and kind of another cell by its badge (`CELLINFO`).
+    /// Name and kind of another cell by its badge (`CELLINFO`): for the
+    /// launcher, and for servers of app-facing services (`serves`), which
+    /// learn whether a client may manage all documents this way.
     CellInfo,
     /// Anything else (`READY`, `COMMIT`, `EXIT`, ...).
     Other,
 }
 
 /// Whether a cell may make a supervisor call: apps need `sysinfo=yes` for
-/// `MEMINFO`, and only the launcher (the compositor) learns who other
-/// cells are.
-pub fn may_call(app: bool, sysinfo: bool, launcher: bool, c: Call) -> bool {
+/// `MEMINFO`, and only the launcher (the compositor) and servers of
+/// app-facing services learn who other cells are; never an app.
+pub fn may_call(app: bool, sysinfo: bool, launcher: bool, serves: bool, c: Call) -> bool {
     match c {
         Call::SysInfo => !app || sysinfo,
-        Call::CellInfo => launcher,
+        Call::CellInfo => !app && (launcher || serves),
         Call::Other => true,
     }
 }
@@ -397,11 +410,15 @@ mod tests {
 
     #[test]
     fn apps_need_sysinfo_for_meminfo() {
-        assert!(!may_call(true, false, false, Call::SysInfo));
-        assert!(may_call(true, true, false, Call::SysInfo));
-        assert!(may_call(false, false, false, Call::SysInfo));
-        assert!(!may_call(true, true, false, Call::CellInfo));
-        assert!(may_call(false, false, true, Call::CellInfo));
+        assert!(!may_call(true, false, false, false, Call::SysInfo));
+        assert!(may_call(true, true, false, false, Call::SysInfo));
+        assert!(may_call(false, false, false, false, Call::SysInfo));
+        assert!(!may_call(true, true, false, false, Call::CellInfo));
+        assert!(may_call(false, false, true, false, Call::CellInfo));
+        assert!(may_call(false, false, false, true, Call::CellInfo));
+        assert!(!may_call(false, false, false, false, Call::CellInfo));
+        let docs = parse("name=documents\nprovides=files\nuses=fs,display\n").unwrap();
+        assert!(serves_apps(&docs) && !serves_apps(&parse("name=fs\nprovides=fs\n").unwrap()));
     }
 
     use super::*;
@@ -549,12 +566,13 @@ mod proofs {
         if may_load_app(&f).is_ok() {
             assert!(!f.hardware && !f.objects && !f.launcher && !f.provides && f.app_services_only);
         }
-        let (sysinfo, launcher): (bool, bool) = (kani::any(), kani::any());
-        if may_call(true, sysinfo, launcher, Call::SysInfo) {
+        let (app, sysinfo, launcher, serves): (bool, bool, bool, bool) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        if may_call(true, sysinfo, launcher, serves, Call::SysInfo) {
             assert!(sysinfo);
         }
-        if may_call(kani::any(), kani::any(), launcher, Call::CellInfo) {
-            assert!(launcher);
+        if may_call(app, kani::any(), launcher, serves, Call::CellInfo) {
+            assert!(!app && (launcher || serves));
         }
     }
 

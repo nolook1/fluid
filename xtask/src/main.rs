@@ -874,10 +874,29 @@ fn desktop_test() -> Result {
         "@hmp sendkey s",
         "@hmp sendkey dot",
         "@wait notes: line \"Hello again\"",
+        // Save it (Ctrl+S): the picker, drawn by the documents service,
+        // suggests a name; Enter takes it. Notes gets that one file.
+        "@hmp sendkey ctrl-s",
+        "@wait documents: picker open",
+        "@sleep 300",
+        "@hmp sendkey ret",
+        "@wait notes: saved",
+        // The Files app sees it, and makes a folder.
+        "@point 248 16",
+        "@click",
+        "@wait files: window open",
+        "@point 344 234",
+        "@click",
+        "@hmp sendkey shift-w",
+        "@hmp sendkey o",
+        "@hmp sendkey r",
+        "@hmp sendkey k",
+        "@hmp sendkey ret",
+        "@wait files: made folder",
         "@sleep 500",
         // The hostile test app: every attempt is refused, and its window
         // says whose it is. Crashing it costs its window, nothing else.
-        "@point 260 16",
+        "@point 319 16",
         "@click",
         "@wait intruder: key injection",
         "@sleep 300",
@@ -897,6 +916,16 @@ fn desktop_test() -> Result {
     if code != QEMU_SUCCESS {
         return Err(format!("desktop test: exited with status {code}"));
     }
+    // What Notes saved is on the disk, in the user's documents, whole.
+    let on_disk = disk::files(&image)?;
+    let saved =
+        on_disk.iter().find(|(n, _)| n == "home/note.txt").ok_or("desktop test: home/note.txt not on the disk")?;
+    if !saved.1.starts_with(b"Hello again\nWrapped text") {
+        return Err(format!("desktop test: home/note.txt holds {:?}", String::from_utf8_lossy(&saved.1)));
+    }
+    if !on_disk.iter().any(|(n, _)| n == "home/Work/") {
+        return Err("desktop test: the folder home/Work/ is not on the disk".into());
+    }
     for w in [
         "virtio-keyboard: ",
         "virtio-tablet: ",
@@ -908,6 +937,13 @@ fn desktop_test() -> Result {
         "intruder: who is cell 1: refused",
         "intruder: launch notes: refused",
         "intruder: key injection: refused",
+        "intruder: guess file handles: refused",
+        "intruder: list documents: refused",
+        "intruder: open a document by name: refused",
+        "documents: the user gave Notes note.txt for writing",
+        "notes: saved note.txt",
+        "files: window open, 1 items",
+        "files: made folder Work/",
         "compositor: refused input from Intruder, which is not a driver",
         "compositor: window of Intruder titled \"Notes\" opened",
         "supervisor: deferred moving kv",
@@ -1281,7 +1317,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 15 cells running",
+            "supervisor: 16 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -1740,7 +1776,11 @@ fn bugreport_test() -> Result {
     }
     // The request crashed ping once and on each of three replays, then
     // was quarantined instead of crashing it again (Phase 10).
-    if !out.contains("crashed its server 9 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
+    // Supervisor lines can cut into these on the shared console.
+    let clean = without_logs(&out);
+    if !clean.contains("crashed its server 9 times in a row; quarantined")
+        || !clean.contains("failed on 0 on every try")
+    {
         return Err("bug-report test: the crashing request was not quarantined".into());
     }
     eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 8 times, then quarantined");

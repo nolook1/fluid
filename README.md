@@ -135,7 +135,7 @@ wakeup in 10 idle seconds, in QEMU. Passports carry energy budgets (CPU
 time, charged across cells; `energy MS` in the shell). `desktop` in the shell starts it
 (`cargo xtask run --window` shows it in a QEMU window). See `spec/cells.md` §10.
 
-**Desktop and user space (stages D1–D6): D1 and D2 done.** Text is
+**Desktop and user space (stages D1–D6): D1 to D3 done.** Text is
 anti-aliased, from DejaVu fonts that our own rasteriser
 (`crates/fontgen`) turns into coverage atlases on the build machine, so
 no font parser runs in the OS. The toolkit has a theme, buttons, text
@@ -146,8 +146,12 @@ more than a window and app-facing services (checked by Kani), the
 compositor labels each window with its cell's real name and takes input
 only from drivers, and a closed app exits and gives its memory back.
 `cargo xtask desktop` also runs a hostile test app and checks that
-everything it tries is refused. Next: a files service with a file picker
-(D3), a terminal (D4) and settings (D5). See `spec/cells.md` §10–11.
+everything it tries is refused. Apps reach the user's files only
+through the documents service: Notes opens and saves through a picker
+that the service draws itself (marked as a system window), and gets a
+handle to just the file the user chose; the Files app, which declares
+`documents=yes`, can browse, make folders, rename and delete. Next: a
+terminal (D4) and settings (D5). See `spec/cells.md` §10–12.
 
 | Path | What |
 | --- | --- |

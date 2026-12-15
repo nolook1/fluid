@@ -22,8 +22,8 @@ pub const LAUNCH: u64 = 0x1a0c;
 /// To the supervisor: memory use (`words[0]`: 0 RAM in use, 1 total RAM,
 /// 2 cells running).
 pub const MEMINFO: u64 = 0x3e3f;
-/// To the supervisor, from the launcher (the compositor): what the cell
-/// with badge `words[0]` is. `words[1]` 0: its kind ([`cellinfo`] bits);
+/// To the supervisor, from the launcher (the compositor) or a server of
+/// an app-facing service: what the cell with badge `words[0]` is. `words[1]` 0: its kind ([`cellinfo`] bits);
 /// 1 and 2: bytes 0..8 and 8..16 of its name. [`REFUSED`] for anyone
 /// else.
 pub const CELLINFO: u64 = 0xce11;
@@ -41,6 +41,9 @@ pub mod cellinfo {
     pub const DRIVER: u64 = 2;
     /// Running now.
     pub const RUNNING: u64 = 4;
+    /// An app that may manage all of the user's documents
+    /// (`documents=yes`).
+    pub const DOCUMENTS: u64 = 8;
 }
 
 /// To the supervisor, from a `start=demand` cell: it is done (an app whose

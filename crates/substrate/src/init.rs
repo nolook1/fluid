@@ -17,8 +17,10 @@ const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 /// memory (Phase 10; before, init got a fixed 32 MiB).
 const SUBSTRATE_RESERVE_PAGES: u64 = 1024; // 4 MiB
 const INIT_STACK_PAGES: u64 = 16;
-/// Room for the capabilities of every page of every cell init starts.
-const INIT_TABLE_PAGES: u64 = 128;
+/// Room for the capabilities of every page of every cell init starts
+/// (about 13,100 slots; the D3 desktop, with every app open, takes about
+/// 6,800). 1 MiB.
+const INIT_TABLE_PAGES: u64 = 256;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 

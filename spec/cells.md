@@ -35,6 +35,7 @@ The manifest is `key=value` lines:
 | `slots` | `N`: extra capability slots for frames it is handed (at most 1024; the compositor, §10) |
 | `app` | `yes`: an app, held to the app rules (§11): a window and app-facing services, nothing else |
 | `sysinfo` | `yes`: an app that may ask the supervisor for `MEMINFO` (a permission it declares, §11) |
+| `documents` | `yes`: an app that may manage all the user's documents, not only those the user picks for it (the Files app, §12) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -613,7 +614,7 @@ facts, unit-tested and checked by Kani for every input
 | Supervisor call | Who may make it |
 | --- | --- |
 | `MEMINFO` | any cell that is not an app; an app only with `sysinfo=yes` |
-| `CELLINFO` (who is badge N: kind, name) | the launcher (the compositor) only |
+| `CELLINFO` (who is badge N: kind, name) | the launcher (the compositor), and from D3 a service apps use (the documents service): never an app |
 | `APPS` (the k-th app to offer) | the launcher only |
 | `LAUNCH` | the launcher only; anyone else gets 2 (refused) |
 | `EXIT` | a `start=demand` cell on the address-space rung |
@@ -646,3 +647,49 @@ call that reads a frame or fails, or a handover of frames).
 `MEMINFO`, `CELLINFO`, `LAUNCH` and key injection are refused, that its
 window is labelled with its real name, and that crashing it leaves the
 rest of the desktop as it was.
+
+## 12. Documents and the file picker (stage D3)
+
+An app gets the user's files the way it gets the screen: through a
+service, never the disk. The `documents` cell keeps the user's documents
+under `home/` in the file system (`fs`, which no app may use) and
+provides `files` (`interfaces::Files`), an app-facing service.
+
+**The user picks, the app gets one handle.** `pick(OPEN | SAVE)` shows
+a picker window drawn by the documents service itself, not by the app:
+its title bar reads "Documents (system)" with a blue stripe, which the
+compositor draws for any window of a cell that is not an app, so an app
+cannot draw a convincing fake. The picker is modal for the calling app
+(its call waits). What the user chooses becomes a handle kept on the
+service's side, keyed by the app's badge; the substrate's replies carry
+no capabilities, so this is a grant table, as in Capsicum's
+`cap_rights` with a powerbox or xdg-desktop-portal's document portal.
+Another app that guesses the number gets `NOT_FOUND`. A picked-to-open
+handle reads; a picked-to-save handle also writes, through `stage`,
+`put` and `commit`, so a save lands whole or not at all.
+
+**Managing all documents is a declared permission.** `list`, `open` (by
+path), `remove` and `rename` are for an app with `documents=yes` (the
+Files app). The documents service asks the supervisor who an attaching
+app is (`CELLINFO`, kind bit `DOCUMENTS`), so an app cannot claim it.
+Folders are empty entries whose names end in `/` (the file system is
+flat: 64 entries, names up to 47 bytes, so a path holds 42).
+
+| Op | Who | What |
+| --- | --- | --- |
+| `pick(mode, name_len)` | any app | the picker; a handle and its path, or `NOT_FOUND` if cancelled |
+| `size`, `read` | the handle's app | reading a granted file |
+| `stage`, `put`, `commit` | the handle's app, write handles | replacing it, all at once |
+| `close` | the handle's app | giving the handle back |
+| `list`, `open`, `remove`, `rename` | `documents=yes` apps | managing documents |
+
+`cargo xtask desktop` saves from Notes through the picker (Ctrl+S, then
+Enter), has the Files app list the file and make a folder, checks both
+on the disk image from the host, and has the hostile test app guess 32
+handles, list the documents and open one by name: all refused.
+
+**Limits.** One save is staged at a time; a second app's `stage` cancels
+the first's, which then fails. The handles live in the documents cell's
+memory, so its restart forgets them (apps see `NOT_FOUND` and pick
+again). Init's capability table grew from 128 to 256 pages (1 MiB) for
+the slots of the larger app windows.

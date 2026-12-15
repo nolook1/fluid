@@ -74,7 +74,13 @@ impl Window {
     /// `w * h * 4` bytes of the heap; the manifest must ask for that many
     /// `heap=` pages and for `notify=yes`.
     pub fn open(w: u32, h: u32, title: &[u8]) -> Result<Window, u64> {
-        let mut c = CompositorClient::new(USES);
+        Self::open_on(USES, w, h, title)
+    }
+
+    /// As [`Window::open`], on the compositor whose endpoint is in `slot`
+    /// (a cell that uses other services first).
+    pub fn open_on(slot: u64, w: u32, h: u32, title: &[u8]) -> Result<Window, u64> {
+        let mut c = CompositorClient::new(slot);
         let pages = (u64::from(w) * u64::from(h) * 4).div_ceil(4096);
         for i in 0..pages {
             c.attach(HEAP_FRAMES + i)?;
@@ -120,6 +126,12 @@ impl Window {
     /// The next event if one is already waiting, without sleeping.
     pub fn poll(&mut self) -> Option<Event> {
         self.compositor.event().ok().map(Event::decode)
+    }
+
+    /// Takes the window down (a service that shows one only now and then,
+    /// such as the file picker).
+    pub fn close(mut self) {
+        let _ = self.compositor.close();
     }
 
     /// Closes the window and ends the app.

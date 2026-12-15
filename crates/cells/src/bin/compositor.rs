@@ -52,6 +52,8 @@ const BAR_TEXT: u32 = 0x00e8_ebf0;
 const BAR_MUTED: u32 = 0x0091_98a6;
 const BAR_H: i32 = 32;
 const TITLE_H: i32 = 30;
+/// The stripe and label on a system window's title bar.
+const SYSTEM_ACCENT: u32 = 0x0020_6fd6;
 const TITLE_FOCUSED: u32 = 0x00ff_ffff;
 const TITLE_UNFOCUSED: u32 = 0x00e6_e8ec;
 const TITLE_TEXT: u32 = 0x001d_2129;
@@ -120,6 +122,9 @@ struct Client {
     /// supervisor's name for its cell), which the title bar leads with.
     title: [u8; 16],
     name: Name,
+    /// A system cell's window (not an app's), such as the file picker:
+    /// marked so, so that no app can pass for one.
+    system: bool,
     queue: [u64; QUEUE],
     head: usize,
     len: usize,
@@ -138,6 +143,7 @@ const NONE: Client = Client {
     h: 0,
     title: [0; 16],
     name: Name([0; 16]),
+    system: false,
     queue: [0; QUEUE],
     head: 0,
     len: 0,
@@ -408,12 +414,16 @@ impl Desktop {
                 let on = Some(i) == focused;
                 s.fill(tb, if on { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
                 s.fill(Rect::new(tb.x, tb.y + tb.h - 1, tb.w, 1), 0x00d5_d9e0);
+                if c.system {
+                    s.fill(Rect::new(tb.x, tb.y, tb.w, 3), SYSTEM_ACCENT);
+                }
                 // Who the window belongs to, from the supervisor, then what
                 // the app calls it: an app cannot pass as another.
                 let right = c.min_button().x - 8;
                 let ty = tb.y + (TITLE_H - i32::from(SANS_BOLD.line)) / 2;
                 let ink = if on { TITLE_TEXT } else { TITLE_MUTED };
                 let x = s.text_fit(&SANS_BOLD, tb.x + 12, ty, c.name.as_str(), right - tb.x - 12, ink);
+                let x = if c.system { s.text(&SANS, x, ty, " (system)", SYSTEM_ACCENT) } else { x };
                 if let Some(sub) = c.subtitle() {
                     let x = s.text(&SANS, x, ty, " \u{2014} ", TITLE_MUTED);
                     s.text_fit(&SANS, x, ty, sub, right - x, TITLE_MUTED);
@@ -844,7 +854,8 @@ impl Compositor for Desktop {
         let i = self.client(rt::idl::badge()).ok_or(err::INVALID)?;
         let (w, h) = ((wh & 0xffff) as i32, (wh >> 16 & 0xffff) as i32);
         let n = (self.opened % 6) as i32;
-        let (_, name) = self.who(rt::idl::badge());
+        let (kind, name) = self.who(rt::idl::badge());
+        let system = kind != 0 && kind & cell::cellinfo::APP == 0;
         let c = &mut self.clients[i];
         if w <= 0 || h <= 0 || (w as u64) * (h as u64) * 4 > c.pages * 4096 || w > W as i32 || h > H as i32 - BAR_H {
             return Err(err::INVALID);
@@ -853,9 +864,14 @@ impl Compositor for Desktop {
         title[..8].copy_from_slice(&t0.to_le_bytes());
         title[8..].copy_from_slice(&t1.to_le_bytes());
         // Cascade new windows from the upper left, within the screen.
-        let x = (80 + 36 * n).min(W as i32 - w - 20).max(10);
-        let y = (BAR_H + TITLE_H + 28 + 30 * n).min(H as i32 - h - 20).max(BAR_H + TITLE_H);
-        *c = Client { w, h, title, name, open: true, minimized: false, x, y, ..*c };
+        // A system window (the picker) opens in the middle instead.
+        let (x, y) = if system {
+            ((W as i32 - w) / 2, (BAR_H + TITLE_H).max((H as i32 + BAR_H + TITLE_H - h) / 2))
+        } else {
+            let x = (80 + 36 * n).min(W as i32 - w - 20).max(10);
+            (x, (BAR_H + TITLE_H + 28 + 30 * n).min(H as i32 - h - 20).max(BAR_H + TITLE_H))
+        };
+        *c = Client { w, h, title, name, system, open: true, minimized: false, x, y, ..*c };
         self.opened += 1;
         if !self.z[..self.nz].contains(&i) {
             self.z[self.nz] = i;

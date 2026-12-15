@@ -222,6 +222,63 @@ rt::interface! {
 }
 
 rt::interface! {
+    /// The user's documents, for apps (stage D3). An app holds no file
+    /// until the user picks one for it: `pick` shows the documents
+    /// service's own window (the file picker), and the file the user
+    /// chooses becomes a handle that only this app (by its badge) can
+    /// use. Paths are relative to the user's documents, `/` between
+    /// folders, at most [`files::PATH_MAX`] bytes; a folder ends in `/`.
+    /// Bulk data travels in the client's attached frame: a path at
+    /// [`FS_NAME`], data at [`FS_DATA`].
+    pub trait Files, client FilesClient, serve serve_files {
+        /// Shows the picker to open a file ([`files::OPEN`]) or to save
+        /// one ([`files::SAVE`]; a suggested name may be at [`FS_NAME`],
+        /// `name_len` long). Returns `handle | path_len << 32` with the
+        /// path at [`FS_NAME`], or `NOT_FOUND` if the user cancelled.
+        1 Irreversible fn pick(mode, name_len);
+        /// The handle's file size (0 for a file being created).
+        2 Idempotent fn size(handle);
+        /// Reads up to [`FS_MAX_DATA`] bytes from `offset` into the data
+        /// area; returns how many.
+        3 Idempotent fn read(handle, offset);
+        /// Starts replacing the file with `size` bytes (written with
+        /// `put`; the old contents stay until `commit`). Needs a handle
+        /// with write access.
+        4 Replayable fn stage(handle, size);
+        /// Writes `len` bytes from the data area at `offset`.
+        5 Replayable fn put(handle, offset, len);
+        /// Makes the staged contents the file's, all at once.
+        6 Replayable fn commit(handle);
+        /// Gives the handle back.
+        7 Replayable fn close(handle);
+        /// Only for an app the user let manage all documents
+        /// (`documents=yes`, the Files app): the `index`th entry under
+        /// the folder at [`FS_NAME`] (`dir_len` bytes, empty for the
+        /// top), its path written back at [`FS_NAME`]; returns
+        /// `path_len | size << 32`, or `NOT_FOUND` past the last.
+        8 Idempotent fn list(dir_len, index);
+        /// Documents apps only: a handle to the file or folder at
+        /// [`FS_NAME`], with write access. A path ending in `/` makes the
+        /// folder if it is not there.
+        9 Replayable fn open(path_len);
+        /// Documents apps only: removes the file, or the empty folder.
+        10 Replayable fn remove(path_len);
+        /// Documents apps only: renames the handle's file to the path at
+        /// [`FS_NAME`].
+        11 Replayable fn rename(handle, path_len);
+    }
+}
+
+/// Constants of the `Files` interface.
+pub mod files {
+    pub const OPEN: u64 = 0;
+    pub const SAVE: u64 = 1;
+    /// Longest path inside the documents (the disk's names hold 47 bytes,
+    /// five of which are the documents' own prefix).
+    pub const PATH_MAX: usize = 42;
+}
+
+rt::interface! {
     /// The smallest possible service, for measuring what a call between
     /// two cells costs on each rung of the isolation ladder.
     pub trait Ping, client PingClient, serve serve_ping {

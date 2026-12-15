@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 21] = [
+const CELLS: [(&str, &[u8]); 23] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -48,6 +48,8 @@ const CELLS: [(&str, &[u8]); 21] = [
     ("notes", include_bytes!(env!("FLUID_CELL_NOTES"))),
     ("monitor", include_bytes!(env!("FLUID_CELL_MONITOR"))),
     ("audio", include_bytes!(env!("FLUID_CELL_AUDIO"))),
+    ("documents", include_bytes!(env!("FLUID_CELL_DOCUMENTS"))),
+    ("files", include_bytes!(env!("FLUID_CELL_FILES"))),
     ("intruder", include_bytes!(env!("FLUID_CELL_INTRUDER"))),
 ];
 
@@ -724,6 +726,8 @@ struct Cell {
     app: bool,
     sysinfo: bool,
     driver: bool,
+    documents: bool,
+    serves_apps: bool,
     /// The frame its state moves in (0 before its first move), and the
     /// slot of the copy sent to it.
     migrate: u64,
@@ -989,6 +993,8 @@ impl Supervisor {
                 app: m.app,
                 sysinfo: m.sysinfo,
                 driver: m.pci.is_some() || m.ports.is_some() || m.irq.is_some(),
+                documents: m.documents,
+                serves_apps: supervisor_core::serves_apps(m),
                 migrate: 0,
                 migrate_copy: 0,
             };
@@ -1321,7 +1327,7 @@ impl Supervisor {
                 0
             }
             Err(why) => {
-                println!("supervisor: cell {want} could not start: {why}");
+                println!("supervisor: cell {want} could not start: {why} ({} of init's slots taken)", self.s.0);
                 2
             }
         }
@@ -1346,6 +1352,7 @@ impl Supervisor {
                 (if c.app { APP } else { 0 })
                     | (if c.driver { DRIVER } else { 0 })
                     | (if running { RUNNING } else { 0 })
+                    | (if c.documents { DOCUMENTS } else { 0 })
             }
             1 => word(0),
             2 => word(8),
@@ -1447,10 +1454,10 @@ impl Supervisor {
             placement::PARKED => return self.parked(i, m.words[0]),
             abi::LAUNCH if cell.launcher => return Some(self.launch(m.words[0])),
             abi::LAUNCH => return Some(2),
-            abi::MEMINFO if may_call(cell.app, cell.sysinfo, cell.launcher, Call::SysInfo) => {
+            abi::MEMINFO if may_call(cell.app, cell.sysinfo, cell.launcher, cell.serves_apps, Call::SysInfo) => {
                 return Some(self.meminfo(m.words[0]));
             }
-            abi::CELLINFO if may_call(cell.app, cell.sysinfo, cell.launcher, Call::CellInfo) => {
+            abi::CELLINFO if may_call(cell.app, cell.sysinfo, cell.launcher, cell.serves_apps, Call::CellInfo) => {
                 return Some(self.cellinfo(m.words[0], m.words[1]));
             }
             abi::APPS if cell.launcher => return Some(self.app_name(m.words[0] as usize)),
