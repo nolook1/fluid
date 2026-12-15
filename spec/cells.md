@@ -733,3 +733,46 @@ none of today's commands needs more authority than the terminal has.
 `cargo xtask desktop` types `ls`, `echo hi from ush > Work/hi.txt`,
 `cat Work/hi.txt`, `mem` and `cat nope` into the terminal, checks each
 output, and checks `home/Work/hi.txt` on the disk image from the host.
+
+### Resizable windows and growing memory
+
+Notes, Files and Terminal open resizable windows: a grip on the
+bottom-right corner, a maximise button, and a double-click on the title
+bar to maximise or put back. The compositor asks the app for a size
+(`RESIZE` event, `w | h << 16`, a newer size replacing one not yet
+read), and shows it once the app has redrawn and answered with
+`Compositor::resized`; until then the body is filled plain, never torn.
+
+An app does not reserve memory for the largest window up front. Its
+manifest's `heap=` covers the opening size (plus page 0, its own page
+for the frame it shares with services) and `grow=N` says how far the
+heap may grow (707 pages: the whole screen below the top bar). When a
+window gets larger, `Window::set_size` calls the supervisor's `GROW`
+(`0x960e`, the heap size wanted) and attaches the new pages to the
+compositor, which maps them after the ones it has (it tells growth from
+a restart by whether the old frames still exist). If `GROW` is refused,
+the window keeps its width and takes the height its pages hold.
+
+The supervisor lends `GROW` frames from a pool it carves lazily from its
+own memory, up to 4096 frames (16 MiB), maps each at the next heap page
+and puts a copy in the app's table. A substrate memory is a watermark,
+so a frame cannot go back to it; instead, when the cell stops (exits,
+crashes or moves), the supervisor revokes each lent frame, which
+destroys every copy, the compositor's included, unmaps it and marks it
+free. A frame lent again is zeroed first. A heap never shrinks while the
+cell runs. `grow=` needs `heap=` to be at most it, and does not go with
+`checkpoint=yes` (checkpoints cover the starting pages only).
+
+Address-space objects now grow with the manifest: one more page-table
+page per 512 heap pages past the first 512 and per 512 received frames
+(`slots=`), plus 8 for the compositor's client regions. A capability table is at most 64
+pages, so `slots=` is at most 2880.
+
+The compositor now composes in bands of 32 lines in a buffer of its own
+and copies each finished band to the framebuffer, so a window being
+dragged is never shown half drawn (QEMU's display reads the framebuffer
+at any time; there is no page flip).
+
+`cargo xtask desktop` drags Notes' corner from 560x380 to 708x499,
+maximises it (1022x704), takes a screenshot, and puts it back.
+

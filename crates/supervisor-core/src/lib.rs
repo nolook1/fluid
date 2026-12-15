@@ -22,11 +22,12 @@
 
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).
-pub const HEAP_MAX: u64 = 256;
+pub const HEAP_MAX: u64 = 768;
 /// Most pages a manifest's `memory=` may ask for.
 pub const MAX_MEMORY: u64 = 512;
-/// Most extra slots a manifest's `slots=` may ask for.
-pub const MAX_SLOTS: u64 = 1024;
+/// Most extra slots a manifest's `slots=` may ask for: what a table of
+/// 64 pages (the substrate's largest) holds besides the base table.
+pub const MAX_SLOTS: u64 = (64 - TABLE_PAGES) * 48;
 /// `irq=msi` in a manifest.
 pub const IRQ_MSI: u64 = u64::MAX;
 
@@ -77,6 +78,11 @@ pub struct Manifest<'a> {
     /// the user's documents (the Files app), not only files picked for
     /// it. A permission the app declares, shown to the user.
     pub documents: bool,
+    /// `grow=N`: the heap may grow to N pages while the cell runs (the
+    /// supervisor's `GROW`), for a window the user makes larger. Memory
+    /// is lent from a pool only when asked for, and goes back when the
+    /// cell stops. 0: the heap stays at `heap=`.
+    pub grow: u64,
 }
 
 impl Manifest<'_> {
@@ -136,11 +142,19 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "app" => m.app = v == "yes",
             "sysinfo" => m.sysinfo = v == "yes",
             "documents" => m.documents = v == "yes",
+            "grow" => m.grow = number(v)?,
             _ => return Err("unknown manifest key"),
         }
     }
     if m.name.is_empty() || m.heap > HEAP_MAX {
         return Err("manifest needs a name and at most HEAP_MAX heap pages");
+    }
+    if m.grow > HEAP_MAX || (m.grow != 0 && m.grow < m.heap) {
+        return Err("grow= must lie between heap= and HEAP_MAX");
+    }
+    if m.grow != 0 && m.checkpoint {
+        // Checkpoints cover the pages a cell starts with, not lent ones.
+        return Err("grow= and checkpoint=yes do not go together");
     }
     if m.memory > MAX_MEMORY || m.slots > MAX_SLOTS {
         return Err("manifest asks for more memory= or slots= than a cell may have");
@@ -246,10 +260,22 @@ pub fn may_call(app: bool, sysinfo: bool, launcher: bool, serves: bool, c: Call)
 
 /// Pages of a cell's capability table, besides the extra ones below.
 pub const TABLE_PAGES: u64 = 4;
-/// Pages of a cell's address-space object (its page tables).
+/// Pages of a cell's address-space object (its page tables), before
+/// what [`space_pages`] adds for a large heap or many received frames.
 pub const SPACE_PAGES: u64 = 24;
 /// Pages of a native cell's stack.
 pub const STACK_PAGES: u64 = 16;
+/// Pages of a cell's address-space object: [`SPACE_PAGES`] covers a heap
+/// of up to 512 pages; add a page table for each 512 heap pages beyond
+/// (`grow=` included), and for each 512 frames it may receive and map
+/// (`slots=`). The launcher (the compositor) maps each client's frames
+/// in a region of its own, so each of its 8 clients may start a table.
+pub fn space_pages(m: &Manifest) -> u64 {
+    let heap = m.heap.max(m.grow).div_ceil(512).saturating_sub(1);
+    let received = m.slots.div_ceil(512) + if m.launcher { 8 } else { 0 };
+    SPACE_PAGES + heap + received
+}
+
 /// Pages a cell's grants may take besides what [`cell_pages`] counts
 /// (configuration-space copy, I/O space, notifications), with room to spare.
 pub const GRANT_PAGES: u64 = 16;
@@ -259,7 +285,8 @@ pub const GRANT_PAGES: u64 = 16;
 /// slots it asks for with `slots=` (a compositor receives every page of
 /// its clients' surfaces).
 pub fn table_pages(m: &Manifest) -> u64 {
-    TABLE_PAGES + (2 * m.memory + m.slots + m.heap.saturating_sub(BASE_HEAP_SLOTS)).div_ceil(48)
+    let heap = m.heap.max(m.grow);
+    TABLE_PAGES + (2 * m.memory + m.slots + heap.saturating_sub(BASE_HEAP_SLOTS)).div_ceil(48)
 }
 
 /// Heap pages whose frame copies fit in the base table (slots 48 to 191,
@@ -274,7 +301,7 @@ pub fn cell_pages(m: &Manifest, code: u64, data: u64) -> u64 {
     let shadows = if m.checkpoint { writable } else { 0 };
     // Table, space, thread, code, writable pages, IPC buffer, shadows,
     // its own memory, grants.
-    table_pages(m) + SPACE_PAGES + 1 + code + writable + 1 + shadows + m.memory + GRANT_PAGES
+    table_pages(m) + space_pages(m) + 1 + code + writable + 1 + shadows + m.memory + GRANT_PAGES
 }
 
 /// What the supervisor knows about a pair asked to fuse (`client>server`).
@@ -424,6 +451,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grow_lies_between_heap_and_the_maximum() {
+        let m = parse("name=notes\napp=yes\nuses=display\nheap=209\ngrow=707\n").unwrap();
+        assert_eq!((m.heap, m.grow), (209, 707));
+        assert!(table_pages(&m) > table_pages(&Manifest { grow: 0, ..m }));
+        assert!(parse("name=x\nheap=4\ngrow=8\ncheckpoint=yes\n").is_err());
+        assert!(parse("name=x\nheap=10\ngrow=5\n").is_err());
+        assert!(parse("name=x\nheap=10\ngrow=769\n").is_err());
+    }
+
+    #[test]
     fn manifests() {
         let m = parse("name=kv\nprovides=kv\ncheckpoint=yes\nuses=console,net?\nheap=3\n").unwrap();
         assert_eq!((m.name, m.provides, m.heap, m.checkpoint), ("kv", Some("kv"), 3, true));
@@ -439,9 +476,9 @@ mod tests {
         for bad in [
             "",
             "provides=x\n",
-            "name=x\nheap=257\n",
+            "name=x\nheap=769\n",
             "name=x\nmemory=513\n",
-            "name=x\nslots=1025\n",
+            "name=x\nslots=2881\n",
             "name=x\nwhat=1\n",
             "name=x\nnoequals\n",
             "name=x\nports=1\n",
@@ -463,7 +500,12 @@ mod tests {
         assert_eq!(cell_pages(&m, 10, 5), 4 + 24 + 1 + 10 + 23 + 1 + 16);
         let c = parse("name=x\nheap=2\ncheckpoint=yes\nmemory=48\nslots=48\n").unwrap();
         assert_eq!(table_pages(&c), 4 + 3);
-        assert_eq!(cell_pages(&c, 10, 5), 7 + 24 + 1 + 10 + 23 + 1 + 23 + 48 + 16);
+        // 1 more space page for the 48 frames it may receive.
+        assert_eq!(cell_pages(&c, 10, 5), 7 + 25 + 1 + 10 + 23 + 1 + 23 + 48 + 16);
+        let app = parse("name=x\napp=yes\nheap=209\ngrow=707\n").unwrap();
+        assert_eq!(space_pages(&app), 25);
+        let compositor = parse("name=c\nlauncher=yes\nslots=2880\n").unwrap();
+        assert_eq!(space_pages(&compositor), 24 + 6 + 8);
     }
 
     #[test]

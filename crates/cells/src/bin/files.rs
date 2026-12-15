@@ -16,15 +16,19 @@ use interfaces::{FS_NAME, Files, FilesClient, files};
 use rt::cell::{self, HEAP_FRAMES, heap};
 use rt::sys;
 
-rt::manifest!(b"name=files\napp=yes\ndocuments=yes\nuses=display,files\nheap=248\nstart=demand\nnotify=yes\n");
+rt::manifest!(
+    b"name=files\napp=yes\ndocuments=yes\nuses=display,files\nheap=248\ngrow=707\nstart=demand\nnotify=yes\n"
+);
 rt::cell_main!(main);
 
 const W: i32 = 600;
 const H: i32 = 420;
-/// The heap page after the window's surface: the frame shared with the
+/// Heap page 0, before the window's surface: the frame shared with the
 /// documents service.
-const FRAME_PAGE: u64 = 247;
-const _: () = assert!((W * H * 4) as u64 <= FRAME_PAGE * 4096);
+const FRAME_PAGE: u64 = 0;
+// The window's surface starts at heap page 1 and grows from `heap=`.
+const _: () = assert!(1 + cells::window::pages_for(W as u32, H as u32) == 248);
+const _: () = assert!(1 + cells::window::MAX_PAGES == 707);
 const PATH_MAX: usize = files::PATH_MAX;
 const MAX: usize = 64;
 
@@ -33,10 +37,16 @@ const UP: Button = Button::new(Rect::new(10, 9, 52, 30), "Up");
 const NEW: Button = Button::new(Rect::new(70, 9, 100, 30), "New folder");
 const RENAME: Button = Button::new(Rect::new(178, 9, 76, 30), "Rename");
 const DELETE: Button = Button::new(Rect::new(262, 9, 70, 30), "Delete");
-const LIST: Rect = Rect::new(0, BAR + 28, W, H - BAR - 28 - 48);
-const FIELD: Rect = Rect::new(12, H - 40, W - 216, 30);
-const OK: Button = Button { r: Rect::new(W - 196, H - 40, 88, 30), label: "OK", primary: true };
-const CANCEL: Button = Button::new(Rect::new(W - 100, H - 40, 88, 30), "Cancel");
+/// The list, the name field and the OK and Cancel buttons, for a
+/// window of `w` x `h`.
+fn layout(w: i32, h: i32) -> (Rect, Rect, Button, Button) {
+    (
+        Rect::new(0, BAR + 28, w, h - BAR - 28 - 48),
+        Rect::new(12, h - 40, w - 216, 30),
+        Button { r: Rect::new(w - 196, h - 40, 88, 30), label: "OK", primary: true },
+        Button::new(Rect::new(w - 100, h - 40, 88, 30), "Cancel"),
+    )
+}
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -104,12 +114,18 @@ impl App {
         self.list.show_selected();
     }
 
+    fn layout(&self) -> (Rect, Rect, Button, Button) {
+        layout(self.win.surface.w as i32, self.win.surface.h as i32)
+    }
+
     fn draw(&mut self) {
         let t = &LIGHT;
         let (px, py) = self.pointer;
+        let (_, field, ok, cancel) = self.layout();
         let s = &mut self.win.surface;
-        s.fill(Rect::new(0, 0, W, BAR), t.panel);
-        s.fill(Rect::new(0, BAR - 1, W, 1), t.border);
+        let (w, h) = (s.w as i32, s.h as i32);
+        s.fill(Rect::new(0, 0, w, BAR), t.panel);
+        s.fill(Rect::new(0, BAR - 1, w, 1), t.border);
         let sel = self.list.selected.is_some();
         for b in [UP, NEW, RENAME, DELETE] {
             b.draw(s, t, b.hit(px, py), false);
@@ -122,7 +138,7 @@ impl App {
         if self.dir.n == 0 {
             s.shade(UP.r, t.panel, 140);
         }
-        s.fill(Rect::new(0, BAR, W, 28), t.bg);
+        s.fill(Rect::new(0, BAR, w, 28), t.bg);
         let x = s.text(&SANS_BOLD, 12, BAR + 6, "Documents", t.text);
         if self.dir.n > 0 {
             let x = s.text(&SANS, x, BAR + 6, " / ", t.muted);
@@ -148,11 +164,11 @@ impl App {
             }
         });
         if self.list.count == 0 {
-            s.text(&SANS, 16, LIST.y + 14, "This folder is empty.", t.muted);
+            s.text(&SANS, 16, self.list.r.y + 14, "This folder is empty.", t.muted);
         }
-        let foot = Rect::new(0, H - 48, W, 48);
+        let foot = Rect::new(0, h - 48, w, 48);
         s.fill(foot, t.panel);
-        s.fill(Rect::new(0, foot.y, W, 1), t.border);
+        s.fill(Rect::new(0, foot.y, w, 1), t.border);
         if self.prompt == Prompt::None {
             let y = foot.y + (48 - i32::from(SANS.line)) / 2;
             let x = s.number(&SANS, 12, y, self.list.count as u64, t.muted);
@@ -163,9 +179,9 @@ impl App {
             }
         } else {
             let hint = if self.prompt == Prompt::NewFolder { "folder name" } else { "new name" };
-            self.field.draw(s, t, FIELD, true, hint);
-            OK.draw(s, t, OK.hit(px, py), false);
-            CANCEL.draw(s, t, CANCEL.hit(px, py), false);
+            self.field.draw(s, t, field, true, hint);
+            ok.draw(s, t, ok.hit(px, py), false);
+            cancel.draw(s, t, cancel.hit(px, py), false);
         }
         self.win.present_all();
     }
@@ -257,6 +273,7 @@ impl App {
 
     /// Handles one event; returns whether to redraw.
     fn event(&mut self, e: Event) -> bool {
+        let (_, field, ok, cancel) = self.layout();
         match e {
             Event::Key { ch, code, .. } if self.prompt != Prompt::None => {
                 match code {
@@ -293,17 +310,17 @@ impl App {
                     if double && self.items[row].folder() {
                         self.enter(self.items[row]);
                     }
-                } else if self.prompt != Prompt::None && FIELD.has(x, y) {
-                    self.field.click(FIELD, x);
+                } else if self.prompt != Prompt::None && field.has(x, y) {
+                    self.field.click(field, x);
                 }
                 true
             }
             Event::Button { x, y, down: false, button: 0 } => {
                 let p = self.press;
                 if self.prompt != Prompt::None {
-                    if OK.clicked(p, x, y) {
+                    if ok.clicked(p, x, y) {
                         self.confirm();
-                    } else if CANCEL.clicked(p, x, y) {
+                    } else if cancel.clicked(p, x, y) {
                         self.prompt = Prompt::None;
                     }
                 } else if UP.clicked(p, x, y) && self.dir.n > 0 {
@@ -326,7 +343,7 @@ impl App {
             Event::Motion { x, y } => {
                 let key = |p: (i32, i32)| {
                     let (x, y) = p;
-                    (self.list.hit(x, y), [UP, NEW, RENAME, DELETE, OK, CANCEL].map(|b| b.hit(x, y)))
+                    (self.list.hit(x, y), [UP, NEW, RENAME, DELETE, ok, cancel].map(|b| b.hit(x, y)))
                 };
                 let before = key(self.pointer);
                 self.pointer = (x, y);
@@ -337,13 +354,19 @@ impl App {
                 true
             }
             Event::Wheel(d) => self.list.scroll(d * 2),
+            Event::Resize { w, h } => {
+                self.win.set_size(w, h);
+                self.list.r = layout(w as i32, h as i32).0;
+                self.list.show_selected();
+                true
+            }
             _ => false,
         }
     }
 }
 
 fn main() -> ! {
-    let win = match Window::open(W as u32, H as u32, b"Files") {
+    let win = match Window::open_resizable(W as u32, H as u32, b"Files") {
         Ok(w) => w,
         Err(e) => panic!("files: no window ({e})"),
     };
@@ -356,7 +379,7 @@ fn main() -> ! {
         docs,
         dir: Item { path: [0; PATH_MAX], n: 0, size: 0 },
         items: [Item { path: [0; PATH_MAX], n: 0, size: 0 }; MAX],
-        list: List::new(LIST, 30),
+        list: List::new(layout(W, H).0, 30),
         prompt: Prompt::None,
         field: TextField::default(),
         pointer: (-1, -1),

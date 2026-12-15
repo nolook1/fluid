@@ -23,16 +23,18 @@ use rt::idl::err;
 use rt::sys;
 
 rt::manifest!(
-    b"name=terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files\nheap=251\nstart=demand\nnotify=yes\n"
+    b"name=terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files\nheap=251\ngrow=707\nstart=demand\nnotify=yes\n"
 );
 rt::cell_main!(main);
 
 const W: i32 = 640;
 const H: i32 = 400;
-/// The heap page after the window's surface: the frame shared with the
+/// Heap page 0, before the window's surface: the frame shared with the
 /// documents service.
-const FRAME_PAGE: u64 = 250;
-const _: () = assert!((W * H * 4) as u64 <= FRAME_PAGE * 4096);
+const FRAME_PAGE: u64 = 0;
+// The window's surface starts at heap page 1 and grows from `heap=`.
+const _: () = assert!(1 + cells::window::pages_for(W as u32, H as u32) == 251);
+const _: () = assert!(1 + cells::window::MAX_PAGES == 707);
 
 const PAD: i32 = 8;
 /// Scrollback: lines kept, and the longest line stored (longer lines
@@ -208,11 +210,11 @@ struct Term {
 }
 
 impl Term {
-    fn cols() -> usize {
-        (((W - 2 * PAD) as u32 / MONO.width("M").max(1)) as usize).min(COLS)
+    fn cols(&self) -> usize {
+        (((self.win.surface.w as i32 - 2 * PAD).max(8) as u32 / MONO.width("M").max(1)) as usize).clamp(1, COLS)
     }
-    fn rows() -> usize {
-        ((H - 2 * PAD) / i32::from(MONO.line)) as usize
+    fn rows(&self) -> usize {
+        ((self.win.surface.h as i32 - 2 * PAD) / i32::from(MONO.line)).max(2) as usize
     }
 
     fn push(&mut self, line: &[u8], color: u32) {
@@ -253,7 +255,7 @@ impl Term {
     }
     /// Shows `text` on screen, wrapped at the window's width.
     fn show(&mut self, text: &str, color: u32) {
-        let cols = Self::cols();
+        let cols = self.cols();
         let mut rest = text;
         loop {
             let cut = line_cut(rest, cols);
@@ -552,7 +554,7 @@ impl Term {
                                 let mut from = at;
                                 loop {
                                     let t = core::str::from_utf8(&self.file[from..end]).unwrap_or("(not text)");
-                                    let c = line_cut(t, Self::cols());
+                                    let c = line_cut(t, self.cols());
                                     let mut piece = [0u8; COLS];
                                     piece[..c].copy_from_slice(&t.as_bytes()[..c]);
                                     let done = c == t.len() || t == "(not text)";
@@ -704,8 +706,8 @@ impl Term {
                     None => self.input.clear(),
                 }
             }
-            ui::key::PAGE_UP => self.back = (self.back + Self::rows() / 2).min(self.count.saturating_sub(1)),
-            ui::key::PAGE_DOWN => self.back = self.back.saturating_sub(Self::rows() / 2),
+            ui::key::PAGE_UP => self.back = (self.back + self.rows() / 2).min(self.count.saturating_sub(1)),
+            ui::key::PAGE_DOWN => self.back = self.back.saturating_sub(self.rows() / 2),
             _ if ctrl => return false,
             _ => {
                 if !self.input.edit_key(ch, code) {
@@ -718,9 +720,9 @@ impl Term {
     }
 
     fn draw(&mut self) {
+        let rows = self.rows();
         let s = &mut self.win.surface;
         s.fill(s.bounds(), BG);
-        let rows = Self::rows();
         let line_h = i32::from(MONO.line);
         // The newest lines, then the prompt, at the bottom when not
         // scrolled back.
@@ -747,7 +749,7 @@ impl Term {
             let x = s.text(&MONO, PAD, y, core::str::from_utf8(&p[..pn]).unwrap_or("$ "), PROMPT);
             let input = self.input.as_str();
             // A long command scrolls left so the caret stays in view.
-            let right = W - PAD - 2;
+            let right = s.w as i32 - PAD - 2;
             let caret = x + MONO.width(&input[..self.input.caret]) as i32;
             let shift = (caret - right).max(0);
             s.clip_to(Rect::new(x, y, right + 2 - x, line_h));
@@ -768,7 +770,7 @@ impl Term {
 }
 
 fn main() -> ! {
-    let win = match Window::open(W as u32, H as u32, b"Terminal") {
+    let win = match Window::open_resizable(W as u32, H as u32, b"Terminal") {
         Ok(w) => w,
         Err(e) => panic!("terminal: no window ({e})"),
     };
@@ -810,6 +812,10 @@ fn main() -> ! {
                 }
                 Event::Focus(f) => {
                     t.focused = f;
+                    redraw = true;
+                }
+                Event::Resize { w, h } => {
+                    t.win.set_size(w, h);
                     redraw = true;
                 }
                 _ => {}

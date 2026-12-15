@@ -113,8 +113,11 @@ pub struct Surface {
 
 impl Surface {
     /// # Safety
-    /// `px` must point at `w * h` writable pixels that live as long as
-    /// the surface.
+    /// Every pixel inside the clip (row `y`, column `x` at
+    /// `px + y * w + x`) must be writable for as long as the surface
+    /// lives: with the full clip, `px` points at `w * h` pixels. A
+    /// surface may stand for a strip of a larger one (`px` then lies
+    /// before its buffer), provided its clip stays inside the strip.
     pub const unsafe fn new(px: *mut u32, w: u32, h: u32) -> Surface {
         Surface { px, w, h, clip: Rect { x: 0, y: 0, w: w as i32, h: h as i32 } }
     }
@@ -135,7 +138,7 @@ impl Surface {
     fn at(&self, x: i32, y: i32) -> Option<*mut u32> {
         // SAFETY (for callers that dereference): inside the clip, which
         // lies inside the surface's w * h pixels.
-        self.clip.has(x, y).then(|| unsafe { self.px.add((y as u32 * self.w + x as u32) as usize) })
+        self.clip.has(x, y).then(|| self.px.wrapping_add((y as u32 * self.w + x as u32) as usize))
     }
 
     pub fn get(&self, x: i32, y: i32) -> u32 {
@@ -167,7 +170,7 @@ impl Surface {
         let Some(r) = r.and(self.clip) else { return };
         for y in r.y..r.y + r.h {
             // SAFETY: the row lies inside the clip, inside the surface.
-            let row = unsafe { self.px.add((y as u32 * self.w) as usize) };
+            let row = self.px.wrapping_add((y as u32 * self.w) as usize);
             for x in r.x..r.x + r.w {
                 // SAFETY: as above.
                 unsafe { core::ptr::write_volatile(row.add(x as usize), rgb) };
@@ -703,7 +706,7 @@ impl<const N: usize> Editor<N> {
         moved
     }
 
-    fn scroll_to_caret(&mut self, r: Rect) {
+    pub fn scroll_to_caret(&mut self, r: Rect) {
         let (line, _, _) = self.caret_pos(Self::width(r));
         let rows = self.rows(r);
         if line < self.top {

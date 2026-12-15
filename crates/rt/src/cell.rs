@@ -51,6 +51,17 @@ pub mod cellinfo {
 /// a launcher can start it again.
 pub const EXIT: u64 = 0xe417;
 
+/// To the supervisor, from a cell whose manifest says `grow=N`: map heap
+/// pages up to `words[0]` (at most N), lent from a pool, for a window
+/// the user made larger. Replies 0, or [`REFUSED`]. The pages go back
+/// when the cell stops.
+pub const GROW: u64 = 0x960e;
+
+/// Asks for the heap to reach `pages` pages (see [`GROW`]).
+pub fn grow(pages: u64) -> bool {
+    crate::sys::call(SUPERVISOR, GROW, [pages, 0, 0, 0]).is_ok_and(|m| m.words[0] == 0)
+}
+
 /// Ends this cell: asks the supervisor to stop it, which never returns.
 pub fn exit() -> ! {
     let _ = crate::sys::call(SUPERVISOR, EXIT, [0; 4]);
@@ -104,10 +115,10 @@ pub const FIRST_FREE: u64 = 24;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
-/// Most heap pages a manifest may ask for (1 MiB: an app's window
-/// surface lives here). IR cells in the sandbox may have at most
-/// [`crate::sandbox::IR_HEAP_MAX`].
-pub const HEAP_MAX: u64 = 256;
+/// Most heap pages a manifest may ask for (3 MiB: an app's window
+/// surface lives here, up to the whole screen below the top bar). IR
+/// cells in the sandbox may have at most [`crate::sandbox::IR_HEAP_MAX`].
+pub const HEAP_MAX: u64 = 768;
 
 /// Where the heap pages are mapped.
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;

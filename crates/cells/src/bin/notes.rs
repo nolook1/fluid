@@ -16,7 +16,7 @@ use interfaces::{FS_DATA, FS_MAX_DATA, FS_NAME, Files, FilesClient, files};
 use rt::cell::{self, HEAP_FRAMES, heap};
 use rt::idl::err;
 
-rt::manifest!(b"name=notes\napp=yes\nuses=display,files\nheap=209\nstart=demand\nnotify=yes\n");
+rt::manifest!(b"name=notes\napp=yes\nuses=display,files\nheap=209\ngrow=707\nstart=demand\nnotify=yes\n");
 rt::cell_main!(main);
 
 const W: i32 = 560;
@@ -27,11 +27,13 @@ const CLEAR: Button = Button::new(Rect::new(10, 8, 72, 28), "Clear");
 const OPEN: Button = Button::new(Rect::new(90, 8, 72, 28), "Open");
 const SAVE: Button = Button::new(Rect::new(170, 8, 72, 28), "Save");
 const BUTTONS: [Button; 3] = [CLEAR, OPEN, SAVE];
-const EDIT: Rect = Rect::new(0, BAR, W, H - BAR - STATUS);
-/// The heap page after the window's surface: the frame shared with the
+
+/// Heap page 0, before the window's surface: the frame shared with the
 /// documents service.
-const FRAME_PAGE: u64 = 208;
-const _: () = assert!((W * H * 4) as u64 <= FRAME_PAGE * 4096);
+const FRAME_PAGE: u64 = 0;
+// The window's surface starts at heap page 1 and grows from `heap=`.
+const _: () = assert!(1 + cells::window::pages_for(W as u32, H as u32) == 209);
+const _: () = assert!(1 + cells::window::MAX_PAGES == 707);
 
 fn frame() -> &'static mut [u8; 4096] {
     // SAFETY: heap page FRAME_PAGE is this cell's own, mapped read-write
@@ -61,8 +63,10 @@ impl Notes {
     fn draw(&mut self) {
         let t = &LIGHT;
         let s = &mut self.win.surface;
-        s.fill(Rect::new(0, 0, W, BAR), t.panel);
-        s.fill(Rect::new(0, BAR - 1, W, 1), t.border);
+        let (w, h) = (s.w as i32, s.h as i32);
+        let edit = Rect::new(0, BAR, w, h - BAR - STATUS);
+        s.fill(Rect::new(0, 0, w, BAR), t.panel);
+        s.fill(Rect::new(0, BAR - 1, w, 1), t.border);
         let (px, py) = self.pointer;
         for b in BUTTONS {
             b.draw(s, t, b.hit(px, py), self.down && b.hit(px, py));
@@ -70,10 +74,10 @@ impl Notes {
         if self.docs.is_none() {
             s.shade(OPEN.r.union(SAVE.r), t.panel, 140);
         }
-        self.ed.draw(s, t, EDIT, self.focused);
-        let st = Rect::new(0, H - STATUS, W, STATUS);
+        self.ed.draw(s, t, edit, self.focused);
+        let st = Rect::new(0, h - STATUS, w, STATUS);
         s.fill(st, t.panel);
-        s.fill(Rect::new(0, st.y, W, 1), t.border);
+        s.fill(Rect::new(0, st.y, w, 1), t.border);
         let text = self.ed.text.as_str();
         let lines = text.bytes().filter(|&b| b == b'\n').count() as u64 + 1;
         let y = st.y + (STATUS - i32::from(SANS.line)) / 2;
@@ -96,8 +100,15 @@ impl Notes {
         self.win.present_all();
     }
 
+    /// The editor's box, below the buttons and above the status bar.
+    fn edit(&self) -> Rect {
+        let s = &self.win.surface;
+        Rect::new(0, BAR, s.w as i32, s.h as i32 - BAR - STATUS)
+    }
+
     /// Handles one event; returns whether to redraw.
     fn event(&mut self, e: Event) -> bool {
+        let edit = self.edit();
         match e {
             // Ctrl+O and Ctrl+S.
             Event::Key { code: 24, mods, .. } if mods & ui::key::CTRL != 0 => {
@@ -116,7 +127,7 @@ impl Notes {
                     let start = t[..at].rfind('\n').map_or(0, |i| i + 1);
                     rt::println!("notes: line {:?}", &t[start..at]);
                 }
-                let changed = self.ed.key(EDIT, ch, code);
+                let changed = self.ed.key(edit, ch, code);
                 self.dirty |= changed && (ch.is_some() || code == ui::key::BACKSPACE || code == ui::key::DELETE);
                 changed
             }
@@ -126,8 +137,8 @@ impl Notes {
                     self.press = (x, y);
                 }
                 let p = self.press;
-                if down && EDIT.has(x, y) {
-                    self.ed.click(EDIT, x, y);
+                if down && edit.has(x, y) {
+                    self.ed.click(edit, x, y);
                 } else if !down && CLEAR.clicked(p, x, y) {
                     self.ed.text.clear();
                     self.ed.top = 0;
@@ -148,9 +159,16 @@ impl Notes {
                 self.pointer = (-1, -1);
                 true
             }
-            Event::Wheel(d) => self.ed.scroll(EDIT, d * 3),
+            Event::Wheel(d) => self.ed.scroll(edit, d * 3),
             Event::Focus(f) => {
                 self.focused = f;
+                true
+            }
+            Event::Resize { w, h } => {
+                self.win.set_size(w, h);
+                // Keep the caret in view in the new box.
+                let edit = self.edit();
+                self.ed.scroll_to_caret(edit);
                 true
             }
             _ => false,
@@ -242,7 +260,7 @@ impl Notes {
 }
 
 fn main() -> ! {
-    let win = match Window::open(W as u32, H as u32, b"Notes") {
+    let win = match Window::open_resizable(W as u32, H as u32, b"Notes") {
         Ok(w) => w,
         Err(e) => panic!("notes: no window ({e})"),
     };

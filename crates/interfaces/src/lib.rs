@@ -103,7 +103,9 @@ rt::interface! {
         /// pressed twice is not the same as once.
         3 Irreversible fn input(kind, code, value);
         /// Opens a window of `w | h << 16` pixels over the attached
-        /// surface, titled by up to 16 bytes in `t0`, `t1`. Returns its id.
+        /// surface, titled by up to 16 bytes in `t0`, `t1`. With
+        /// [`RESIZABLE`] set the user may resize it, up to what the
+        /// attached surface holds. Returns its id.
         4 Irreversible fn open(wh, t0, t1);
         /// The client drew the rectangle `x | y << 16`, `w | h << 16` of its
         /// surface: show it.
@@ -119,8 +121,14 @@ rt::interface! {
         /// app does this before it exits, so the compositor never reads
         /// frames that are about to go away).
         9 Irreversible fn close();
+        /// The window has redrawn itself at `w | h << 16` (after a
+        /// [`event::RESIZE`]): show it at that size.
+        10 Idempotent fn resized(wh);
     }
 }
+
+/// In `Compositor::open`'s `wh`: the user may resize the window.
+pub const RESIZABLE: u64 = 1 << 32;
 
 /// Events from the compositor to a window: `kind << 56 | a << 32 | b`.
 /// Points are in window pixels, `a = x | y << 12`.
@@ -145,6 +153,10 @@ pub mod event {
     pub const FOCUS: u64 = 6;
     /// The pointer left the window.
     pub const LEAVE: u64 = 7;
+    /// The user resized the window: `b` is the new `w | h << 16`. The
+    /// window redraws at that size and calls `Compositor::resized`; until
+    /// then the compositor shows the old size.
+    pub const RESIZE: u64 = 8;
 
     pub const SHIFT: u64 = 1;
     pub const CTRL: u64 = 2;
