@@ -720,7 +720,7 @@ impl Term {
     }
 
     fn draw(&mut self) {
-        let rows = self.rows();
+        let (rows, cols) = (self.rows(), self.cols());
         let s = &mut self.win.surface;
         s.fill(s.bounds(), BG);
         let line_h = i32::from(MONO.line);
@@ -737,16 +737,19 @@ impl Term {
             y += line_h;
         }
         if self.back == 0 {
-            let mut p = [0u8; 64];
-            let pn = {
-                let cwd = self.cwd.bytes();
-                p[0] = b'/';
-                let m = cwd.len().min(48);
-                p[1..1 + m].copy_from_slice(&cwd[..m]);
-                p[1 + m..3 + m].copy_from_slice(b"$ ");
-                3 + m
+            // The prompt takes at most a third of the line (the end of a
+            // long folder name), so the command always has room.
+            let cwd = core::str::from_utf8(self.cwd.bytes()).unwrap_or("");
+            let room = (cols / 3).max(6);
+            let (lead, tail) = if cwd.chars().count() + 1 > room {
+                let skip = cwd.chars().count() + 3 - room;
+                ("..", cwd.char_indices().nth(skip).map_or("", |(k, _)| &cwd[k..]))
+            } else {
+                ("/", cwd)
             };
-            let x = s.text(&MONO, PAD, y, core::str::from_utf8(&p[..pn]).unwrap_or("$ "), PROMPT);
+            let x = s.text(&MONO, PAD, y, lead, PROMPT);
+            let x = s.text(&MONO, x, y, tail, PROMPT);
+            let x = s.text(&MONO, x, y, "$ ", PROMPT);
             let input = self.input.as_str();
             // A long command scrolls left so the caret stays in view.
             let right = s.w as i32 - PAD - 2;

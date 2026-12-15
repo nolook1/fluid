@@ -653,10 +653,16 @@ impl Desktop {
             }
         }
         if c.len == QUEUE {
-            return; // a client that does not read its events loses new ones
+            // A client that does not read its events loses new ones, but
+            // never a size request: the compositor waits for its answer.
+            if event::kind(e) != event::RESIZE {
+                return;
+            }
+            c.queue[(c.head + c.len - 1) % QUEUE] = e;
+        } else {
+            c.queue[(c.head + c.len) % QUEUE] = e;
+            c.len += 1;
         }
-        c.queue[(c.head + c.len) % QUEUE] = e;
-        c.len += 1;
         self.events += 1;
         if c.note != 0 {
             let _ = sys::signal(c.note);

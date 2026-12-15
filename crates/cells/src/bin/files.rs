@@ -35,6 +35,8 @@ const MAX: usize = 64;
 const BAR: i32 = 48;
 const UP: Button = Button::new(Rect::new(10, 9, 52, 30), "Up");
 const NEW: Button = Button::new(Rect::new(70, 9, 100, 30), "New folder");
+/// The toolbar's width: Files stays at least this wide.
+const MIN_W: u32 = 340;
 const RENAME: Button = Button::new(Rect::new(178, 9, 76, 30), "Rename");
 const DELETE: Button = Button::new(Rect::new(262, 9, 70, 30), "Delete");
 /// The list, the name field and the OK and Cancel buttons, for a
@@ -355,8 +357,10 @@ impl App {
             }
             Event::Wheel(d) => self.list.scroll(d * 2),
             Event::Resize { w, h } => {
-                self.win.set_size(w, h);
-                self.list.r = layout(w as i32, h as i32).0;
+                // Never narrower than the toolbar; the compositor shows
+                // the size the app answers with.
+                self.win.set_size(w.max(MIN_W), h);
+                self.list.r = self.layout().0;
                 self.list.show_selected();
                 true
             }

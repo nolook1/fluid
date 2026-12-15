@@ -27,7 +27,9 @@ pub const HEAP_MAX: u64 = 768;
 pub const MAX_MEMORY: u64 = 512;
 /// Most extra slots a manifest's `slots=` may ask for: what a table of
 /// 64 pages (the substrate's largest) holds besides the base table.
-pub const MAX_SLOTS: u64 = (64 - TABLE_PAGES) * 48;
+pub const MAX_SLOTS: u64 = (MAX_TABLE_PAGES - TABLE_PAGES) * 48;
+/// The largest capability table the substrate makes, in pages.
+pub const MAX_TABLE_PAGES: u64 = 64;
 /// `irq=msi` in a manifest.
 pub const IRQ_MSI: u64 = u64::MAX;
 
@@ -158,6 +160,10 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     }
     if m.memory > MAX_MEMORY || m.slots > MAX_SLOTS {
         return Err("manifest asks for more memory= or slots= than a cell may have");
+    }
+    if table_pages(&m) > MAX_TABLE_PAGES {
+        // memory=, slots= and heap= share one capability table.
+        return Err("manifest's memory=, slots= and heap= together need too large a table");
     }
     if m.outbox && m.provides.is_none() {
         return Err("outbox=yes needs provides=");
@@ -456,6 +462,10 @@ mod tests {
         assert_eq!((m.heap, m.grow), (209, 707));
         assert!(table_pages(&m) > table_pages(&Manifest { grow: 0, ..m }));
         assert!(parse("name=x\nheap=4\ngrow=8\ncheckpoint=yes\n").is_err());
+        // Every manifest parse accepts fits in one table.
+        assert!(parse("name=x\nslots=2880\n").is_ok());
+        assert!(parse("name=x\nslots=2880\nmemory=1\n").is_err());
+        assert!(parse("name=x\nslots=2832\nheap=768\n").is_err());
         assert!(parse("name=x\nheap=10\ngrow=5\n").is_err());
         assert!(parse("name=x\nheap=10\ngrow=769\n").is_err());
     }
