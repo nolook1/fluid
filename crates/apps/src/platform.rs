@@ -423,11 +423,15 @@ impl Platform {
     pub fn input(&mut self, now: bool) -> bool {
         let mut open = true;
         loop {
+            // Any window event wakes a frame, even one egui does not
+            // see (a resize).
+            let mut any = false;
             while let Some(e) = self.win.poll() {
                 open &= self.event(e);
+                any = true;
             }
             self.actions();
-            if now || !self.events.is_empty() || !open {
+            if now || any || !self.events.is_empty() || !open {
                 return open;
             }
             let _ = rt::sys::wait(rt::cell::IRQ_NOTE);
