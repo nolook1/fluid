@@ -23,11 +23,12 @@ use core::ptr::{read_volatile, write_volatile};
 use interfaces::{Audio, audio, serve_audio};
 use rt::cell::{self, heap};
 use rt::idl::err;
+use rt::outbox::Repeat;
 use rt::sys;
 
 // Pages 0-2: control queue. 3-5: transmit queue. 6: control requests and
 // responses, and the transfer headers. 7-10: sample buffers.
-rt::manifest!(b"name=audio\nprovides=audio\npci=1af4:1059\nheap=11\nstart=demand\n");
+rt::manifest!(b"name=audio\nprovides=audio\npci=1af4:1059\nheap=11\nstart=demand\noutbox=yes\n");
 rt::cell_main!(main);
 
 const CONTROLQ: u16 = 0;
@@ -68,6 +69,8 @@ struct Driver {
     shared: Option<u64>,
     /// Frames attached so far (each at its own I/O address).
     attached: u64,
+    /// Test: crash halfway through the sound being played.
+    crash_during: bool,
 }
 
 fn wr32(at: u64, v: u32) {
@@ -150,6 +153,9 @@ impl Driver {
                         self.stream_call(R_PCM_START)?;
                         started = true;
                     }
+                    if self.crash_during && started && next * 2 >= frames {
+                        panic!("audio: test crash halfway through a sound");
+                    }
                 }
                 _ => match self.tx.take_used() {
                     Some((id, _)) => {
@@ -177,21 +183,35 @@ impl Audio for Driver {
         if hz == 0 || hz > audio::RATE / 2 || ms > 10_000 {
             return Err(err::INVALID);
         }
-        let level = level.min(32767) as i16;
+        // Test crashes, never on a replay.
+        let fresh = !rt::outbox::replaying();
+        self.crash_during = fresh && level & audio::CRASH_DURING != 0;
+        let crash_after = fresh && level & audio::CRASH_AFTER != 0;
+        let level = (level & 0x7fff) as i16;
         let period = audio::RATE / hz;
         let frames = audio::RATE * ms / 1000;
         let at = |k: u64| heap(FIRST_SAMPLES + k);
-        self.play_frames(frames, |k, first, n| {
-            for i in 0..n {
-                let phase = (first + i) % period;
-                let v = if phase * 2 < period { level } else { -level };
-                let s = u32::from(v as u16);
-                // SAFETY: sample page k is mapped read-write and not in
-                // the device's hands (it is free).
-                unsafe { write_volatile((at(k) + i * FRAME_BYTES) as *mut u32, s | s << 16) };
-            }
-            0
-        })
+        // The sound happens at most once per request: a replay after a
+        // crash finds it in the outbox. If the crash came while it was
+        // playing, nobody knows how much was heard, and playing it again
+        // would be a second sound: the replay answers `UNCERTAIN`.
+        let r = rt::outbox::device(Repeat::Never, || {
+            self.play_frames(frames, |k, first, n| {
+                for i in 0..n {
+                    let phase = (first + i) % period;
+                    let v = if phase * 2 < period { level } else { -level };
+                    let s = u32::from(v as u16);
+                    // SAFETY: sample page k is mapped read-write and not in
+                    // the device's hands (it is free).
+                    unsafe { write_volatile((at(k) + i * FRAME_BYTES) as *mut u32, s | s << 16) };
+                }
+                0
+            })
+        });
+        if crash_after {
+            panic!("audio: test crash after the sound, before the reply");
+        }
+        r
     }
 
     fn play(&mut self, len: u64) -> Result<u64, u64> {
@@ -200,7 +220,7 @@ impl Audio for Driver {
             return Err(err::INVALID);
         }
         // One buffer, straight from the client's frame.
-        self.play_frames(len / FRAME_BYTES, |_, _, _| shared)
+        rt::outbox::device(Repeat::Never, || self.play_frames(len / FRAME_BYTES, |_, _, _| shared))
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {
@@ -234,6 +254,7 @@ fn start() -> Result<Driver, &'static str> {
         stream: 0,
         shared: None,
         attached: 0,
+        crash_during: false,
     };
     // The first output stream that takes 16-bit stereo at 48 kHz.
     let streams = virtio::read_config::<u32>(&drv.dev, 4).min(16);

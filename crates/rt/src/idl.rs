@@ -93,6 +93,10 @@ pub mod err {
     /// The request crashed its server on every try and is no longer sent
     /// (Phase 10, quarantine).
     pub const QUARANTINED: u64 = 0x108;
+    /// The server crashed while its device was carrying out the request,
+    /// which may or may not have taken effect, and the effect must not be
+    /// repeated (`rt::outbox::device` with `Repeat::Never`).
+    pub const UNCERTAIN: u64 = 0x109;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);
@@ -456,6 +460,10 @@ fn serve_irreversible(m: &Msg, dispatch: &mut impl FnMut(&Msg) -> Result<u64, u6
     outbox::begin(m.badge, rid);
     let r = dispatch(m);
     match r {
+        // The server lost the client's frame (it restarted between
+        // requests) and did nothing: the client attaches it again and
+        // retries with the same id, which must run, not get this answer.
+        Err(err::NOT_ATTACHED) => outbox::abandon(),
         Ok(v) => outbox::end(true, v),
         Err(e) => outbox::end(false, e),
     }

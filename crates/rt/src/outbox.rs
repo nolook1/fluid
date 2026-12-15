@@ -20,17 +20,29 @@
 //!   the cell's state: a replay of a request the checkpoint already holds
 //!   gets that answer without running again.
 //!
-//! What it does not cover: effects a cell has on its own device (a
-//! driver writing to hardware). Drivers do not opt in; their irreversible
-//! operations still fail with `RESTARTED` when replayed.
+//! * A driver's effects on its own device go through [`device`]: it
+//!   records in the outbox page that the effect started, and then its
+//!   answer once the device has carried it out. A replay that finds the
+//!   answer returns it without touching the device again, so a crash
+//!   after the effect (before the reply, or before a checkpoint) does not
+//!   repeat it. A crash while the device was working leaves only the
+//!   "started" record; whether the effect happened is then unknown, and
+//!   the driver says per operation whether repeating it is harmless
+//!   ([`Repeat::Safe`], such as a packet, which networks may duplicate
+//!   anyway) or not ([`Repeat::Never`], such as a sound: the replay
+//!   answers `UNCERTAIN` instead).
 
 use crate::cell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Where a cell maps its outbox page (the frame in [`cell::OUTBOX`],
 /// which the supervisor keeps across restarts). It is not checkpointed,
-/// so a rollback leaves it as it is.
-pub const ADDRESS: u64 = 0x0000_5800_0000_0000;
+/// so a rollback leaves it as it is. It sits just past the largest heap,
+/// so it shares the heap's page tables: a cell's address space has a
+/// fixed budget of them (`SPACE_PAGES`), and a page in a region of its
+/// own took three more, enough to leave a driver none to map what its
+/// clients attach.
+pub const ADDRESS: u64 = cell::HEAP_BASE + cell::HEAP_MAX * 4096;
 
 /// One logged downstream call: the request it was made for, its position
 /// in that request, and its answer.
@@ -148,6 +160,13 @@ pub(crate) fn end(ok: bool, value: u64) {
     REPLAYING.store(0, Relaxed);
 }
 
+/// The request was refused before it did anything (`NOT_ATTACHED`):
+/// nothing is recorded, so a retry with the same id runs it.
+pub(crate) fn abandon() {
+    RID.store(0, Relaxed);
+    REPLAYING.store(0, Relaxed);
+}
+
 /// Whether the request being served ran before and crashed (for tests).
 pub fn replaying() -> bool {
     REPLAYING.load(Relaxed) != 0
@@ -181,4 +200,42 @@ pub(crate) fn after_call(seq: u64, r: Result<u64, u64>) {
         Err(e) => (0, e),
     };
     append(Entry { badge: BADGE.load(Relaxed), rid: RID.load(Relaxed), seq, ok, value });
+}
+
+/// Whether a device effect may run again when a replay cannot tell if
+/// the crashed attempt carried it out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// Repeating it is harmless (or expected, as for network packets).
+    Safe,
+    /// It must not happen twice: the replay answers `UNCERTAIN`.
+    Never,
+}
+
+/// `seq` bit of a device effect's "started" record; its answer is logged
+/// under the plain position.
+const IN_FLIGHT: u64 = 1 << 62;
+
+/// Carries out a device effect at most once per request: `effect` runs
+/// unless an earlier attempt at this request finished it, in which case
+/// its logged answer is returned. Outside a logged request (no outbox, or
+/// not an irreversible request) it simply runs.
+pub fn device(repeat: Repeat, effect: impl FnOnce() -> Result<u64, u64>) -> Result<u64, u64> {
+    let seq = match before_call() {
+        // Finished by an earlier attempt.
+        Ok(answer) => return answer,
+        Err(u64::MAX) => return effect(),
+        Err(seq) => seq,
+    };
+    let (badge, rid) = (BADGE.load(Relaxed), RID.load(Relaxed));
+    if find(badge, rid, seq | IN_FLIGHT).is_some() && repeat == Repeat::Never {
+        // Started and never finished: it may have happened.
+        let r = Err(crate::idl::err::UNCERTAIN);
+        after_call(seq, r);
+        return r;
+    }
+    append(Entry { badge, rid, seq: seq | IN_FLIGHT, ok: 0, value: 0 });
+    let r = effect();
+    after_call(seq, r);
+    r
 }

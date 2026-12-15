@@ -80,6 +80,12 @@ rt::interface! {
 pub mod audio {
     pub const RATE: u64 = 48_000;
     pub const CHANNELS: u64 = 2;
+    /// Test flags in `tone`'s level word (the level is the low 15 bits):
+    /// the sound cell crashes once the tone has played, before it
+    /// replies, or halfway through playing it. Neither crash happens again
+    /// when the request is replayed.
+    pub const CRASH_AFTER: u64 = 1 << 32;
+    pub const CRASH_DURING: u64 = 1 << 33;
 }
 
 rt::interface! {

@@ -14,7 +14,7 @@ use rt::cell::{self, IRQ, IRQ_NOTE, PORTS};
 use rt::idl::err;
 use rt::sys;
 
-rt::manifest!(b"name=console\nprovides=console\nports=0x3f8+8\nirq=isa:4\n");
+rt::manifest!(b"name=console\nprovides=console\noutbox=yes\nports=0x3f8+8\nirq=isa:4\n");
 rt::cell_main!(main);
 
 const COM1: u64 = 0x3f8;
@@ -75,35 +75,44 @@ impl Console for Uart {
     fn write(&mut self, len: u64) -> Result<u64, u64> {
         let s = self.shared.as_ref().ok_or(err::NOT_ATTACHED)?;
         let len = len.min(4096) as usize;
-        put_all(&s.bytes()[..len]);
-        Ok(len as u64)
+        // Text written again after a crash is only a repeated line on the
+        // screen, so an interrupted write is redone.
+        rt::outbox::device(rt::outbox::Repeat::Safe, || {
+            put_all(&s.bytes()[..len]);
+            Ok(len as u64)
+        })
     }
 
     fn read_line(&mut self, max: u64) -> Result<u64, u64> {
         let s = self.shared.as_ref().ok_or(err::NOT_ATTACHED)?.0;
         let buf = Shared(s).bytes();
         let max = max.min(4096) as usize;
-        let mut n = 0;
-        loop {
-            match self.get() {
-                b'\r' | b'\n' => {
-                    put_all(b"\n");
-                    return Ok(n as u64);
-                }
-                0x08 | 0x7f => {
-                    if n > 0 {
-                        n -= 1;
-                        put_all(b"\x08 \x08");
+        // The keys a crashed attempt read are gone: a replay must not wait
+        // for another line as if nothing had been typed, so it answers
+        // `UNCERTAIN` (the shell prompts again).
+        rt::outbox::device(rt::outbox::Repeat::Never, || {
+            let mut n = 0;
+            loop {
+                match self.get() {
+                    b'\r' | b'\n' => {
+                        put_all(b"\n");
+                        return Ok(n as u64);
                     }
+                    0x08 | 0x7f => {
+                        if n > 0 {
+                            n -= 1;
+                            put_all(b"\x08 \x08");
+                        }
+                    }
+                    b @ 0x20..0x7f if n < max => {
+                        buf[n] = b;
+                        n += 1;
+                        put(b);
+                    }
+                    _ => {}
                 }
-                b @ 0x20..0x7f if n < max => {
-                    buf[n] = b;
-                    n += 1;
-                    put(b);
-                }
-                _ => {}
             }
-        }
+        })
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {
