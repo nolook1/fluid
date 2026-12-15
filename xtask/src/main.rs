@@ -622,7 +622,8 @@ fn shell_session(
         // has appeared in the output (again, after the previous `@wait`).
         // `@hmp COMMAND` gives QEMU's monitor a command (keys), `@point X
         // Y` moves the tablet to that pixel of the desktop's 1024x768 screen and
-        // `@click` presses its left button (both through QMP, since the
+        // `@click` presses its left button (`@press` and `@release`
+        // hold it down and let go, to drag) (both through QMP, since the
         // human monitor only moves relative mice), `@shot NAME` saves a
         // screenshot as target/NAME.ppm, and `@sleep MS` pauses.
         let line = lines.get(sent).copied().unwrap_or("");
@@ -643,6 +644,11 @@ fn shell_session(
                     r#"{{"type":"abs","data":{{"axis":"x","value":{x}}}}},{{"type":"abs","data":{{"axis":"y","value":{y}}}}}"#
                 ),
             )?;
+            sent += 1;
+        } else if line == "@press" || line == "@release" {
+            let down = line == "@press";
+            input_events(&qmp, &format!(r#"{{"type":"btn","data":{{"down":{down},"button":"left"}}}}"#))?;
+            thread::sleep(Duration::from_millis(50));
             sent += 1;
         } else if line == "@click" {
             for down in [true, false] {
@@ -897,6 +903,24 @@ fn desktop_test() -> Result {
         "@hmp sendkey s",
         "@hmp sendkey dot",
         "@wait notes: line \"Hello again\"",
+        // Resize Notes by its bottom-right corner, maximise it with its
+        // button, and put it back.
+        "@point 712 530",
+        "@press",
+        "@point 800 600",
+        "@sleep 200",
+        "@point 860 650",
+        "@sleep 200",
+        "@release",
+        "@wait compositor: Notes is now 708x499",
+        "@point 817 135",
+        "@click",
+        "@wait compositor: Notes is now 1022x704",
+        "@sleep 300",
+        "@shot desktop-maximized",
+        "@point 980 48",
+        "@click",
+        "@wait compositor: Notes is now 708x499",
         // Save it (Ctrl+S): the picker, drawn by the documents service,
         // suggests a name; Enter takes it. Notes gets that one file.
         "@hmp sendkey ctrl-s",
@@ -918,13 +942,22 @@ fn desktop_test() -> Result {
         "@wait files: made folder",
         "@sleep 500",
         // The terminal: ush lists the documents, writes one with `>`,
+        // appends it to itself with `>>`, moves it onto itself (a no-op),
         // reads it back, shows memory, and reports a missing document.
         "@point 321 16",
         "@click",
         "@wait terminal: window open",
         "@sleep 300",
     ]);
-    for cmd in ["ls", "echo hi from ush > Work/hi.txt", "cat Work/hi.txt", "mem", "cat nope"] {
+    for cmd in [
+        "ls",
+        "echo hi from ush > Work/hi.txt",
+        "cat Work/hi.txt >> Work/hi.txt",
+        "mv Work/hi.txt Work",
+        "cat Work/hi.txt",
+        "mem",
+        "cat nope",
+    ] {
         script.extend(sendkeys(cmd));
         script.push("@hmp sendkey ret".into());
         script.push(format!("@wait terminal: $ {cmd}"));
@@ -963,7 +996,7 @@ fn desktop_test() -> Result {
     if !saved.1.starts_with(b"Hello again\nWrapped text") {
         return Err(format!("desktop test: home/note.txt holds {:?}", String::from_utf8_lossy(&saved.1)));
     }
-    if !on_disk.iter().any(|(n, d)| n == "home/Work/hi.txt" && d == b"hi from ush\n") {
+    if !on_disk.iter().any(|(n, d)| n == "home/Work/hi.txt" && d == b"hi from ush\nhi from ush\n") {
         return Err("desktop test: ush did not write home/Work/hi.txt".into());
     }
     if !on_disk.iter().any(|(n, _)| n == "home/Work/") {
@@ -988,6 +1021,8 @@ fn desktop_test() -> Result {
         "notes: saved note.txt",
         "files: window open, 1 items",
         "files: made folder Work/",
+        "compositor: Notes is now 708x499",
+        "compositor: Notes is now 1022x704",
         "terminal: Work/",
         "terminal: hi from ush",
         "terminal: memory: ",

@@ -116,7 +116,7 @@ fn ir_image(name: &str) -> Option<&'static [u8]> {
 pub(crate) const SCRATCH: u64 = 0x3000_0000;
 const STACK_TOP: u64 = 0x0000_7000_0000_0000;
 // Manifests and the memory a cell gets: pure, tested and proved there.
-use supervisor_core::{Call, SPACE_PAGES, STACK_PAGES, may_call, table_pages};
+use supervisor_core::{Call, STACK_PAGES, may_call, space_pages, table_pages};
 pub(crate) use supervisor_core::{IRQ_MSI, Manifest, parse};
 const _: () = assert!(supervisor_core::HEAP_MAX == abi::HEAP_MAX);
 pub(crate) const CELL_PRIORITY: u64 = 10;
@@ -465,7 +465,7 @@ fn start(
     let mut writable = [(0u64, 0u64); crate::checkpoint::MAX_PAGES + 16];
     let mut nw = 0;
     sys::retype(mem, kind::CAP_TABLE, table_pages(&m), me, table).map_err(e)?;
-    sys::retype(mem, kind::ADDRESS_SPACE, SPACE_PAGES, me, space).map_err(e)?;
+    sys::retype(mem, kind::ADDRESS_SPACE, space_pages(&m), me, space).map_err(e)?;
     sys::retype(mem, kind::THREAD, 1, me, thread).map_err(e)?;
 
     load_elf(&elf, mem, space, s, false, &mut |f, page| {
@@ -733,7 +733,23 @@ struct Cell {
     /// slot of the copy sent to it.
     migrate: u64,
     migrate_copy: u64,
+    /// `heap=` and `grow=` pages, and how many heap pages it has now
+    /// (more than `heap` once `GROW` lent it frames from the pool).
+    heap: u64,
+    grow: u64,
+    heap_now: u64,
 }
+
+/// A frame of the grow pool (see [`Supervisor::grow`]): its slot in
+/// init's table and the cell it is lent to (its index + 1, 0 when free).
+#[derive(Clone, Copy)]
+struct Lent {
+    slot: u64,
+    owner: usize,
+}
+
+/// Most frames the grow pool holds (16 MiB), lent or free.
+const POOL_MAX: usize = 4096;
 
 /// The sandbox host.
 struct Host {
@@ -792,6 +808,8 @@ struct Supervisor {
     disk_started: u64,
     /// The sandbox host waits for the cache to load: its cells.
     pending_host: Option<[bool; sb::MAX_INSTANCES as usize]>,
+    /// Frames lent to cells that grew their heap, and frames given back.
+    pool: alloc::vec::Vec<Lent>,
 }
 
 /// Work for the mover thread: the endpoint and the frame to send.
@@ -862,6 +880,7 @@ pub fn run(s: &mut Slots) -> ! {
         disk_buf: alloc::vec::Vec::new(),
         disk_started: 0,
         pending_host: None,
+        pool: alloc::vec::Vec::new(),
     };
     sup.boot();
     sup.serve()
@@ -998,6 +1017,9 @@ impl Supervisor {
                 serves_apps: supervisor_core::serves_apps(m),
                 migrate: 0,
                 migrate_copy: 0,
+                heap: m.heap,
+                grow: m.grow,
+                heap_now: m.heap,
             };
             board().cells[i].rung = cell.rung;
             self.cells[i] = Some(cell);
@@ -1278,12 +1300,67 @@ impl Supervisor {
     /// destroys its thread, which fails the request it was serving.
     fn stop_native(&mut self, i: usize) {
         let Some(cell) = self.cells[i].as_mut() else { return };
+        // Take back the frames it grew into first: revoking a frame
+        // destroys every copy of it, the ones it handed on included (the
+        // compositor's view of its window), and unmapping it here leaves
+        // it free to lend again.
+        for lent in self.pool.iter_mut().filter(|l| l.owner == i + 1) {
+            let _ = sys::revoke(lent.slot);
+            let _ = sys::unmap(lent.slot);
+            lent.owner = 0;
+        }
+        cell.heap_now = cell.heap;
         let _ = sys::revoke(cell.mem);
         for slot in cell.first_slot..cell.end_slot {
             let _ = sys::delete(slot); // device frames and the fault badge copy
         }
         cell.thread = 0;
         self.ckpts[i].clear();
+    }
+
+    /// `GROW`: lends cell `i` frames until its heap has `pages` pages, up
+    /// to its manifest's `grow=`. They come from a pool that init carves
+    /// lazily and reuses: a substrate memory is a watermark, so frames
+    /// given back cannot return to it, but they can be lent again (zeroed
+    /// first, so nothing leaks from one cell to the next). The cell keeps
+    /// them until it stops; a heap never shrinks while it runs.
+    fn grow(&mut self, i: usize, pages: u64) -> Result<(), &'static str> {
+        let me = slots::SELF_CAP_TABLE;
+        let e = |_| "out of memory or slots";
+        let Some(cell) = self.cells[i].as_mut() else { return Err("no such cell") };
+        if pages > cell.grow {
+            return Err("more than its grow= pages");
+        }
+        let (table, space) = (cell.first_slot, cell.first_slot + 1);
+        while cell.heap_now < pages {
+            let k = match self.pool.iter().position(|l| l.owner == 0) {
+                Some(k) => {
+                    let f = self.pool[k].slot;
+                    sys::map(slots::SELF_SPACE, f, SCRATCH, perm::READ | perm::WRITE).map_err(e)?;
+                    // SAFETY: the frame is mapped read-write at SCRATCH,
+                    // and nothing else maps it (it is free).
+                    unsafe { core::ptr::write_bytes(SCRATCH as *mut u8, 0, PAGE as usize) };
+                    sys::unmap(f).map_err(e)?;
+                    k
+                }
+                None if self.pool.len() < POOL_MAX => {
+                    let f = self.s.take();
+                    sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
+                    self.pool.push(Lent { slot: f, owner: 0 });
+                    self.pool.len() - 1
+                }
+                None => return Err("the grow pool is empty"),
+            };
+            let (f, page) = (self.pool[k].slot, cell.heap_now);
+            sys::map(space, f, abi::heap(page), perm::READ | perm::WRITE).map_err(e)?;
+            if let Err(x) = sys::derive(f, table, abi::HEAP_FRAMES + page, R | W, 0) {
+                let _ = sys::unmap(f);
+                return Err(e(x));
+            }
+            self.pool[k].owner = i + 1;
+            cell.heap_now += 1;
+        }
+        Ok(())
     }
 
     fn spawn_mover(&mut self) -> Result<(), &'static str> {
@@ -1464,6 +1541,14 @@ impl Supervisor {
             abi::APPS if cell.launcher => return Some(self.app_name(m.words[0] as usize)),
             abi::MEMINFO | abi::CELLINFO | abi::APPS => {
                 println!("supervisor: refused {:#x} from {}", m.label, cell.name);
+                return Some(abi::REFUSED);
+            }
+            abi::GROW if cell.grow > 0 && cell.rung == rung::ADDRESS_SPACE => {
+                let r = self.grow(i, m.words[0]);
+                return Some(if r.is_ok() { 0 } else { abi::REFUSED });
+            }
+            abi::GROW => {
+                println!("supervisor: refused GROW from {}", cell.name);
                 return Some(abi::REFUSED);
             }
             abi::EXIT if cell.demand && cell.rung == rung::ADDRESS_SPACE => {

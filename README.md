@@ -153,7 +153,11 @@ handle to just the file the user chose; the Files app, which declares
 `documents=yes`, can browse, make folders, rename and delete. The
 Terminal runs `ush`, a user shell that has only the terminal app's
 declared authority (the documents and memory figures), with `ls`, `cat`,
-`echo`, `>` and `>>` and the rest. Next: settings (D5). See
+`echo`, `>` and `>>` and the rest. Windows of Notes, Files and Terminal
+can be resized and maximised; an app takes memory for a larger window
+only when it grows (the supervisor lends pages and takes them back when
+the app stops), and the compositor draws each frame off-screen in bands,
+so dragging no longer shows half-drawn windows. Next: settings (D5). See
 `spec/cells.md` §10–13.
 
 | Path | What |

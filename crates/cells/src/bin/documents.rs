@@ -607,6 +607,9 @@ impl Files for Service {
         if g.path.is_folder() || to.is_folder() || to.n == 0 {
             return Err(err::INVALID);
         }
+        if to.bytes() == g.path.bytes() {
+            return Ok(0); // copying onto itself, then removing it, would lose it
+        }
         // Copy through a staged write, which lands all at once, then
         // remove the old name.
         let size = self.size_of(&g.path);

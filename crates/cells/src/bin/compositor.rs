@@ -28,7 +28,7 @@ use rt::cell::{self, BAR_MAX_PAGES, BAR_WINDOW, DEVICE_BASE};
 use rt::idl::err;
 use rt::sys;
 
-rt::manifest!(b"name=compositor\nprovides=display\npci=1234:1111\nlauncher=yes\nslots=1024\n");
+rt::manifest!(b"name=compositor\nprovides=display\npci=1234:1111\nlauncher=yes\nslots=2880\nheap=32\n");
 rt::cell_main!(main);
 
 /// The desktop's mode. Before `desktop` the display is in the plain
@@ -67,13 +67,15 @@ const SHADOW: i32 = 8;
 const SURFACES: u64 = 0x0000_5000_0000_0000;
 const REGION: u64 = 0x100_0000;
 /// Most surface pages per client: 1 MiB, e.g. 640x400 pixels.
-const MAX_PAGES: usize = 256;
+/// A window surface may fill the screen below the top bar (3 MiB).
+const MAX_PAGES: usize = cells::window::MAX_PAGES as usize;
 const MAX_CLIENTS: usize = 8;
 const QUEUE: usize = 32;
 /// Capability slots the compositor hands out to what clients attach:
 /// `slots=1024` in the manifest, plus the table's base pages.
-const SLOT_FIRST: u64 = cell::FIRST_FREE;
-const SLOT_COUNT: usize = 1152;
+/// Slots for clients' frames: after the heap frames (`heap=32`).
+const SLOT_FIRST: u64 = cell::HEAP_FRAMES + 32;
+const SLOT_COUNT: usize = 2880;
 
 /// Most apps the launcher offers (the supervisor's list, `APPS`).
 const MAX_APPS: usize = 8;
@@ -125,6 +127,13 @@ struct Client {
     /// A system cell's window (not an app's), such as the file picker:
     /// marked so, so that no app can pass for one.
     system: bool,
+    /// The user may resize it (it asked to, in `open`).
+    resizable: bool,
+    /// A size it was asked to take and has not drawn yet: its surface
+    /// may be half redrawn, so its body shows plain until it has.
+    asked: Option<(i32, i32)>,
+    /// Where it was before it was maximised.
+    restore: Option<Rect>,
     queue: [u64; QUEUE],
     head: usize,
     len: usize,
@@ -144,6 +153,9 @@ const NONE: Client = Client {
     title: [0; 16],
     name: Name([0; 16]),
     system: false,
+    resizable: false,
+    asked: None,
+    restore: None,
     queue: [0; QUEUE],
     head: 0,
     len: 0,
@@ -172,13 +184,18 @@ impl Client {
     /// Everything it covers on screen, its shadow included.
     fn extent(&self) -> Rect {
         let f = self.frame();
-        Rect::new(f.x - SHADOW, f.y - SHADOW / 2, f.w + 2 * SHADOW, f.h + SHADOW * 3 / 2 + 2)
+        // The shadow is the frame grown by SHADOW, 3 pixels lower.
+        Rect::new(f.x - SHADOW, f.y + 3 - SHADOW, f.w + 2 * SHADOW, f.h + 2 * SHADOW)
     }
     fn close_button(&self) -> Rect {
         Rect::new(self.x + self.w - 28, self.y - TITLE_H + 5, 22, 20)
     }
-    fn min_button(&self) -> Rect {
+    fn max_button(&self) -> Rect {
         Rect::new(self.x + self.w - 54, self.y - TITLE_H + 5, 22, 20)
+    }
+    fn min_button(&self) -> Rect {
+        let k = if self.resizable { 80 } else { 54 };
+        Rect::new(self.x + self.w - k, self.y - TITLE_H + 5, 22, 20)
     }
 }
 
@@ -190,7 +207,14 @@ enum Hover {
     Task(usize),
     Close(usize),
     Min(usize),
+    Max(usize),
 }
+
+/// The smallest size a window can be resized to.
+const MIN_W: i32 = 240;
+const MIN_H: i32 = 140;
+/// How far from a window's right or bottom edge a press resizes it.
+const GRIP: i32 = 5;
 
 /// The pointer: 11x16, 1 = outline, 2 = fill. Drawn for fluid.
 #[rustfmt::skip]
@@ -225,6 +249,11 @@ struct Desktop {
     pressed: Option<usize>,
     /// Dragging window `.0`, grabbed at offset `.1`.
     drag: Option<(usize, i32, i32)>,
+    /// Resizing window `.0` by its right (`.1`) and/or bottom (`.2`)
+    /// edge.
+    sizing: Option<(usize, bool, bool)>,
+    /// The last press on a title bar (window, TSC), for double clicks.
+    title_press: (usize, u64),
     /// The window the pointer is over (gets `MOTION`, then `LEAVE`).
     under: Option<usize>,
     hover: Hover,
@@ -263,9 +292,34 @@ fn screen_in((w, h): (u32, u32), clip: Rect) -> Surface {
     s
 }
 
-/// The desktop's screen.
-fn screen(clip: Rect) -> Surface {
-    screen_in((W, H), clip)
+/// Rows composed off-screen at a time, in this cell's heap, before they
+/// are copied to the screen: the display shows only finished pixels, so
+/// a window being dragged never shows half-drawn.
+const BAND: i32 = 32;
+const _: () = assert!((W as u64 * BAND as u64 * 4).div_ceil(4096) <= 32);
+
+/// A surface for strip `r` of the screen, drawn into the band buffer.
+fn band(r: Rect) -> Surface {
+    let buf = rt::cell::heap(0) as *mut u32;
+    // SAFETY: the clip is `r`, whose rows (at most BAND, from r.y) map to
+    // the band buffer's W * BAND pixels: pixel (x, y) is at
+    // buf + (y - r.y) * W + x.
+    let mut s = unsafe { Surface::new(buf.wrapping_sub((r.y as u32 * W) as usize), W, H) };
+    s.clip_to(r);
+    s
+}
+
+/// Copies strip `r` from the band buffer to the screen.
+fn blit(r: Rect) {
+    let buf = rt::cell::heap(0);
+    for y in r.y..r.y + r.h {
+        let from = buf + (((y - r.y) as u32 * W + r.x as u32) * 4) as u64;
+        let to = FRAMEBUFFER + ((y as u32 * W + r.x as u32) * 4) as u64;
+        for k in 0..r.w as u64 {
+            // SAFETY: inside the band buffer and inside the screen.
+            unsafe { write_volatile((to + k * 4) as *mut u32, core::ptr::read((from + k * 4) as *const u32)) };
+        }
+    }
 }
 
 /// Sets the display mode.
@@ -394,7 +448,18 @@ impl Desktop {
             self.drop_client(dead);
             return self.compose(r);
         }
-        let mut s = screen(r);
+        let mut y = r.y;
+        while y < r.y + r.h {
+            let strip = Rect::new(r.x, y, r.w, BAND.min(r.y + r.h - y));
+            self.compose_band(strip);
+            blit(strip);
+            y += BAND;
+        }
+    }
+
+    /// Draws strip `r` (at most [`BAND`] rows) into the band buffer.
+    fn compose_band(&mut self, r: Rect) {
+        let mut s = band(r);
         for y in r.y..r.y + r.h {
             s.fill(Rect::new(r.x, y, r.w, 1), desk_color(y));
         }
@@ -430,16 +495,20 @@ impl Desktop {
                 }
                 self.chrome_buttons(&mut s, i, on);
             }
-            // The client's surface.
-            if let Some(b) = c.body().and(r) {
+            // The client's surface; plain while it redraws at a new size.
+            if c.asked.is_some() {
+                if let Some(b) = c.body().and(r) {
+                    s.fill(b, 0x00f4_f5f7);
+                }
+            } else if let Some(b) = c.body().and(r) {
                 let base = SURFACES + i as u64 * REGION;
                 for y in b.y..b.y + b.h {
                     let row = base + ((y - c.y) as u64 * c.w as u64 + (b.x - c.x) as u64) * 4;
-                    let out = FRAMEBUFFER + (y as u64 * W as u64 + b.x as u64) * 4;
+                    let out = rt::cell::heap(0) + ((y - r.y) as u64 * W as u64 + b.x as u64) * 4;
                     for k in 0..b.w as u64 {
                         // SAFETY: inside the client's surface (w * h pixels,
                         // checked against its attached pages in `open`) and
-                        // inside the screen.
+                        // inside the band buffer (`b` lies inside strip `r`).
                         unsafe {
                             let px = core::ptr::read_volatile((row + k * 4) as *const u32);
                             write_volatile((out + k * 4) as *mut u32, px);
@@ -512,6 +581,21 @@ impl Desktop {
             s.round(mb, 5, 0x00dd_e1e8);
         }
         s.fill(Rect::new(mb.x + mb.w / 2 - 5, mb.y + mb.h / 2 + 3, 10, 2), ink);
+        if c.resizable {
+            let xb = c.max_button();
+            if self.hover == Hover::Max(i) {
+                s.round(xb, 5, 0x00dd_e1e8);
+            }
+            // A square; two overlapping ones when maximised.
+            let sq = Rect::new(xb.x + xb.w / 2 - 5, xb.y + xb.h / 2 - 5, 10, 10);
+            if c.restore.is_some() {
+                s.frame(Rect::new(sq.x + 2, sq.y - 2, 9, 9), ink);
+                s.fill(Rect::new(sq.x, sq.y, 9, 9), if on { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
+                s.frame(Rect::new(sq.x, sq.y, 9, 9), ink);
+            } else {
+                s.frame(sq, ink);
+            }
+        }
     }
 
     fn draw_bar(&self, s: &mut Surface) {
@@ -569,10 +653,16 @@ impl Desktop {
             }
         }
         if c.len == QUEUE {
-            return; // a client that does not read its events loses new ones
+            // A client that does not read its events loses new ones, but
+            // never a size request: the compositor waits for its answer.
+            if event::kind(e) != event::RESIZE {
+                return;
+            }
+            c.queue[(c.head + c.len - 1) % QUEUE] = e;
+        } else {
+            c.queue[(c.head + c.len) % QUEUE] = e;
+            c.len += 1;
         }
-        c.queue[(c.head + c.len) % QUEUE] = e;
-        c.len += 1;
         self.events += 1;
         if c.note != 0 {
             let _ = sys::signal(c.note);
@@ -622,6 +712,67 @@ impl Desktop {
         self.refocus();
     }
 
+    /// The resizable window whose right or bottom edge is at the point
+    /// (just inside or outside it), unless a window above covers it.
+    fn grip_at(&self, x: i32, y: i32) -> Option<(usize, bool, bool)> {
+        for i in self.shown().rev() {
+            let c = &self.clients[i];
+            let f = c.frame();
+            let (r, b) = (f.x + f.w, f.y + f.h);
+            let right = (r - GRIP..r + GRIP).contains(&x) && (c.y..b + GRIP).contains(&y);
+            let bottom = (b - GRIP..b + GRIP).contains(&y) && (f.x..r + GRIP).contains(&x);
+            if c.resizable && (right || bottom) {
+                return Some((i, right, bottom));
+            }
+            if f.has(x, y) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Asks window `i` to take size `w` x `h` (within the screen and its
+    /// surface); it shows the new size once it has redrawn
+    /// (`Compositor::resized`).
+    fn ask_size(&mut self, i: usize, w: i32, h: i32) {
+        let c = self.clients[i];
+        // The app grows its surface to fit (or answers with a smaller
+        // size if it cannot); the screen fits in `MAX_PAGES`.
+        let (w, h) = (w.clamp(MIN_W, W as i32 - 2), h.clamp(MIN_H, H as i32 - BAR_H - TITLE_H - 2));
+        if c.asked.unwrap_or((c.w, c.h)) == (w, h) {
+            return;
+        }
+        // A newer size replaces one not yet read.
+        let cl = &mut self.clients[i];
+        if cl.len > 0 && event::kind(cl.queue[(cl.head + cl.len - 1) % QUEUE]) == event::RESIZE {
+            cl.len -= 1;
+        }
+        cl.asked = Some((w, h));
+        self.push(i, event::pack(event::RESIZE, 0, w as u64 | (h as u64) << 16));
+    }
+
+    /// Maximises window `i`, or puts it back where it was.
+    fn toggle_max(&mut self, i: usize) {
+        let c = self.clients[i];
+        if !c.resizable {
+            return;
+        }
+        let before = c.extent();
+        let (to, restore) = match c.restore {
+            Some(r) => (r, None),
+            None => (
+                Rect::new(1, BAR_H + TITLE_H + 1, W as i32 - 2, H as i32 - BAR_H - TITLE_H - 2),
+                Some(Rect::new(c.x, c.y, c.w, c.h)),
+            ),
+        };
+        let cl = &mut self.clients[i];
+        cl.x = to.x;
+        cl.y = to.y;
+        cl.restore = restore;
+        self.compose(before.union(self.clients[i].extent()));
+        self.ask_size(i, to.w, to.h);
+    }
+
     /// What chrome the pointer is over.
     fn hover_at(&self, x: i32, y: i32) -> Hover {
         if y < BAR_H {
@@ -636,6 +787,7 @@ impl Desktop {
         match self.window_at(x, y) {
             Some(i) if self.clients[i].close_button().has(x, y) => Hover::Close(i),
             Some(i) if self.clients[i].min_button().has(x, y) => Hover::Min(i),
+            Some(i) if self.clients[i].resizable && self.clients[i].max_button().has(x, y) => Hover::Max(i),
             _ => Hover::None,
         }
     }
@@ -646,6 +798,7 @@ impl Desktop {
             Hover::Launch(_) | Hover::Task(_) => Some(Rect::new(0, 0, W as i32, BAR_H)),
             Hover::Close(i) => Some(self.clients[i].close_button()),
             Hover::Min(i) => Some(self.clients[i].min_button()),
+            Hover::Max(i) => Some(self.clients[i].max_button()),
         }
     }
 
@@ -673,6 +826,7 @@ impl Desktop {
         let (x, y) = self.pointer;
         if !down {
             self.drag = None;
+            self.sizing = None;
             if let Some(i) = self.pressed.take() {
                 let c = self.clients[i];
                 let (wx, wy) = ((x - c.x).clamp(0, c.w - 1), (y - c.y).clamp(0, c.h - 1));
@@ -697,12 +851,26 @@ impl Desktop {
                 return;
             }
             Hover::Min(i) => return self.minimize(i),
+            Hover::Max(i) => return self.toggle_max(i),
             Hover::None => {}
+        }
+        if let Some((i, right, bottom)) = self.grip_at(x, y) {
+            self.raise(i);
+            self.sizing = Some((i, right, bottom));
+            return;
         }
         let Some(i) = self.window_at(x, y) else { return };
         let c = self.clients[i];
         self.raise(i);
         if c.title_bar().has(x, y) {
+            // A double click on the title bar maximises or restores.
+            let now = sys::rdtsc();
+            let (last, at) = self.title_press;
+            self.title_press = (i, now);
+            if c.resizable && last == i && now.wrapping_sub(at) < self.khz * 400 {
+                self.title_press = (usize::MAX, 0);
+                return self.toggle_max(i);
+            }
             self.drag = Some((i, x - c.x, y - c.y));
         } else if c.body().has(x, y) {
             self.pressed = Some(i);
@@ -714,6 +882,14 @@ impl Desktop {
         let old = Rect::new(self.pointer.0, self.pointer.1, 11, 16);
         self.pointer = (x.clamp(0, W as i32 - 1), y.clamp(0, H as i32 - 1));
         let (x, y) = self.pointer;
+        if let Some((i, right, bottom)) = self.sizing {
+            let c = self.clients[i];
+            let w = if right { x - c.x } else { c.w };
+            let h = if bottom { y - c.y } else { c.h };
+            self.compose(old);
+            self.compose(Rect::new(x, y, 11, 16));
+            return self.ask_size(i, w, h);
+        }
         if let Some((i, dx, dy)) = self.drag {
             let before = self.clients[i].extent();
             let c = &mut self.clients[i];
@@ -879,7 +1055,8 @@ impl Compositor for Desktop {
             let x = (80 + 36 * n).min(W as i32 - w - 20).max(10);
             (x, (BAR_H + TITLE_H + 28 + 30 * n).min(H as i32 - h - 20).max(BAR_H + TITLE_H))
         };
-        *c = Client { w, h, title, name, system, open: true, minimized: false, x, y, ..*c };
+        let resizable = wh & interfaces::RESIZABLE != 0;
+        *c = Client { w, h, title, name, system, resizable, open: true, minimized: false, x, y, ..*c };
         self.opened += 1;
         if !self.z[..self.nz].contains(&i) {
             self.z[self.nz] = i;
@@ -972,6 +1149,31 @@ impl Compositor for Desktop {
         r
     }
 
+    fn resized(&mut self, wh: u64) -> Result<u64, u64> {
+        let i = self.clients.iter().position(|c| c.badge == rt::idl::badge() && c.open).ok_or(err::INVALID)?;
+        let (w, h) = ((wh & 0xffff) as i32, (wh >> 16 & 0xffff) as i32);
+        let c = self.clients[i];
+        if !c.resizable || w <= 0 || h <= 0 || (w as u64) * (h as u64) * 4 > c.pages * 4096 {
+            return Err(err::INVALID);
+        }
+        let before = c.extent();
+        let cl = &mut self.clients[i];
+        cl.w = w;
+        cl.h = h;
+        // Done once it answered the last size asked: with that size, or
+        // a smaller one if it could not grow.
+        let pending = (0..cl.len).any(|k| event::kind(cl.queue[(cl.head + k) % QUEUE]) == event::RESIZE);
+        if cl.asked.is_some() && !pending {
+            cl.asked = None;
+            rt::println!("compositor: {} is now {w}x{h}", cl.name.as_str());
+        }
+        let after = self.clients[i].extent();
+        if !self.clients[i].minimized {
+            self.compose(before.union(after));
+        }
+        Ok(0)
+    }
+
     fn close(&mut self) -> Result<u64, u64> {
         let i = self.clients.iter().position(|c| c.badge == rt::idl::badge()).ok_or(err::NOT_FOUND)?;
         rt::println!("compositor: window of {} closed", self.clients[i].name.as_str());
@@ -994,8 +1196,18 @@ impl Desktop {
         let i = self.client(rt::idl::badge()).ok_or(err::INVALID)?;
         let (kind, _, _) = sys::identify(slot).map_err(|_| err::INVALID)?;
         if self.clients[i].open {
-            // The client restarted and is attaching a new surface: drop
-            // the old one and its window.
+            let c = &self.clients[i];
+            // Its surface still exists: a resizable window growing (its
+            // app was lent more pages, see `Window::set_size`).
+            let alive = c.pages > 0 && sys::identify(u64::from(c.slots[c.pages as usize - 1])).is_ok();
+            if alive && kind == 2 && c.resizable {
+                return self.add_page(i, slot);
+            }
+            if alive {
+                return Err(err::INVALID);
+            }
+            // The client restarted (its old frames are gone) and is
+            // attaching a new surface: drop the old one and its window.
             self.drop_client(i);
             self.clients[i].badge = rt::idl::badge();
         }
@@ -1008,17 +1220,24 @@ impl Desktop {
             self.clients[i].note = slot;
             return Ok(0);
         }
-        let c = &mut self.clients[i];
         match kind {
-            2 if (c.pages as usize) < MAX_PAGES => {
-                let at = SURFACES + i as u64 * REGION + c.pages * 4096;
-                sys::map(cell::SELF_SPACE, slot, at, rt::abi::perm::READ).map_err(|_| err::INVALID)?;
-                c.slots[c.pages as usize] = slot as u16;
-                c.pages += 1;
-                Ok(c.pages)
-            }
+            2 => self.add_page(i, slot),
             _ => Err(err::INVALID),
         }
+    }
+
+    /// Maps the next page of client `i`'s surface, read-only, after the
+    /// ones it has.
+    fn add_page(&mut self, i: usize, slot: u64) -> Result<u64, u64> {
+        let c = &mut self.clients[i];
+        if c.pages as usize >= MAX_PAGES {
+            return Err(err::INVALID);
+        }
+        let at = SURFACES + i as u64 * REGION + c.pages * 4096;
+        sys::map(cell::SELF_SPACE, slot, at, rt::abi::perm::READ).map_err(|_| err::INVALID)?;
+        c.slots[c.pages as usize] = slot as u16;
+        c.pages += 1;
+        Ok(c.pages)
     }
 
     /// Takes client `i`'s window down and gives back its surface.
@@ -1042,6 +1261,9 @@ impl Desktop {
         self.clients[i] = NONE;
         if self.drag.is_some_and(|d| d.0 == i) {
             self.drag = None;
+        }
+        if self.sizing.is_some_and(|d| d.0 == i) {
+            self.sizing = None;
         }
         if self.pressed == Some(i) {
             self.pressed = None;
@@ -1074,6 +1296,8 @@ fn main() -> ! {
         pointer: (0, 0),
         pressed: None,
         drag: None,
+        sizing: None,
+        title_press: (usize::MAX, 0),
         under: None,
         hover: Hover::None,
         opened: 0,

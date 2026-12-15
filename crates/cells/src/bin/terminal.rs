@@ -23,16 +23,18 @@ use rt::idl::err;
 use rt::sys;
 
 rt::manifest!(
-    b"name=terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files\nheap=251\nstart=demand\nnotify=yes\n"
+    b"name=terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files\nheap=251\ngrow=707\nstart=demand\nnotify=yes\n"
 );
 rt::cell_main!(main);
 
 const W: i32 = 640;
 const H: i32 = 400;
-/// The heap page after the window's surface: the frame shared with the
+/// Heap page 0, before the window's surface: the frame shared with the
 /// documents service.
-const FRAME_PAGE: u64 = 250;
-const _: () = assert!((W * H * 4) as u64 <= FRAME_PAGE * 4096);
+const FRAME_PAGE: u64 = 0;
+// The window's surface starts at heap page 1 and grows from `heap=`.
+const _: () = assert!(1 + cells::window::pages_for(W as u32, H as u32) == 251);
+const _: () = assert!(1 + cells::window::MAX_PAGES == 707);
 
 const PAD: i32 = 8;
 /// Scrollback: lines kept, and the longest line stored (longer lines
@@ -110,7 +112,9 @@ fn resolve(cwd: &Path, arg: &str, folder: bool) -> Option<Path> {
         }
     }
     if !folder {
-        if p.n == 0 || arg.ends_with('/') {
+        // A document name must end in a name, not `/`, `.` or `..`.
+        let last = arg.rsplit('/').next().unwrap_or("");
+        if p.n == 0 || matches!(last, "" | "." | "..") {
             return None;
         }
         p.n -= 1; // a file: no trailing `/`
@@ -119,7 +123,8 @@ fn resolve(cwd: &Path, arg: &str, folder: bool) -> Option<Path> {
 }
 
 /// Splits a command line into words (`"…"` keeps spaces) in `buf`.
-fn words<'a>(line: &str, buf: &'a mut [u8; INPUT], out: &mut [&'a str; 16]) -> usize {
+/// `None` if there are more than 16.
+fn words<'a>(line: &str, buf: &'a mut [u8; INPUT], out: &mut [&'a str; 16]) -> Option<usize> {
     let mut spans = [(0usize, 0usize); 16];
     let (mut n, mut at, mut quoted, mut open) = (0, 0, false, false);
     for c in line.bytes() {
@@ -127,12 +132,15 @@ fn words<'a>(line: &str, buf: &'a mut [u8; INPUT], out: &mut [&'a str; 16]) -> u
             b'"' => {
                 quoted = !quoted;
                 if !open {
+                    if n == 16 {
+                        return None;
+                    }
                     open = true;
-                    spans[n.min(15)] = (at, at);
+                    spans[n] = (at, at);
                 }
             }
             b' ' | b'\t' if !quoted => {
-                if open && n < 16 {
+                if open {
                     spans[n].1 = at;
                     n += 1;
                 }
@@ -140,15 +148,18 @@ fn words<'a>(line: &str, buf: &'a mut [u8; INPUT], out: &mut [&'a str; 16]) -> u
             }
             _ => {
                 if !open {
+                    if n == 16 {
+                        return None;
+                    }
                     open = true;
-                    spans[n.min(15)] = (at, at);
+                    spans[n] = (at, at);
                 }
                 buf[at] = c;
                 at += 1;
             }
         }
     }
-    if open && n < 16 {
+    if open {
         spans[n].1 = at;
         n += 1;
     }
@@ -156,7 +167,20 @@ fn words<'a>(line: &str, buf: &'a mut [u8; INPUT], out: &mut [&'a str; 16]) -> u
     for (k, &(s, e)) in spans[..n].iter().enumerate() {
         out[k] = core::str::from_utf8(&buf[s..e]).unwrap_or("");
     }
-    n
+    Some(n)
+}
+
+/// Where to cut `t` for one screen line: at most `cols` characters and
+/// [`COLS`] bytes, on a character boundary (at least one character).
+fn line_cut(t: &str, cols: usize) -> usize {
+    let mut end = 0;
+    for (k, (i, c)) in t.char_indices().enumerate() {
+        if k == cols || i + c.len_utf8() > COLS {
+            return end.max(if k == 0 { c.len_utf8() } else { 0 });
+        }
+        end = i + c.len_utf8();
+    }
+    end
 }
 
 struct Term {
@@ -177,6 +201,8 @@ struct Term {
     cwd: Path,
     /// Output going to a document (`>`), and its length.
     capture: Option<usize>,
+    /// The captured output did not fit: the document is left alone.
+    overflow: bool,
     cap: [u8; FILE_MAX],
     file: [u8; FILE_MAX],
     focused: bool,
@@ -184,11 +210,11 @@ struct Term {
 }
 
 impl Term {
-    fn cols() -> usize {
-        (((W - 2 * PAD) as u32 / MONO.width("M").max(1)) as usize).min(COLS)
+    fn cols(&self) -> usize {
+        (((self.win.surface.w as i32 - 2 * PAD).max(8) as u32 / MONO.width("M").max(1)) as usize).clamp(1, COLS)
     }
-    fn rows() -> usize {
-        ((H - 2 * PAD) / i32::from(MONO.line)) as usize
+    fn rows(&self) -> usize {
+        ((self.win.surface.h as i32 - 2 * PAD) / i32::from(MONO.line)).max(2) as usize
     }
 
     fn push(&mut self, line: &[u8], color: u32) {
@@ -209,19 +235,30 @@ impl Term {
     /// One line of output: to the screen (wrapped), or to the document
     /// being written.
     fn say_in(&mut self, text: &str, color: u32) {
-        if let Some(n) = self.capture {
-            let b = text.as_bytes();
-            let m = b.len().min(FILE_MAX - n - 1);
-            self.cap[n..n + m].copy_from_slice(&b[..m]);
-            self.cap[n + m] = b'\n';
-            self.capture = Some(n + m + 1);
+        if self.capture.is_some() {
+            self.capture_bytes(text.as_bytes());
+            self.capture_bytes(b"\n");
             return;
         }
         rt::println!("terminal: {text}");
-        let cols = Self::cols();
+        self.show(text, color);
+    }
+    /// Adds `b` to the captured output, or marks it too large.
+    fn capture_bytes(&mut self, b: &[u8]) {
+        let Some(n) = self.capture else { return };
+        if self.overflow || n + b.len() > FILE_MAX {
+            self.overflow = true;
+            return;
+        }
+        self.cap[n..n + b.len()].copy_from_slice(b);
+        self.capture = Some(n + b.len());
+    }
+    /// Shows `text` on screen, wrapped at the window's width.
+    fn show(&mut self, text: &str, color: u32) {
+        let cols = self.cols();
         let mut rest = text;
         loop {
-            let cut = rest.char_indices().nth(cols).map_or(rest.len(), |(i, _)| i);
+            let cut = line_cut(rest, cols);
             self.push(&rest.as_bytes()[..cut], color);
             rest = &rest[cut..];
             if rest.is_empty() {
@@ -274,17 +311,23 @@ impl Term {
     fn read(&mut self, p: &Path) -> Result<usize, &'static str> {
         let size = self.stat(p).ok_or("no such document")? as usize;
         let h = self.docs.open(p.send()).map_err(|_| "cannot open it")?;
+        if size > FILE_MAX {
+            let _ = self.docs.close(h);
+            return Err("too large (16 KiB at most)");
+        }
         let mut at = 0;
-        while at < size.min(FILE_MAX) {
-            let Ok(n) = self.docs.read(h, at as u64) else { break };
-            let n = (n as usize).min(FILE_MAX - at);
-            if n == 0 {
-                break;
-            }
+        while at < size {
+            let n = match self.docs.read(h, at as u64) {
+                Ok(n) if n > 0 => (n as usize).min(size - at),
+                _ => break,
+            };
             self.file[at..at + n].copy_from_slice(&frame()[FS_DATA as usize..FS_DATA as usize + n]);
             at += n;
         }
         let _ = self.docs.close(h);
+        if at < size {
+            return Err("could not read all of it");
+        }
         Ok(at)
     }
 
@@ -355,7 +398,9 @@ impl Term {
     fn run(&mut self, line: &str) {
         let mut buf = [0u8; INPUT];
         let mut w = [""; 16];
-        let mut n = words(line, &mut buf, &mut w);
+        let Some(mut n) = words(line, &mut buf, &mut w) else {
+            return self.fail("ush: too many words (16 at most)");
+        };
         // `> file` or `>> file` at the end.
         let mut to = None;
         if n >= 2 && (w[n - 2] == ">" || w[n - 2] == ">>") {
@@ -383,12 +428,15 @@ impl Term {
         }
         if to.is_some() {
             self.capture = Some(start);
+            self.overflow = false;
         }
         self.command(&w[..n]);
-        if let (Some((p, _)), Some(len)) = (to, self.capture.take())
-            && let Err(e) = self.write(&p, len)
-        {
-            self.fail_parts(&["ush: ", p.as_str(), ": ", e]);
+        if let (Some((p, _)), Some(len)) = (to, self.capture.take()) {
+            if self.overflow {
+                self.fail_parts(&["ush: ", p.as_str(), ": output too large (16 KiB at most); left as it was"]);
+            } else if let Err(e) = self.write(&p, len) {
+                self.fail_parts(&["ush: ", p.as_str(), ": ", e]);
+            }
         }
     }
 
@@ -482,17 +530,42 @@ impl Term {
                         continue;
                     };
                     match self.read(&p) {
+                        Ok(len) if self.capture.is_some() => {
+                            // Into a document: the bytes as they are.
+                            let mut at = 0;
+                            while at < len {
+                                let mut chunk = [0u8; 512];
+                                let m = (len - at).min(chunk.len());
+                                chunk[..m].copy_from_slice(&self.file[at..at + m]);
+                                self.capture_bytes(&chunk[..m]);
+                                at += m;
+                            }
+                        }
                         Ok(len) => {
-                            // Line by line; no empty line after a final newline.
+                            // On screen, line by line, wrapped; no empty
+                            // line after a final newline.
                             let body = if self.file[..len].ends_with(b"\n") { len - 1 } else { len };
                             let mut at = 0;
                             while at <= body {
                                 let end = self.file[at..body].iter().position(|&c| c == b'\n').map_or(body, |i| at + i);
-                                let mut line = [0u8; 256];
-                                let m = (end - at).min(line.len());
-                                line[..m].copy_from_slice(&self.file[at..at + m]);
-                                let ok = core::str::from_utf8(&line[..m]).map_or_else(|e| e.valid_up_to(), str::len);
-                                self.say(core::str::from_utf8(&line[..ok]).unwrap_or(""));
+                                // Wrapped at the window's width, a piece
+                                // at a time, each copied out of
+                                // `self.file` before it is shown.
+                                let mut from = at;
+                                loop {
+                                    let t = core::str::from_utf8(&self.file[from..end]).unwrap_or("(not text)");
+                                    let c = line_cut(t, self.cols());
+                                    let mut piece = [0u8; COLS];
+                                    piece[..c].copy_from_slice(&t.as_bytes()[..c]);
+                                    let done = c == t.len() || t == "(not text)";
+                                    let p = core::str::from_utf8(&piece[..c]).unwrap_or("?");
+                                    rt::println!("terminal: {p}");
+                                    self.push(&piece[..c], DARK.text);
+                                    from += c;
+                                    if done {
+                                        break;
+                                    }
+                                }
                                 at = end + 1;
                             }
                         }
@@ -543,6 +616,9 @@ impl Term {
                 let Some(dst) = dst.filter(|d| self.stat(&d.parent()).is_some()) else {
                     return self.fail_parts(&["ush: mv: bad destination: ", to]);
                 };
+                if dst.bytes() == src.bytes() {
+                    return; // already there
+                }
                 let r = self.docs.open(src.send()).and_then(|h| {
                     let r = self.docs.rename(h, dst.send());
                     let _ = self.docs.close(h);
@@ -630,8 +706,8 @@ impl Term {
                     None => self.input.clear(),
                 }
             }
-            ui::key::PAGE_UP => self.back = (self.back + Self::rows() / 2).min(self.count.saturating_sub(1)),
-            ui::key::PAGE_DOWN => self.back = self.back.saturating_sub(Self::rows() / 2),
+            ui::key::PAGE_UP => self.back = (self.back + self.rows() / 2).min(self.count.saturating_sub(1)),
+            ui::key::PAGE_DOWN => self.back = self.back.saturating_sub(self.rows() / 2),
             _ if ctrl => return false,
             _ => {
                 if !self.input.edit_key(ch, code) {
@@ -644,9 +720,9 @@ impl Term {
     }
 
     fn draw(&mut self) {
+        let (rows, cols) = (self.rows(), self.cols());
         let s = &mut self.win.surface;
         s.fill(s.bounds(), BG);
-        let rows = Self::rows();
         let line_h = i32::from(MONO.line);
         // The newest lines, then the prompt, at the bottom when not
         // scrolled back.
@@ -661,22 +737,30 @@ impl Term {
             y += line_h;
         }
         if self.back == 0 {
-            let mut p = [0u8; 64];
-            let pn = {
-                let cwd = self.cwd.bytes();
-                p[0] = b'/';
-                let m = cwd.len().min(48);
-                p[1..1 + m].copy_from_slice(&cwd[..m]);
-                p[1 + m..3 + m].copy_from_slice(b"$ ");
-                3 + m
+            // The prompt takes at most a third of the line (the end of a
+            // long folder name), so the command always has room.
+            let cwd = core::str::from_utf8(self.cwd.bytes()).unwrap_or("");
+            let room = (cols / 3).max(6);
+            let (lead, tail) = if cwd.chars().count() + 1 > room {
+                let skip = cwd.chars().count() + 3 - room;
+                ("..", cwd.char_indices().nth(skip).map_or("", |(k, _)| &cwd[k..]))
+            } else {
+                ("/", cwd)
             };
-            let x = s.text(&MONO, PAD, y, core::str::from_utf8(&p[..pn]).unwrap_or("$ "), PROMPT);
+            let x = s.text(&MONO, PAD, y, lead, PROMPT);
+            let x = s.text(&MONO, x, y, tail, PROMPT);
+            let x = s.text(&MONO, x, y, "$ ", PROMPT);
             let input = self.input.as_str();
-            s.text(&MONO, x, y, input, DARK.text);
+            // A long command scrolls left so the caret stays in view.
+            let right = s.w as i32 - PAD - 2;
+            let caret = x + MONO.width(&input[..self.input.caret]) as i32;
+            let shift = (caret - right).max(0);
+            s.clip_to(Rect::new(x, y, right + 2 - x, line_h));
+            s.text(&MONO, x - shift, y, input, DARK.text);
             if self.focused {
-                let cx = x + MONO.width(&input[..self.input.caret]) as i32;
-                s.fill(Rect::new(cx, y + 1, 2, line_h - 2), PROMPT);
+                s.fill(Rect::new(caret - shift, y + 1, 2, line_h - 2), PROMPT);
             }
+            s.unclip();
         } else {
             let mut b = [0u8; 20];
             let n = ui::fmt_u64(self.back as u64, &mut b);
@@ -689,7 +773,7 @@ impl Term {
 }
 
 fn main() -> ! {
-    let win = match Window::open(W as u32, H as u32, b"Terminal") {
+    let win = match Window::open_resizable(W as u32, H as u32, b"Terminal") {
         Ok(w) => w,
         Err(e) => panic!("terminal: no window ({e})"),
     };
@@ -731,6 +815,10 @@ fn main() -> ! {
                 }
                 Event::Focus(f) => {
                     t.focused = f;
+                    redraw = true;
+                }
+                Event::Resize { w, h } => {
+                    t.win.set_size(w, h);
                     redraw = true;
                 }
                 _ => {}
