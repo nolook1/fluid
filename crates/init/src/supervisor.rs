@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 20] = [
+const CELLS: [(&str, &[u8]); 21] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -48,6 +48,7 @@ const CELLS: [(&str, &[u8]); 20] = [
     ("notes", include_bytes!(env!("FLUID_CELL_NOTES"))),
     ("monitor", include_bytes!(env!("FLUID_CELL_MONITOR"))),
     ("audio", include_bytes!(env!("FLUID_CELL_AUDIO"))),
+    ("intruder", include_bytes!(env!("FLUID_CELL_INTRUDER"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -85,6 +86,12 @@ const THIRD_PARTY: &str = env!("FLUID_THIRD_PARTY");
 /// supervisor fuses a pair only if both may (see `Supervisor::fuse`).
 const FUSE: &str = env!("FLUID_FUSE");
 
+/// Whether the launcher may offer and start the app `name`: every app
+/// except the hostile test app, which only test builds offer.
+fn offered(name: &str) -> bool {
+    name != "intruder" || cfg!(feature = "test-apps")
+}
+
 fn listed(list: &str, name: &str) -> bool {
     list.split(',').any(|n| n == name)
 }
@@ -106,8 +113,8 @@ fn ir_image(name: &str) -> Option<&'static [u8]> {
 pub(crate) const SCRATCH: u64 = 0x3000_0000;
 const STACK_TOP: u64 = 0x0000_7000_0000_0000;
 // Manifests and the memory a cell gets: pure, tested and proved there.
+use supervisor_core::{Call, SPACE_PAGES, STACK_PAGES, may_call, table_pages};
 pub(crate) use supervisor_core::{IRQ_MSI, Manifest, parse};
-use supervisor_core::{SPACE_PAGES, STACK_PAGES, table_pages};
 const _: () = assert!(supervisor_core::HEAP_MAX == abi::HEAP_MAX);
 pub(crate) const CELL_PRIORITY: u64 = 10;
 pub(crate) const PAGE: u64 = 4096;
@@ -530,7 +537,12 @@ fn start(
         None => fault_ep,
     };
     sys::derive(fault_to, me, fault, W, id).map_err(e)?;
-    sys::thread_configure(thread, space, table, fault, CELL_PRIORITY).map_err(|_| "thread configure")?;
+    // The launcher (the compositor) runs above every other cell: on one
+    // processor an app cannot run, crash and have its memory revoked while
+    // the compositor is in the middle of reading its window (it checks
+    // that a window's frames still exist before each read).
+    let prio = if m.launcher { CELL_PRIORITY + 1 } else { CELL_PRIORITY };
+    sys::thread_configure(thread, space, table, fault, prio).map_err(|_| "thread configure")?;
     sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
     sys::thread_start(thread, elf.entry, STACK_TOP - 8, 0).map_err(|_| "thread start")?;
     match confined {
@@ -708,6 +720,10 @@ struct Cell {
     /// `start=demand` and `launcher=yes` (see `Manifest`).
     demand: bool,
     launcher: bool,
+    /// `app=yes` and `sysinfo=yes`; it drives a device.
+    app: bool,
+    sysinfo: bool,
+    driver: bool,
     /// The frame its state moves in (0 before its first move), and the
     /// slot of the copy sent to it.
     migrate: u64,
@@ -970,6 +986,9 @@ impl Supervisor {
                 policy: m.placement,
                 demand: m.demand,
                 launcher: m.launcher,
+                app: m.app,
+                sysinfo: m.sysinfo,
+                driver: m.pci.is_some() || m.ports.is_some() || m.irq.is_some(),
                 migrate: 0,
                 migrate_copy: 0,
             };
@@ -1288,7 +1307,7 @@ impl Supervisor {
         let bytes = word.to_le_bytes();
         let n = bytes.iter().position(|&b| b == 0).unwrap_or(8);
         let Ok(want) = core::str::from_utf8(&bytes[..n]) else { return 2 };
-        let Some(i) = CELLS.iter().position(|c| c.0 == want) else { return 2 };
+        let Some(i) = CELLS.iter().position(|c| c.0 == want && offered(c.0)) else { return 2 };
         match self.cells[i].as_ref() {
             Some(c) if c.demand && c.thread == 0 => {}
             Some(c) if c.demand => return 1,
@@ -1305,6 +1324,45 @@ impl Supervisor {
                 println!("supervisor: cell {want} could not start: {why}");
                 2
             }
+        }
+    }
+
+    /// What cell `badge` is (`CELLINFO`): its kind, or part of its name.
+    fn cellinfo(&self, badge: u64, part: u64) -> u64 {
+        let i = (badge as usize).wrapping_sub(1);
+        let Some(c) = self.cells.get(i).and_then(|c| c.as_ref()) else { return abi::REFUSED };
+        let name = c.name.as_bytes();
+        let word = |at: usize| {
+            let mut b = [0u8; 8];
+            for (k, x) in b.iter_mut().enumerate() {
+                *x = name.get(at + k).copied().unwrap_or(0);
+            }
+            u64::from_le_bytes(b)
+        };
+        match part {
+            0 => {
+                use abi::cellinfo::*;
+                let running = c.thread != 0 || c.rung == rung::SANDBOX;
+                (if c.app { APP } else { 0 })
+                    | (if c.driver { DRIVER } else { 0 })
+                    | (if running { RUNNING } else { 0 })
+            }
+            1 => word(0),
+            2 => word(8),
+            _ => abi::REFUSED,
+        }
+    }
+
+    /// The `k`th app the launcher may offer (`APPS`): its name, 8 bytes.
+    fn app_name(&self, k: usize) -> u64 {
+        let apps = self.cells.iter().flatten().filter(|c| c.app && c.demand && offered(c.name));
+        match apps.map(|c| c.name.as_bytes()).nth(k) {
+            Some(n) if n.len() <= 8 => {
+                let mut b = [0u8; 8];
+                b[..n.len()].copy_from_slice(n);
+                u64::from_le_bytes(b)
+            }
+            _ => abi::REFUSED,
         }
     }
 
@@ -1388,7 +1446,24 @@ impl Supervisor {
             }
             placement::PARKED => return self.parked(i, m.words[0]),
             abi::LAUNCH if cell.launcher => return Some(self.launch(m.words[0])),
-            abi::MEMINFO => return Some(self.meminfo(m.words[0])),
+            abi::LAUNCH => return Some(2),
+            abi::MEMINFO if may_call(cell.app, cell.sysinfo, cell.launcher, Call::SysInfo) => {
+                return Some(self.meminfo(m.words[0]));
+            }
+            abi::CELLINFO if may_call(cell.app, cell.sysinfo, cell.launcher, Call::CellInfo) => {
+                return Some(self.cellinfo(m.words[0], m.words[1]));
+            }
+            abi::APPS if cell.launcher => return Some(self.app_name(m.words[0] as usize)),
+            abi::MEMINFO | abi::CELLINFO | abi::APPS => {
+                println!("supervisor: refused {:#x} from {}", m.label, cell.name);
+                return Some(abi::REFUSED);
+            }
+            abi::EXIT if cell.demand && cell.rung == rung::ADDRESS_SPACE => {
+                let name = cell.name;
+                self.stop_native(i);
+                println!("supervisor: {name} exited");
+                return None;
+            }
             placement::INTERACTIVE if cell.launcher => {
                 self.quiet_until = sys::rdtsc() + m.words[0].min(2000) * self.tsc_khz;
                 self.deferred = false;

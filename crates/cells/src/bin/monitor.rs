@@ -1,64 +1,79 @@
 // SPDX-License-Identifier: MPL-2.0
-//! System monitor (Phase 10): RAM in use and cells running, from the
-//! supervisor. It has no timer: it reads the numbers when it opens and
-//! when Refresh is pressed, so an idle monitor costs nothing.
+//! System monitor: RAM in use and cells running, from the supervisor. It
+//! has no timer: it reads the numbers when it opens and when Refresh is
+//! pressed, so an idle monitor costs nothing.
 
 #![no_std]
 #![no_main]
 
-use cells::ui::{self, Button};
-use cells::window::Window;
-use interfaces::event;
+use cells::ui::{Button, LIGHT, Rect, SANS, SANS_BOLD, SANS_LARGE};
+use cells::window::{Event, Window};
 use rt::cell::{MEMINFO, SUPERVISOR};
 use rt::sys;
 
-rt::manifest!(b"name=monitor\nuses=display\nheap=44\nstart=demand\nnotify=yes\n");
+rt::manifest!(b"name=monitor\napp=yes\nsysinfo=yes\nuses=display\nheap=88\nstart=demand\nnotify=yes\n");
 rt::cell_main!(main);
 
-const W: u32 = 300;
-const H: u32 = 150;
-const REFRESH: Button = Button { x: 8, y: 112, w: 108, h: 28, label: b"Refresh" };
+const W: i32 = 360;
+const H: i32 = 240;
+const REFRESH: Button = Button { r: Rect::new(W - 102, H - 42, 90, 30), label: "Refresh", primary: true };
 
 fn info(what: u64) -> u64 {
     sys::call(SUPERVISOR, MEMINFO, [what, 0, 0, 0]).map(|m| m.words[0]).unwrap_or(0)
 }
 
-fn draw(win: &mut Window) {
+fn draw(win: &mut Window, hover: bool, down: bool) {
     let (used, total, cells) = (info(0), info(1), info(2));
+    let t = &LIGHT;
     let s = &mut win.surface;
-    s.fill(0, 0, W, H, ui::BG);
-    let x = s.text(8, 10, b"RAM in use ", ui::FG);
-    let x = s.number(x, 10, used >> 20, ui::ACCENT);
-    s.text(x, 10, b" MiB", ui::FG);
-    let x = s.text(8, 36, b"of ", ui::MUTED);
-    let x = s.number(x, 36, total >> 20, ui::MUTED);
-    s.text(x, 36, b" MiB", ui::MUTED);
-    let x = s.text(8, 62, b"Cells running ", ui::FG);
-    s.number(x, 62, cells, ui::ACCENT);
-    REFRESH.draw(s);
+    s.fill(s.bounds(), t.bg);
+    s.text(&SANS_BOLD, 16, 14, "Memory", t.muted);
+    let x = s.number(&SANS_LARGE, 16, 34, used >> 20, t.text);
+    let x = s.text(&SANS_LARGE, x, 34, " MiB", t.text);
+    let x = s.text(&SANS, x + 8, 40, "of ", t.muted);
+    let x = s.number(&SANS, x, 40, total >> 20, t.muted);
+    s.text(&SANS, x, 40, " MiB in use", t.muted);
+    let bar = Rect::new(16, 66, W - 32, 10);
+    s.round(bar, 5, t.panel);
+    let filled = ((bar.w as u64 * used) / total.max(1)).max(10) as i32;
+    s.round(Rect::new(bar.x, bar.y, filled.min(bar.w), bar.h), 5, t.accent);
+    s.text(&SANS_BOLD, 16, 98, "Cells running", t.muted);
+    let x = s.number(&SANS_LARGE, 16, 118, cells, t.text);
+    s.text(&SANS, x + 8, 124, "each in its own boundary", t.muted);
+    REFRESH.draw(s, t, hover, down);
     win.present_all();
-    let cells_kib = info(3) >> 10;
     rt::println!(
-        "monitor: RAM in use {} KiB of {} MiB ({cells_kib} KiB handed out by init, the rest substrate and init \
-         itself), {cells} cells running",
+        "monitor: RAM in use {} KiB of {} MiB ({} KiB handed out by init, the rest substrate and init itself), \
+         {cells} cells running",
         used >> 10,
-        total >> 20
+        total >> 20,
+        info(3) >> 10
     );
 }
 
 fn main() -> ! {
-    let mut win = match Window::open(W, H, b"Monitor") {
+    let mut win = match Window::open(W as u32, H as u32, b"Monitor") {
         Ok(w) => w,
         Err(e) => panic!("monitor: no window ({e})"),
     };
-    draw(&mut win);
+    let (mut hover, mut down) = (false, false);
+    draw(&mut win, hover, down);
     loop {
-        let e = win.next_event();
-        if event::kind(e) == event::BUTTON && event::b(e) == 1 {
-            let (x, y) = ((event::a(e) & 0xfff) as u32, (event::a(e) >> 12) as u32);
-            if REFRESH.hit(x, y) {
-                draw(&mut win);
+        match win.wait() {
+            Event::Close => win.close_and_exit(),
+            Event::Button { x, y, down: d, button: 0 } => {
+                down = d && REFRESH.hit(x, y);
+                draw(&mut win, REFRESH.hit(x, y), down);
             }
+            Event::Motion { x, y } if REFRESH.hit(x, y) != hover => {
+                hover = !hover;
+                draw(&mut win, hover, down);
+            }
+            Event::Leave if hover => {
+                hover = false;
+                draw(&mut win, hover, down);
+            }
+            _ => {}
         }
     }
 }

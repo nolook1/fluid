@@ -20,6 +20,7 @@ version = "0.1.0"
 dependencies = [
  "ecs",
  "fluidfs",
+ "fontgen",
  "interfaces",
  "rt",
  "sandbox-core",
@@ -31,6 +32,10 @@ version = "0.1.0"
 
 [[package]]
 name = "fluidfs"
+version = "0.1.0"
+
+[[package]]
+name = "fontgen"
 version = "0.1.0"
 
 [[package]]

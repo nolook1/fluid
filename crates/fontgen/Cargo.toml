@@ -1,0 +1,10 @@
+[package]
+name = "fontgen"
+description = "Reads TrueType fonts and rasterises them into coverage atlases, on the build machine. Host-only; nothing here runs in fluid."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

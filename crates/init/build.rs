@@ -6,7 +6,7 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 20] = [
+const CELLS: [&str; 21] = [
     "console",
     "virtio-blk",
     "virtio-net",
@@ -27,6 +27,7 @@ const CELLS: [&str; 20] = [
     "notes",
     "monitor",
     "audio",
+    "intruder",
 ];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
 const IR_CELLS: [&str; 7] = ["console", "kv", "ping", "pinger", "shell", "ramdisk", "store"];

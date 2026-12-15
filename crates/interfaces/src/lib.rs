@@ -115,18 +115,40 @@ rt::interface! {
         7 Idempotent fn desktop();
         /// How the compositor is doing: `redraws | events << 32`.
         8 Idempotent fn stats();
+        /// Takes the caller's window down and gives its surface back (an
+        /// app does this before it exits, so the compositor never reads
+        /// frames that are about to go away).
+        9 Irreversible fn close();
     }
 }
 
 /// Events from the compositor to a window: `kind << 56 | a << 32 | b`.
+/// Points are in window pixels, `a = x | y << 12`.
 pub mod event {
-    /// A key: `a` is the character (8 backspace, 10 enter), `b` 1.
+    /// A key went down (or repeats): `a` is its character (0 if it has
+    /// none; 8 backspace, 9 tab, 10 enter), `b` its key code (Linux evdev
+    /// numbering, as virtio input uses) with the modifiers above bit 16
+    /// ([`SHIFT`], [`CTRL`], [`ALT`]).
     pub const KEY: u64 = 1;
-    /// The pointer button went down (`b` = 1) or up (0) at a point in the
-    /// window: `a` = `x | y << 12`.
+    /// A pointer button went down (`b & 0xff` = 1) or up (0) at a point;
+    /// `b >> 8` is the button (0 left, 1 right, 2 middle).
     pub const BUTTON: u64 = 2;
-    /// The window was asked to close.
+    /// The user asked the window to close (its close button).
     pub const CLOSE: u64 = 3;
+    /// The pointer moved to a point over the window. Coalesced: a window
+    /// that has not read its events yet gets only the latest position.
+    pub const MOTION: u64 = 4;
+    /// The wheel turned over the window: `b` is the steps as an `i32`,
+    /// positive towards the user (scroll down).
+    pub const WHEEL: u64 = 5;
+    /// The window gained (`b` = 1) or lost (0) the keyboard.
+    pub const FOCUS: u64 = 6;
+    /// The pointer left the window.
+    pub const LEAVE: u64 = 7;
+
+    pub const SHIFT: u64 = 1;
+    pub const CTRL: u64 = 2;
+    pub const ALT: u64 = 4;
 
     pub const fn pack(kind: u64, a: u64, b: u64) -> u64 {
         kind << 56 | (a & 0xff_ffff) << 32 | (b & 0xffff_ffff)
@@ -139,6 +161,9 @@ pub mod event {
     }
     pub const fn b(e: u64) -> u64 {
         e & 0xffff_ffff
+    }
+    pub const fn point(x: i32, y: i32) -> u64 {
+        (x as u64 & 0xfff) | (y as u64 & 0xfff) << 12
     }
 }
 

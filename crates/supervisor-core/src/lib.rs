@@ -22,7 +22,7 @@
 
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).
-pub const HEAP_MAX: u64 = 64;
+pub const HEAP_MAX: u64 = 256;
 /// Most pages a manifest's `memory=` may ask for.
 pub const MAX_MEMORY: u64 = 512;
 /// Most extra slots a manifest's `slots=` may ask for.
@@ -67,6 +67,12 @@ pub struct Manifest<'a> {
     /// The service its page faults go to (`pager=`), instead of the
     /// supervisor.
     pub pager: Option<&'a str>,
+    /// `app=yes`: an app, held to [`may_load_app`]: a window and the
+    /// app-facing services, nothing else.
+    pub app: bool,
+    /// `sysinfo=yes`: may ask the supervisor how the system is doing
+    /// (`MEMINFO`). A permission the app declares, shown to the user.
+    pub sysinfo: bool,
 }
 
 impl Manifest<'_> {
@@ -123,6 +129,8 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "memory" => m.memory = number(v)?,
             "slots" => m.slots = number(v)?,
             "pager" => m.pager = Some(v),
+            "app" => m.app = v == "yes",
+            "sysinfo" => m.sysinfo = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -135,7 +143,92 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     if m.outbox && m.provides.is_none() {
         return Err("outbox=yes needs provides=");
     }
+    may_load_app(&AppFacts::new(&m))?;
     Ok(m)
+}
+
+/// The services an app may use: its window, and (from stage D3) files
+/// the user picks for it and its settings. Each one hands out authority
+/// per app, by the badge on the app's messages, never all of it.
+pub const APP_SERVICES: [&str; 3] = ["display", "files", "settings"];
+
+/// What an app's manifest asks for, reduced to facts (strings are matched
+/// in [`AppFacts::new`], so the rule itself is checked by Kani without
+/// them).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AppFacts {
+    pub app: bool,
+    /// Ports, an interrupt line or MSI, or a PCI device.
+    pub hardware: bool,
+    /// Untyped memory, a pager, the placement board, extra slots.
+    pub objects: bool,
+    /// It may start other cells.
+    pub launcher: bool,
+    /// It serves an endpoint of its own.
+    pub provides: bool,
+    /// Every service in `uses=` is in [`APP_SERVICES`].
+    pub app_services_only: bool,
+}
+
+impl AppFacts {
+    pub fn new(m: &Manifest) -> AppFacts {
+        AppFacts {
+            app: m.app,
+            hardware: m.ports.is_some() || m.irq.is_some() || m.pci.is_some(),
+            objects: m.memory > 0 || m.pager.is_some() || m.placement || m.slots > 0,
+            launcher: m.launcher,
+            provides: m.provides.is_some(),
+            app_services_only: m
+                .uses
+                .split(',')
+                .filter(|u| !u.is_empty())
+                .all(|u| APP_SERVICES.contains(&u.trim_end_matches('?'))),
+        }
+    }
+}
+
+/// Whether an app's manifest stays inside what an app may have: no
+/// hardware, no objects of its own beyond its heap, no launching, no
+/// endpoint, and only app-facing services. There is no ambient
+/// authority to fall back on: an app's only capabilities are the
+/// endpoints of those services, which grant per app.
+pub fn may_load_app(f: &AppFacts) -> Result<(), &'static str> {
+    if !f.app {
+        Ok(())
+    } else if f.hardware {
+        Err("an app may not drive hardware")
+    } else if f.objects || f.launcher {
+        Err("an app may not have memory, a pager, slots, the board or launch cells")
+    } else if f.provides {
+        Err("an app may not serve an endpoint")
+    } else if !f.app_services_only {
+        Err("an app may use only app-facing services")
+    } else {
+        Ok(())
+    }
+}
+
+/// Supervisor calls a cell may make, by what its manifest says (the
+/// supervisor also checks `launcher=` for `LAUNCH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// Memory use and cells running (`MEMINFO`).
+    SysInfo,
+    /// Name and kind of another cell by its badge (`CELLINFO`).
+    CellInfo,
+    /// Anything else (`READY`, `COMMIT`, `EXIT`, ...).
+    Other,
+}
+
+/// Whether a cell may make a supervisor call: apps need `sysinfo=yes` for
+/// `MEMINFO`, and only the launcher (the compositor) learns who other
+/// cells are.
+pub fn may_call(app: bool, sysinfo: bool, launcher: bool, c: Call) -> bool {
+    match c {
+        Call::SysInfo => !app || sysinfo,
+        Call::CellInfo => launcher,
+        Call::Other => true,
+    }
 }
 
 /// Pages of a cell's capability table, besides the extra ones below.
@@ -153,8 +246,12 @@ pub const GRANT_PAGES: u64 = 16;
 /// slots it asks for with `slots=` (a compositor receives every page of
 /// its clients' surfaces).
 pub fn table_pages(m: &Manifest) -> u64 {
-    TABLE_PAGES + (2 * m.memory + m.slots).div_ceil(48)
+    TABLE_PAGES + (2 * m.memory + m.slots + m.heap.saturating_sub(BASE_HEAP_SLOTS)).div_ceil(48)
 }
+
+/// Heap pages whose frame copies fit in the base table (slots 48 to 191,
+/// `rt::cell::HEAP_FRAMES` on); a larger heap gets more table pages.
+pub const BASE_HEAP_SLOTS: u64 = TABLE_PAGES * 48 - 48;
 
 /// Pages of memory a native cell's objects are carved from, for an image
 /// with `code` read-only and `data` writable pages: exactly what the
@@ -275,6 +372,38 @@ pub fn may_move(f: &MoveFacts) -> Result<(), Refusal> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn apps_get_a_window_and_nothing_else() {
+        let ok = parse("name=notes\napp=yes\nuses=display,files?\nheap=200\nstart=demand\nnotify=yes\n").unwrap();
+        assert!(ok.app && ok.demand && !ok.sysinfo);
+        for bad in [
+            "name=x\napp=yes\nuses=fs\n",
+            "name=x\napp=yes\nuses=display,console\n",
+            "name=x\napp=yes\nuses=display\npci=1af4:1042\n",
+            "name=x\napp=yes\nports=0x3f8+8\n",
+            "name=x\napp=yes\nirq=isa:4\n",
+            "name=x\napp=yes\nmemory=8\n",
+            "name=x\napp=yes\nslots=8\n",
+            "name=x\napp=yes\nlauncher=yes\n",
+            "name=x\napp=yes\nplacement=yes\n",
+            "name=x\napp=yes\npager=pager\n",
+            "name=x\napp=yes\nprovides=files\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} should be refused");
+        }
+        // Not an app: the same manifest is fine.
+        assert!(parse("name=x\nuses=fs\n").is_ok());
+    }
+
+    #[test]
+    fn apps_need_sysinfo_for_meminfo() {
+        assert!(!may_call(true, false, false, Call::SysInfo));
+        assert!(may_call(true, true, false, Call::SysInfo));
+        assert!(may_call(false, false, false, Call::SysInfo));
+        assert!(!may_call(true, true, false, Call::CellInfo));
+        assert!(may_call(false, false, true, Call::CellInfo));
+    }
+
     use super::*;
 
     #[test]
@@ -293,7 +422,7 @@ mod tests {
         for bad in [
             "",
             "provides=x\n",
-            "name=x\nheap=65\n",
+            "name=x\nheap=257\n",
             "name=x\nmemory=513\n",
             "name=x\nslots=1025\n",
             "name=x\nwhat=1\n",
@@ -401,6 +530,31 @@ mod proofs {
         if may_move(&f).is_ok() {
             assert!(!f.busy && !f.same_rung && !f.fused && f.has_ir && f.endpoint);
             assert!(!f.to_sandbox || f.sandbox_ready);
+        }
+    }
+
+    /// An app accepted by the rule drives no hardware, has no objects of
+    /// its own, launches nothing, serves nothing and uses only app-facing
+    /// services; and only `sysinfo=yes` apps get system information.
+    #[kani::proof]
+    fn apps_have_no_ambient_authority() {
+        let f = AppFacts {
+            app: true,
+            hardware: kani::any(),
+            objects: kani::any(),
+            launcher: kani::any(),
+            provides: kani::any(),
+            app_services_only: kani::any(),
+        };
+        if may_load_app(&f).is_ok() {
+            assert!(!f.hardware && !f.objects && !f.launcher && !f.provides && f.app_services_only);
+        }
+        let (sysinfo, launcher): (bool, bool) = (kani::any(), kani::any());
+        if may_call(true, sysinfo, launcher, Call::SysInfo) {
+            assert!(sysinfo);
+        }
+        if may_call(kani::any(), kani::any(), launcher, Call::CellInfo) {
+            assert!(launcher);
         }
     }
 

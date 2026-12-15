@@ -3,6 +3,7 @@
 
 #![no_std]
 
+pub mod font;
 pub mod input;
 pub mod ui;
 pub mod virtio;

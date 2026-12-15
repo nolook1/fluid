@@ -7,7 +7,9 @@ design overview lives in the project's design doc; the interfaces the code
 implements live in [`spec/`](spec/).
 
 All code here is original. No code is copied or ported from other operating
-systems or tutorials, and there are no third-party crates.
+systems or tutorials, and there are no third-party crates. The one
+third-party input is font data: the DejaVu fonts in `assets/fonts`, read
+by our own code at build time.
 
 ## Status
 
@@ -133,6 +135,20 @@ wakeup in 10 idle seconds, in QEMU. Passports carry energy budgets (CPU
 time, charged across cells; `energy MS` in the shell). `desktop` in the shell starts it
 (`cargo xtask run --window` shows it in a QEMU window). See `spec/cells.md` §10.
 
+**Desktop and user space (stages D1–D6): D1 and D2 done.** Text is
+anti-aliased, from DejaVu fonts that our own rasteriser
+(`crates/fontgen`) turns into coverage atlases on the build machine, so
+no font parser runs in the OS. The toolkit has a theme, buttons, text
+fields, a wrapping editor, lists and toggles; windows have minimise and
+close buttons and the top bar has a button per window. Apps are cells
+marked `app=yes`: the supervisor refuses an app manifest that asks for
+more than a window and app-facing services (checked by Kani), the
+compositor labels each window with its cell's real name and takes input
+only from drivers, and a closed app exits and gives its memory back.
+`cargo xtask desktop` also runs a hostile test app and checks that
+everything it tries is refused. Next: a files service with a file picker
+(D3), a terminal (D4) and settings (D5). See `spec/cells.md` §10–11.
+
 | Path | What |
 | --- | --- |
 | `crates/boot-abi` | boot contract: `BootInfo`, memory-map normalisation, ELF reader, page-table mapper (host-tested) |
@@ -143,6 +159,8 @@ time, charged across cells; `energy MS` in the shell). `desktop` in the shell st
 | `crates/ecs` | the policy layer's entity-component system: packed columns, a conflict-free batch plan (model-checked with Kani), digests and deterministic replay; no allocation |
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
 | `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping, Bench, Pager and Pressure interfaces |
+| `crates/fontgen` | reads TrueType fonts and rasterises them into coverage atlases, on the build machine (host-tested) |
+| `assets/fonts` | DejaVu Sans, Sans Bold and Sans Mono 2.37 (Bitstream Vera licence), font data only |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, optimiser, checked register allocator, x86-64 compiler, SHA-256 (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |

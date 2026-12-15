@@ -24,7 +24,10 @@ pub const MAX_INSTANCES: u64 = 8;
 /// Capability slots per instance: the whole `rt::cell` layout, heap
 /// frames included.
 pub use sandbox_core::{SLOT_BASE, WINDOW};
-const _: () = assert!(WINDOW == crate::cell::HEAP_FRAMES + crate::cell::HEAP_MAX);
+/// Most heap pages of an IR cell in the sandbox: its slot window holds
+/// copies of them.
+pub const IR_HEAP_MAX: u64 = 64;
+const _: () = assert!(WINDOW == crate::cell::HEAP_FRAMES + IR_HEAP_MAX);
 /// The host's own capability table (to move capabilities between
 /// windows for direct calls).
 pub const HOST_TABLE: u64 = 17;

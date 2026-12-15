@@ -1,17 +1,71 @@
 // SPDX-License-Identifier: MPL-2.0
-//! An app's window (Phase 10): its surface lives in the app's own heap
-//! pages, which it attaches to the compositor with its notification,
-//! then opens a window over them. Waiting for an event sleeps on the
-//! notification, so an app nobody touches never runs.
+//! An app's window: its surface lives in the app's own heap pages, which
+//! it attaches to the compositor with its notification, then opens a
+//! window over them. Waiting for an event sleeps on the notification, so
+//! an app nobody touches never runs.
 
-use crate::ui::Surface;
-use interfaces::{Compositor, CompositorClient};
+use crate::ui::{Rect, Surface};
+use interfaces::{Compositor, CompositorClient, event};
 use rt::cell::{HEAP_FRAMES, IRQ_NOTE, USES, heap};
 use rt::sys;
 
 pub struct Window {
     pub compositor: CompositorClient,
     pub surface: Surface,
+}
+
+/// What happened to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A key went down: its character, if it has one, its code
+    /// (`ui::key`) and the modifiers (`ui::key::SHIFT`, ...).
+    Key {
+        ch: Option<char>,
+        code: u16,
+        mods: u16,
+    },
+    /// A pointer button went down or up.
+    Button {
+        x: i32,
+        y: i32,
+        down: bool,
+        button: u8,
+    },
+    Motion {
+        x: i32,
+        y: i32,
+    },
+    /// Wheel steps, positive towards the user.
+    Wheel(i32),
+    Close,
+    Focus(bool),
+    Leave,
+    Other,
+}
+
+impl Event {
+    pub fn decode(e: u64) -> Event {
+        let (a, b) = (event::a(e), event::b(e));
+        let (x, y) = ((a & 0xfff) as i32, (a >> 12 & 0xfff) as i32);
+        match event::kind(e) {
+            event::KEY => {
+                let ch = match a {
+                    0 => None,
+                    8 | 127 => None,
+                    10 => Some('\n'),
+                    c => char::from_u32(c as u32),
+                };
+                Event::Key { ch, code: (b & 0xffff) as u16, mods: (b >> 16) as u16 }
+            }
+            event::BUTTON => Event::Button { x, y, down: b & 0xff != 0, button: (b >> 8) as u8 },
+            event::MOTION => Event::Motion { x, y },
+            event::WHEEL => Event::Wheel(b as u32 as i32),
+            event::CLOSE => Event::Close,
+            event::FOCUS => Event::Focus(b != 0),
+            event::LEAVE => Event::Leave,
+            _ => Event::Other,
+        }
+    }
 }
 
 impl Window {
@@ -38,16 +92,17 @@ impl Window {
     }
 
     /// Shows the rectangle just drawn.
-    pub fn present(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let _ = self.compositor.present(u64::from(x) | u64::from(y) << 16, u64::from(w) | u64::from(h) << 16);
+    pub fn present(&mut self, r: Rect) {
+        let Some(r) = r.and(self.surface.bounds()) else { return };
+        let _ = self.compositor.present(r.x as u64 | (r.y as u64) << 16, r.w as u64 | (r.h as u64) << 16);
     }
 
     pub fn present_all(&mut self) {
-        let (w, h) = (self.surface.w, self.surface.h);
-        self.present(0, 0, w, h);
+        self.present(self.surface.bounds());
     }
 
-    /// The next event ([`interfaces::event`]), sleeping until there is one.
+    /// The next raw event ([`interfaces::event`]), sleeping until there
+    /// is one.
     pub fn next_event(&mut self) -> u64 {
         loop {
             if let Ok(e) = self.compositor.event() {
@@ -55,5 +110,21 @@ impl Window {
             }
             let _ = sys::wait(IRQ_NOTE);
         }
+    }
+
+    /// The next event, sleeping until there is one.
+    pub fn wait(&mut self) -> Event {
+        Event::decode(self.next_event())
+    }
+
+    /// The next event if one is already waiting, without sleeping.
+    pub fn poll(&mut self) -> Option<Event> {
+        self.compositor.event().ok().map(Event::decode)
+    }
+
+    /// Closes the window and ends the app.
+    pub fn close_and_exit(mut self) -> ! {
+        let _ = self.compositor.close();
+        rt::cell::exit()
     }
 }

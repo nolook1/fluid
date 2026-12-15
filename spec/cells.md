@@ -23,7 +23,7 @@ The manifest is `key=value` lines:
 | `ports` | `first+count`: an I/O port range |
 | `irq` | `isa:N`: a legacy interrupt line; `msi`: a message-signalled interrupt (MSI-X entry 0 of its PCI device, Phase 10) |
 | `pci` | `vendor:device` (hex): a PCI function to drive; `vendor:device#n` for the n-th such function |
-| `heap` | pages of zeroed, physically contiguous memory (at most 64) |
+| `heap` | pages of zeroed, physically contiguous memory (at most 256; at most 64 for an IR cell in the sandbox) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 | `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
 | `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
@@ -33,6 +33,8 @@ The manifest is `key=value` lines:
 | `launcher` | `yes`: may ask the supervisor to start `start=demand` cells (§10) |
 | `notify` | `yes`: gets a notification in slot 12 without an interrupt, to sleep on (§10) |
 | `slots` | `N`: extra capability slots for frames it is handed (at most 1024; the compositor, §10) |
+| `app` | `yes`: an app, held to the app rules (§11): a window and app-facing services, nothing else |
+| `sysinfo` | `yes`: an app that may ask the supervisor for `MEMINFO` (a permission it declares, §11) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -572,3 +574,75 @@ be restarted. The compositor is trusted with what every window shows,
 and there is no trusted path for prompts yet (Phase 11). Surfaces are
 shared frames that the app keeps writing while the compositor reads
 them (no handover yet), so a fast app can tear its own window.
+
+**Since stage D1 (2026-12-15).** The display is 800x600 until `desktop`
+and 1024x768 after it. The compositor draws all window chrome itself:
+a title bar with minimise and close buttons, a soft shadow, and a top
+bar with the launcher and a button per window (click to raise, click
+the focused one to minimise). Events gained key codes and modifiers
+(`KEY`: character and evdev code), pointer motion (`MOTION`, coalesced),
+the wheel (`WHEEL`), keyboard focus (`FOCUS`) and `LEAVE`; Alt+Tab
+raises the bottom window. `close()` takes a window down; an app then
+sends `EXIT` to the supervisor, which stops it and takes its memory
+back (`supervisor: notes exited`), and the launcher can start it again.
+The compositor reuses the slots of closed windows
+(`rt::idl::receive_next_into`), so the old limit of about 500 surface
+pages over its lifetime is gone. A surface may be up to 256 pages
+(1 MiB, for example 640x400).
+
+Text is anti-aliased: `crates/fontgen` reads DejaVu Sans, Sans Bold and
+Sans Mono (`assets/fonts`) on the build machine and rasterises them into
+8-bit coverage atlases (13 px, and 20 px for large text), which
+`cells::font` embeds. No font parser runs inside fluid. The toolkit
+(`cells::ui`) has a theme (light and dark), rounded rectangles, text
+fitting with an ellipsis, buttons with hover and pressed states, a
+one-line text field, a wrapping multi-line editor with a caret and
+scrolling, a scrolling list and a toggle; it still allocates nothing.
+
+## 11. Apps (stage D2)
+
+An app is a cell whose manifest says `app=yes`. It starts with a window
+and nothing else: `supervisor_core::may_load_app` refuses, at boot, an
+app manifest that asks for hardware (`ports`, `irq`, `pci`), objects of
+its own (`memory`, `pager`, `placement`, `slots`), `launcher`, an
+endpoint (`provides`) or any service outside `APP_SERVICES` (`display`,
+and from D3 `files` and `settings`). The rule is a pure function over
+facts, unit-tested and checked by Kani for every input
+(`apps_have_no_ambient_authority`).
+
+| Supervisor call | Who may make it |
+| --- | --- |
+| `MEMINFO` | any cell that is not an app; an app only with `sysinfo=yes` |
+| `CELLINFO` (who is badge N: kind, name) | the launcher (the compositor) only |
+| `APPS` (the k-th app to offer) | the launcher only |
+| `LAUNCH` | the launcher only; anyone else gets 2 (refused) |
+| `EXIT` | a `start=demand` cell on the address-space rung |
+
+A refused call is answered with `REFUSED` (`u64::MAX`) instead of being
+left without a reply.
+
+**Whose window is it.** The compositor leads every title bar with the
+name the supervisor has for the cell behind it (`CELLINFO`), and shows
+the title the app asked for only after it, in grey. An app titled
+"Notes" that is not Notes shows as "Intruder — Notes".
+
+**Input comes from drivers.** `Compositor::input` is accepted only from
+cells that drive a device (by `CELLINFO`); anyone else gets `DENIED`, so
+an app cannot type into or click on other windows.
+
+**An app that crashes costs its own window.** The supervisor restarts
+it, which revokes its memory and with it the frames the compositor was
+reading. The compositor runs one priority above every other cell, so on
+one processor no app can run, crash and lose its memory while the
+compositor is reading its window; before reading a window it checks
+that its frames still exist, and drops the window if they do not. With
+more than one processor this needs a stronger guarantee (a substrate
+call that reads a frame or fails, or a handover of frames).
+
+**The launcher** lists the apps the supervisor offers (`APPS`: every
+`app=yes`, `start=demand` cell), not a list built into the compositor.
+`intruder`, a hostile test app, is offered only in builds with init's
+`test-apps`; `cargo xtask desktop` launches it and checks that its
+`MEMINFO`, `CELLINFO`, `LAUNCH` and key injection are refused, that its
+window is labelled with its real name, and that crashing it leaves the
+rest of the desktop as it was.
