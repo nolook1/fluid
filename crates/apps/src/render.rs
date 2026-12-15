@@ -38,7 +38,7 @@ impl Renderer {
         for (id, patches) in &delta.set {
             for d in patches {
                 let egui::ImageData::Color(img) = &d.image;
-                let [w, h] = img.size();
+                let [w, h] = img.resolution();
                 match d.pos {
                     None => {
                         self.textures.insert(*id, Texture { w, h, px: img.pixels().to_vec() });

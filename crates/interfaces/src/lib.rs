@@ -685,3 +685,109 @@ pub mod access {
         }
     }
 }
+
+rt::interface! {
+    /// Settings (stage D5, 0.2.0): small `key=value` stores kept by the
+    /// settings service. Each app has its own (`settings::OWN`), found by
+    /// the badge on its messages, which no other app can read; the
+    /// system's (`settings::SYSTEM`: appearance, read by every app's
+    /// platform layer when it starts) anyone may read and only an app
+    /// that declares `syssettings=yes` (the Settings app) may change. The
+    /// key is at [`settings::KEY`], the value at [`settings::VALUE`] of
+    /// the caller's frame.
+    pub trait Settings, client SettingsClient, serve serve_settings {
+        /// The value of the key (`key_len` bytes) into the value area;
+        /// returns its length, or `NOT_FOUND`.
+        1 Idempotent fn get(scope, key_len);
+        /// Sets the key to `value_len` bytes from the value area, and
+        /// writes the store to disk.
+        2 Replayable fn set(scope, key_len, value_len);
+        /// Removes the key (no error if it is not there).
+        3 Replayable fn remove(scope, key_len);
+    }
+}
+
+/// Constants of the `Settings` interface.
+pub mod settings {
+    /// The caller's own settings.
+    pub const OWN: u64 = 0;
+    /// The system's settings (appearance).
+    pub const SYSTEM: u64 = 1;
+    /// Where the key goes in the frame, and its longest length: ASCII
+    /// letters, digits, `-`, `_` and `.`.
+    pub const KEY: usize = 0;
+    pub const KEY_MAX: usize = 64;
+    /// Where the value goes, and its longest length (any UTF-8 without a
+    /// line break).
+    pub const VALUE: usize = 64;
+    pub const VALUE_MAX: usize = 1024;
+    /// Most bytes one store holds on disk.
+    pub const STORE_MAX: usize = 3072;
+
+    /// Keys of the system's settings.
+    pub mod system {
+        /// `light` or `dark`.
+        pub const THEME: &str = "theme";
+        /// Body text size in points, `11` to `18`.
+        pub const TEXT_SIZE: &str = "text-size";
+    }
+
+    pub fn valid_key(k: &[u8]) -> bool {
+        !k.is_empty() && k.len() <= KEY_MAX && k.iter().all(|&c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    }
+
+    pub fn valid_value(v: &[u8]) -> bool {
+        v.len() <= VALUE_MAX && !v.contains(&b'\n') && core::str::from_utf8(v).is_ok()
+    }
+
+    /// The value of `key` in a store (`key=value` lines).
+    pub fn lookup<'a>(store: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+        store.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(key)?.strip_prefix(b"="))
+    }
+
+    /// Rewrites a store with `key` set to `value` (or removed, for
+    /// `None`) into `out`; the new length, or `None` if it does not fit.
+    pub fn update(store: &[u8], key: &[u8], value: Option<&[u8]>, out: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        let mut put = |b: &[u8], n: &mut usize| -> Option<()> {
+            out.get_mut(*n..*n + b.len())?.copy_from_slice(b);
+            *n += b.len();
+            Some(())
+        };
+        for l in store.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            if l.strip_prefix(key).is_some_and(|r| r.starts_with(b"=")) {
+                continue;
+            }
+            put(l, &mut n)?;
+            put(b"\n", &mut n)?;
+        }
+        if let Some(v) = value {
+            put(key, &mut n)?;
+            put(b"=", &mut n)?;
+            put(v, &mut n)?;
+            put(b"\n", &mut n)?;
+        }
+        (n <= STORE_MAX).then_some(n)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stores() {
+            let mut a = [0u8; 4096];
+            let n = update(b"", b"theme", Some(b"dark"), &mut a).unwrap();
+            assert_eq!(&a[..n], b"theme=dark\n");
+            let mut b = [0u8; 4096];
+            let m = update(&a[..n], b"text-size", Some(b"15"), &mut b).unwrap();
+            assert_eq!(lookup(&b[..m], b"theme"), Some(&b"dark"[..]));
+            assert_eq!(lookup(&b[..m], b"text-size"), Some(&b"15"[..]));
+            assert_eq!(lookup(&b[..m], b"text"), None);
+            let n = update(&b[..m], b"theme", None, &mut a).unwrap();
+            assert_eq!(&a[..n], b"text-size=15\n");
+            assert!(valid_key(b"a.b-c_1") && !valid_key(b"a=b") && !valid_key(b""));
+            assert!(valid_value("é".as_bytes()) && !valid_value(b"a\nb"));
+        }
+    }
+}

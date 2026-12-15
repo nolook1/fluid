@@ -35,8 +35,10 @@ use std::time::{Duration, Instant};
 pub const DOCS_PAGE: u64 = 0;
 /// Heap page shared with the accessibility service.
 pub const ACCESS_PAGE: u64 = 1;
+/// Heap page shared with the settings service ([`crate::prefs`]).
+pub const SETTINGS_PAGE: u64 = 2;
 /// Where the window's surface starts.
-const SURFACE: u64 = 2;
+const SURFACE: u64 = 3;
 
 /// Heap pages an app with a resizable `w` x `h` window asks for (`heap=`):
 /// the pages it shares with services, and its surface.
@@ -104,6 +106,50 @@ pub fn fonts() -> egui::FontDefinitions {
 
 /// The look shared by every app: the system's light theme, no animation,
 /// a steady caret.
+/// The system's appearance, from the settings service when the app
+/// starts (Settings changes it; apps open later follow).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Appearance {
+    pub dark: bool,
+    /// Body text size in points.
+    pub text: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance { dark: false, text: 13.0 }
+    }
+}
+
+impl Appearance {
+    pub fn load(p: &mut crate::prefs::Prefs) -> Appearance {
+        use crate::prefs::{SYSTEM, system};
+        let mut a = Appearance::default();
+        a.dark = p.get(SYSTEM, system::THEME).as_deref() == Some("dark");
+        if let Some(t) = p.get(SYSTEM, system::TEXT_SIZE).and_then(|t| t.parse::<f32>().ok()) {
+            a.text = t.clamp(11.0, 18.0);
+        }
+        a
+    }
+
+    /// Applies it to an egui context.
+    pub fn apply(&self, ctx: &Context) {
+        ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let t = self.text;
+        ctx.all_styles_mut(|s| {
+            use egui::{FontFamily::*, FontId, TextStyle};
+            s.text_styles = [
+                (TextStyle::Small, FontId::new(t - 2.0, Proportional)),
+                (TextStyle::Body, FontId::new(t, Proportional)),
+                (TextStyle::Button, FontId::new(t, Proportional)),
+                (TextStyle::Heading, FontId::new(t + 7.0, Proportional)),
+                (TextStyle::Monospace, FontId::new(t, Monospace)),
+            ]
+            .into();
+        });
+    }
+}
+
 fn style(ctx: &Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Light);
@@ -226,6 +272,13 @@ impl Platform {
         });
         if access.is_some() {
             ctx.enable_accesskit();
+        }
+        if let Some(mut p) = crate::prefs::Prefs::connect() {
+            let a = Appearance::load(&mut p);
+            if a != Appearance::default() {
+                rt::println!("{}: appearance {} {} pt", rt::cell::name(), if a.dark { "dark" } else { "light" }, a.text);
+            }
+            a.apply(&ctx);
         }
         Ok(Platform {
             win,

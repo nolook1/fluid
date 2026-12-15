@@ -5,7 +5,7 @@
 //! to the service (`platform` keeps the window's surface after it).
 
 use interfaces::{FS_DATA, FS_MAX_DATA, FS_NAME, Files, FilesClient, files};
-use rt::cell::{HEAP_FRAMES, USES, heap};
+use rt::cell::{HEAP_FRAMES, heap};
 
 /// The heap page shared with the documents service.
 const FRAME_PAGE: u64 = 0;
@@ -42,10 +42,11 @@ pub struct Docs {
 pub type Result<T> = core::result::Result<T, u64>;
 
 impl Docs {
-    /// Attaches the shared frame to the service the app uses second
-    /// (`uses=display,files`).
+    /// Attaches the shared frame to the documents service (`files` in
+    /// the app's `uses=`).
     pub fn connect() -> Result<Docs> {
-        let mut client = FilesClient::new(USES + 1);
+        let slot = crate::platform::uses_slot("files").ok_or(rt::idl::err::NOT_FOUND)?;
+        let mut client = FilesClient::new(slot);
         client.attach(HEAP_FRAMES + FRAME_PAGE)?;
         Ok(Docs { client })
     }

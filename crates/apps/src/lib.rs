@@ -10,6 +10,7 @@
 //! * [`platform`]: egui in a window: input from the compositor's events,
 //!   frames drawn by [`render`] only when something changed, and the
 //!   system's fonts.
+//! * [`docs`] and [`prefs`]: the documents and settings services.
 //!
 //! egui and its dependencies are third-party code, the project's first.
 //! They run only in app cells, which have no authority beyond their
@@ -18,6 +19,7 @@
 pub mod alloc;
 pub mod docs;
 pub mod platform;
+pub mod prefs;
 pub mod render;
 mod std_abi;
 
@@ -61,6 +63,9 @@ pub fn start(manifest: &'static [u8], main: fn() -> !) -> ! {
     }
 }
 
+// Called only from the `asm!` above, with a Rust function pointer in rdi:
+// no C code ever sees the type.
+#[allow(improper_ctypes_definitions)]
 extern "sysv64" fn entry(main: fn() -> !) -> ! {
     main()
 }

@@ -49,6 +49,9 @@ pub mod cellinfo {
     pub const DOCUMENTS: u64 = 8;
     /// An assistive cell, such as a screen reader (`assistive=yes`).
     pub const ASSISTIVE: u64 = 16;
+    /// An app that may change the system's settings
+    /// (`syssettings=yes`: the Settings app).
+    pub const SYSSETTINGS: u64 = 32;
 }
 
 /// To the supervisor, from a `start=demand` cell: it is done (an app whose

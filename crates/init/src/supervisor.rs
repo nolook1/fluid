@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 26] = [
+const CELLS: [(&str, &[u8]); 28] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -54,6 +54,8 @@ const CELLS: [(&str, &[u8]); 26] = [
     ("intruder", include_bytes!(env!("FLUID_CELL_INTRUDER"))),
     ("access", include_bytes!(env!("FLUID_CELL_ACCESS"))),
     ("reader", include_bytes!(env!("FLUID_CELL_READER"))),
+    ("prefs", include_bytes!(env!("FLUID_CELL_PREFS"))),
+    ("settings", include_bytes!(env!("FLUID_CELL_SETTINGS"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -782,6 +784,7 @@ struct Cell {
     assistive: bool,
     /// `title=`: the launcher's name for an app.
     title: Option<&'static str>,
+    syssettings: bool,
     serves_apps: bool,
     /// The frame its state moves in (0 before its first move), and the
     /// slot of the copy sent to it.
@@ -1097,6 +1100,7 @@ impl Supervisor {
                 documents: m.documents,
                 assistive: m.assistive,
                 title: m.title,
+                syssettings: m.syssettings,
                 serves_apps: supervisor_core::serves_apps(m),
                 migrate: 0,
                 migrate_copy: 0,
@@ -1555,6 +1559,7 @@ impl Supervisor {
                     | (if running { RUNNING } else { 0 })
                     | (if c.documents { DOCUMENTS } else { 0 })
                     | (if c.assistive { ASSISTIVE } else { 0 })
+                    | (if c.syssettings { SYSSETTINGS } else { 0 })
             }
             1 => word(0),
             2 => word(8),

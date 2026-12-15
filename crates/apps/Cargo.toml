@@ -30,6 +30,12 @@ path = "src/bin/terminal.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "settings"
+path = "src/bin/settings.rs"
+test = false
+bench = false
+
 [lib]
 test = false
 bench = false

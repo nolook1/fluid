@@ -111,6 +111,10 @@ pub struct Manifest<'a> {
     /// `title=`: what the launcher calls an app (up to 16 bytes); its
     /// name, capitalised, if none.
     pub title: Option<&'a str>,
+    /// `syssettings=yes`: an app the settings service lets change the
+    /// system's settings (the Settings app), not only its own. A
+    /// permission the app declares, shown to the user.
+    pub syssettings: bool,
 }
 
 impl Manifest<'_> {
@@ -177,6 +181,7 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "assistive" => m.assistive = v == "yes",
             "title" if v.is_empty() || v.len() > 16 => return Err("title= takes 1 to 16 bytes"),
             "title" => m.title = Some(v),
+            "syssettings" => m.syssettings = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }

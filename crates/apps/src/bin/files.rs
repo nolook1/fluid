@@ -15,13 +15,13 @@ use apps::platform::{self, Control};
 use interfaces::files::PATH_MAX;
 
 rt::manifest!(
-    b"name=files\ntitle=Files\napp=yes\ndocuments=yes\nuses=display,files,access?\nheap=249\ngrow=708\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
+    b"name=files\ntitle=Files\napp=yes\ndocuments=yes\nuses=display,files,access?,settings?\nheap=250\ngrow=709\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
 );
 apps::app_main!(main);
 
 const W: u32 = 600;
 const H: u32 = 420;
-const _: () = assert!(platform::heap_pages(W, H) == 249 && platform::GROW_PAGES == 708);
+const _: () = assert!(platform::heap_pages(W, H) == 250 && platform::GROW_PAGES == 709);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prompt {

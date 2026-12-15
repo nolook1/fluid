@@ -133,6 +133,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "prefs"
+path = "src/bin/prefs.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "reader"
 path = "src/bin/reader.rs"
 test = false

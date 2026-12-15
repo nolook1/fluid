@@ -37,9 +37,9 @@ impl Disk for BlockDisk {
     }
 }
 
-/// Clients with an attached frame, by badge (the shell, and the
-/// supervisor's native-code cache).
-const CLIENTS: usize = 4;
+/// Clients with an attached frame, by badge (the shell, the supervisor's
+/// native-code cache, the documents and settings services).
+const CLIENTS: usize = 8;
 
 struct Server {
     fs: fluidfs::Fs<BlockDisk>,

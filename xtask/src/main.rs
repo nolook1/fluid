@@ -1141,6 +1141,8 @@ fn desktop_test() -> Result {
         "intruder: guess file handles: refused",
         "intruder: list documents: refused",
         "intruder: open a document by name: refused",
+        "intruder: read other windows' trees: refused",
+        "intruder: press another window's button: refused",
         "documents: the user gave Notes note.txt for writing",
         "notes: saved note.txt",
         "files: window open, 1 items",
