@@ -2044,8 +2044,12 @@ fn test() -> Result {
         ]),
         "host tests",
     )?;
-    // The placement invariants (`rt` is otherwise only built for cells).
-    status(cargo().current_dir(root()).args(["test", "--package", "rt", "--lib"]), "rt host tests")?;
+    // The placement invariants, and that every interface shape compiles
+    // (`rt` is otherwise only built for cells).
+    status(
+        cargo().current_dir(root()).args(["test", "--package", "rt", "--lib", "--test", "fused_args"]),
+        "rt host tests",
+    )?;
 
     eprintln!("xtask: kernel and user-mode tests under QEMU");
     let esp = build(&Build::new(true, &["ktest"]))?;

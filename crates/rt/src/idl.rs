@@ -608,6 +608,14 @@ pub fn fused_op(badge: u64, label: u64, w0: u64, w1: u64, w2: u64, w3: u64) -> u
 #[macro_export]
 macro_rules! __fused_args {
     ([$($w:ident),*];) => {};
+    // More arguments than a fused call carries: `invoke` never sends such
+    // an operation down the fused path, so refuse it here.
+    ([]; $a:ident $(, $more:ident)*) => {
+        #[allow(unreachable_code)]
+        return Err($crate::idl::err::UNSUPPORTED);
+        let $a: u64 = 0;
+        $crate::__fused_args!([]; $($more),*);
+    };
     ([$w:ident $(, $rest:ident)*]; $a:ident $(, $more:ident)*) => {
         let $a = $w;
         $crate::__fused_args!([$($rest),*]; $($more),*);
@@ -713,6 +721,7 @@ macro_rules! interface {
             let server = core::cell::RefCell::new(server);
             /// The fused rung's dispatch: the words as they came, no
             /// message.
+            #[allow(unreachable_code)] // operations with more than four arguments
             fn direct<S: $name>(
                 server: *const (),
                 label: u64,
