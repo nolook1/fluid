@@ -42,7 +42,7 @@ Apps move to egui. The apps from 0.1.0 are ported, and Settings joins them.
 - [8] A `std` port for app cells (allocation, time, threads as far as egui needs them), or a patched toolkit if the port proves too large.
 - [9] egui in app cells, with the event-driven repaint the idle target needs.
 - [10] AccessKit: our platform adapter and an accessibility service cell.
-- [11] Port Notes, Files, Monitor and Terminal to egui. System UI (compositor chrome, picker, prompts) keeps the in-house toolkit.
+- [11] Port Notes, Files, Monitor and Terminal to egui. System UI (compositor chrome, picker, prompts) keeps the in-house toolkit, which exports its own accessibility tree to the same service.
 - [12] Settings app (stage D5), with a settings service and per-app storage.
 - [13] Launcher entries: apps registered by manifest instead of hard-coded buttons.
 - [14] Measure what egui costs per app (code size, RAM, start time) against the 0.1.0 apps.
