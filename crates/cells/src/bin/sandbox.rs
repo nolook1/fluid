@@ -586,6 +586,12 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
 /// Whether a request with this operation counts for quarantine (as in
 /// `rt::idl`'s server loop): not an attach, which every client sends
 /// alike, nor the supervisor's move.
+/// `in_request` while the cell serves a control request (ATTACH,
+/// MIGRATE), which does not count as progress for quarantine.
+const CONTROL: u64 = 1;
+/// `in_request` while the cell serves a real request.
+const REQUEST: u64 = 2;
+
 fn quarantinable(label: u64) -> bool {
     label != rt::idl::ATTACH && label != rt::placement::MIGRATE
 }
@@ -760,7 +766,9 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
         // Between requests: direct calls may come in now.
         // SAFETY: this thread holds the instance's lock.
         unsafe {
-            if (*p).in_request != 0 {
+            // Only real requests count as progress for quarantine (not
+            // ATTACH, which a client resends after every crash).
+            if (*p).in_request == REQUEST {
                 (*p).finished += 1;
             }
             (*p).in_request = 0;
@@ -779,8 +787,9 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
         let label = abi::info_label(r.1[1]);
         // SAFETY: as above.
         unsafe {
-            (*p).in_request = 1;
+            (*p).in_request = CONTROL;
             if quarantinable(label) {
+                (*p).in_request = REQUEST;
                 (*p).request = [label, r.1[2], r.1[3], r.1[4], r.1[5]];
             }
         }
@@ -902,7 +911,9 @@ fn serve_directly(
         }
         return Err(Fail::Refused(Error::NoReply));
     }
-    qi.finished += 1;
+    if quarantinable(label) {
+        qi.finished += 1;
+    }
     if result != 0 {
         return Ok(None);
     }

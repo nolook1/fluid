@@ -276,6 +276,8 @@ pub struct Instance {
     /// then go through its endpoint instead, so they wait for that
     /// request to finish: two requests never interleave in one cell, and
     /// a checkpoint never holds half of one (the mixed-state bug).
+    /// 1 for a control request (ATTACH, MIGRATE), 2 for a real one: only
+    /// a real one counts towards `finished`.
     pub in_request: u64,
     /// Direct calls turned away for that reason.
     pub deferred_calls: u64,

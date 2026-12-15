@@ -12,7 +12,7 @@
 use interfaces::{Bench, Ping, PingClient, serve_bench};
 use rt::{cell, sys};
 
-rt::manifest!(b"name=pinger\nprovides=bench\nuses=ping\noutbox=yes\n");
+rt::manifest!(b"name=pinger\nprovides=bench\nuses=ping\noutbox=yes\nheap=1\n");
 rt::cell_main!(main);
 
 struct Local;
@@ -106,7 +106,14 @@ impl Bench for Pinger {
     }
 
     fn poison(&mut self, x: u64) -> Result<u64, u64> {
-        match PingClient::new(cell::USES).poison(x) {
+        // Like a client with a shared buffer: it attaches a frame first, so
+        // after every crash the client sends ATTACH again before it
+        // retries. Those must not count as progress, or the supervisor's
+        // crash streak would restart and quarantine would never come.
+        // (ping refuses the frame; the ATTACH still reaches its server.)
+        let mut ping = PingClient::new(cell::USES);
+        let _ = ping.attach(cell::HEAP_FRAMES);
+        match ping.poison(x) {
             Ok(v) => Ok(v),
             Err(e) => Ok(e),
         }

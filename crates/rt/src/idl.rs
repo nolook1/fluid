@@ -418,6 +418,10 @@ pub fn serve(
     let mut handle = |m: &Msg| -> (u64, u64) {
         BADGE.store(m.badge, Ordering::Relaxed);
         let traced = crate::trace::current().map(|p| (p, crate::sys::rdtsc()));
+        // Only real requests count as progress for quarantine: a client
+        // with a shared frame sends ATTACH again after every crash, and
+        // counting it would reset the supervisor's crash streak.
+        let mut progress = false;
         let result = if m.label == ATTACH {
             if m.caps == 1 {
                 let r = attach(slot.get());
@@ -446,15 +450,19 @@ pub fn serve(
             // refused without running it.
             let hash = request_hash(m.label, m.words);
             note(hash, m.label);
-            if refused(hash) {
+            let r = if refused(hash) {
                 Err(err::QUARANTINED)
             } else if irreversible(m.label) && m.word_count >= 6 {
                 serve_irreversible(m, &mut dispatch)
             } else {
                 dispatch(m)
-            }
+            };
+            progress = true;
+            r
         };
-        FINISHED.fetch_add(1, Ordering::Relaxed);
+        if progress {
+            FINISHED.fetch_add(1, Ordering::Relaxed);
+        }
         note(0, 0);
         served.set(served.get() + 1);
         if served.get() == crate::placement::LOAD_EVERY {
