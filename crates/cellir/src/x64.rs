@@ -996,6 +996,8 @@ fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, opts: &Options) {
     };
     let fx = Fx { locs: &alloc.locs, ty: &f.locals, saved: &alloc.saved, cpu: opts.cpu };
     let live_out = if opts.optimise { Some(regalloc::Liveness::of(f).out) } else { None };
+    // Bounds checks an earlier check covers (`crate::bounds`).
+    let covered = if opts.optimise { crate::bounds::redundant(f) } else { Vec::new() };
 
     // Prologue.
     a.byte(0x55); // push rbp
@@ -1053,8 +1055,9 @@ fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, opts: &Options) {
             _ => false,
         };
         let body = if fuse { &b.insts[..b.insts.len() - 1] } else { &b.insts[..] };
-        for inst in body {
-            instruction(a, m, canon, &fx, inst);
+        for (k, inst) in body.iter().enumerate() {
+            let check = !covered.get(i).and_then(|c| c.get(k)).copied().unwrap_or(false);
+            instruction(a, m, canon, &fx, inst, check);
         }
         let branch = |a: &mut Asm, cc: u8, then: u32, other: u32| {
             if then == next {
@@ -1148,18 +1151,21 @@ fn function(a: &mut Asm, m: &Module, canon: &[u64], f: &Func, opts: &Options) {
 
 /// Bounds check and effective address for an access of `n` bytes at
 /// `addr + offset`: traps if it would end past the memory's size, and
-/// returns the operand `[r14 + addr + offset]`.
-fn checked(a: &mut Asm, fx: &Fx, addr: Local, offset: u32, n: u32) -> Rm {
+/// returns the operand `[r14 + addr + offset]`. Without `check` (an
+/// earlier check covers it, `crate::bounds`), only the operand.
+fn checked(a: &mut Asm, fx: &Fx, addr: Local, offset: u32, n: u32, check: bool) -> Rm {
     let base = fx.reg_of(a, addr, RAX);
     let end = offset as u64 + n as u64;
-    if end <= i32::MAX as u64 {
-        a.op(None, true, &[0x8d], RDX, mem(base, end as i32)); // lea rdx, [base + end]
-    } else {
-        a.mov_imm(RDX, end);
-        a.alu(true, 0x01, RDX, base);
+    if check {
+        if end <= i32::MAX as u64 {
+            a.op(None, true, &[0x8d], RDX, mem(base, end as i32)); // lea rdx, [base + end]
+        } else {
+            a.mov_imm(RDX, end);
+            a.alu(true, 0x01, RDX, base);
+        }
+        a.op(None, true, &[0x3b], RDX, mem(R15, MEM_SIZE));
+        a.trap_if(CC_A, code::OUT_OF_BOUNDS);
     }
-    a.op(None, true, &[0x3b], RDX, mem(R15, MEM_SIZE));
-    a.trap_if(CC_A, code::OUT_OF_BOUNDS);
     if offset <= i32::MAX as u32 {
         Rm::Mem { base: R14, index: Some((base, 0)), disp: offset as i32 }
     } else {
@@ -1169,7 +1175,7 @@ fn checked(a: &mut Asm, fx: &Fx, addr: Local, offset: u32, n: u32) -> Rm {
     }
 }
 
-fn instruction(a: &mut Asm, m: &Module, canon: &[u64], fx: &Fx, inst: &Inst) {
+fn instruction(a: &mut Asm, m: &Module, canon: &[u64], fx: &Fx, inst: &Inst, check: bool) {
     match inst {
         Inst::Const { dst, value } => {
             if !matches!(fx.home(*dst), Home::Imm(_)) {
@@ -1261,7 +1267,7 @@ fn instruction(a: &mut Asm, m: &Module, canon: &[u64], fx: &Fx, inst: &Inst) {
             fx.set(a, *dst, RAX);
         }
         Inst::Load { dst, addr, offset, width, signed } => {
-            let at = checked(a, fx, *addr, *offset, width.bytes());
+            let at = checked(a, fx, *addr, *offset, width.bytes(), check);
             let d = fx.dreg(*dst);
             let w64 = fx.w(*dst);
             match (width, signed) {
@@ -1277,7 +1283,7 @@ fn instruction(a: &mut Asm, m: &Module, canon: &[u64], fx: &Fx, inst: &Inst) {
             fx.set(a, *dst, d);
         }
         Inst::Store { src, addr, offset, width } => {
-            let at = checked(a, fx, *addr, *offset, width.bytes());
+            let at = checked(a, fx, *addr, *offset, width.bytes(), check);
             let s = fx.reg_of(a, *src, RCX);
             match width {
                 Width::W8 => a.op(None, false, &[0x88], s, at),

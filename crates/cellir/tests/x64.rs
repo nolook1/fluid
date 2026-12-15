@@ -331,12 +331,36 @@ fn random_inst(g: &mut Gen, m: &Module, f: &Func, me: FuncId) -> Vec<Inst> {
             let width = g.pick(&encode::WIDTHS[..if ty == I32 { 3 } else { 4 }]);
             let signed = width.bytes() < ty.bytes() && g.below(2) == 0;
             let offset = if g.below(3) == 0 { g.below(40) as u32 } else { 0 };
-            vec![set, Inst::Load { dst: g.local(f, ty), addr: a, offset, width, signed }]
+            let load = Inst::Load { dst: g.local(f, ty), addr: a, offset, width, signed };
+            // Sometimes a second access through the same address, often
+            // one an earlier check covers (`cellir::bounds`).
+            if g.below(3) == 0 {
+                let again = Inst::Load { dst: g.local(f, ty), addr: a, offset: g.below(12) as u32, width, signed };
+                return vec![set, load, again];
+            }
+            vec![set, load]
         }
         10 | 11 => {
             let (a, set) = addr(g, f);
             let width = g.pick(&encode::WIDTHS[..if ty == I32 { 3 } else { 4 }]);
-            vec![set, Inst::Store { src: g.local(f, ty), addr: a, offset: g.below(8) as u32, width }]
+            let store = Inst::Store { src: g.local(f, ty), addr: a, offset: g.below(8) as u32, width };
+            match g.below(4) {
+                // The address used again without a new value: whatever an
+                // earlier block, a loop or a call left in it.
+                0 => vec![store],
+                // A derived address: `b = a + c`, then an access through b.
+                1 => {
+                    let (c, b) = (g.local(f, I32), g.local(f, I32));
+                    vec![
+                        set,
+                        store,
+                        Inst::Const { dst: c, value: g.below(16) },
+                        Inst::Bin { op: BinOp::Add, dst: b, a, b: c },
+                        Inst::Store { src: g.local(f, ty), addr: b, offset: g.below(8) as u32, width },
+                    ]
+                }
+                _ => vec![set, store],
+            }
         }
         12 => {
             let gl = g.below(4) as u32;
@@ -396,6 +420,7 @@ fn differential() {
     let mut stats = [0usize; 2];
     let mut assigned = 0;
     let (mut inlined, mut compared) = (0, 0);
+    let (mut checks, mut covered) = (0, 0);
     for round in 0..1500 {
         let mut m = random_module(&mut g);
         // Tables are drawn after the functions; regenerate the bodies once
@@ -416,6 +441,12 @@ fn differential() {
             let al = regalloc::allocate(func, n);
             assert_eq!(regalloc::check(func, n, &al), Ok(()), "allocation rejected for {func:#?}: {al:?}");
             assigned += al.locs.iter().filter(|l| matches!(l, regalloc::Loc::Reg(_))).count();
+        }
+        for func in &m.funcs {
+            let r = cellir::bounds::redundant(func);
+            let accesses = func.blocks.iter().flat_map(|b| &b.insts);
+            checks += accesses.filter(|i| matches!(i, Inst::Load { .. } | Inst::Store { .. })).count();
+            covered += r.iter().flatten().filter(|x| **x).count();
         }
         let f = (m.imports.len() + m.funcs.len() - 1) as u32;
         let s = m.sig_of(f).unwrap().clone();
@@ -450,6 +481,8 @@ fn differential() {
     eprintln!("differential: IR optimiser: {inlined} calls inlined, {compared} runs compared");
     assert!(inlined > 100 && compared > 1000, "the optimiser must be exercised");
     assert!(stats[0] > 500 && stats[1] > 500, "both outcomes must be well covered: {stats:?}");
+    eprintln!("differential: {covered} of {checks} bounds checks left out as covered by earlier ones");
+    assert!(covered > 500, "bounds-check removal must be exercised");
 }
 
 /// The sandbox host (`rt::sandbox`) fills in the same context the

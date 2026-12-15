@@ -20,6 +20,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod bounds;
 pub mod decode;
 pub mod encode;
 pub mod interp;
