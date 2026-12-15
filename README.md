@@ -13,6 +13,8 @@ by our own code at build time.
 
 ## Status
 
+The current release is **0.1.0**: everything described below. Planned work, by version, is in [`ROADMAP.md`](ROADMAP.md), and the design in [`docs/design-overview.md`](docs/design-overview.md). The phases named below are how 0.1.0 was built; [`docs/build-log-0.1.0.md`](docs/build-log-0.1.0.md) has the details and measurements.
+
 **Phase 0 (foundations): done.** UEFI boot in QEMU through our own loader,
 serial console, panic handler, GDB, reproducible builds, CI.
 
