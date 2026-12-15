@@ -2752,6 +2752,8 @@ fn test() -> Result {
             "supervisor-core",
             "--package",
             "ecs",
+            "--package",
+            "interfaces",
         ]),
         "host tests",
     )?;
@@ -2791,6 +2793,8 @@ fn test() -> Result {
     bugreport_test()?;
     cache_test()?;
     desktop_test()?;
+    apps_test()?;
+    access_test()?;
     restart_test()?;
     audio_test()?;
     recovery_test()?;

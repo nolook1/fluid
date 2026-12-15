@@ -202,8 +202,13 @@ earliest deadline runs first; threads without a deadline follow,
 round-robin. *Which* deadlines requests carry is user-mode policy.
 
 ```
-thread_configure(t: CapIdx, space: CapIdx, cspace: CapIdx, ipc_buffer: CapIdx, fault_ep: CapIdx?, prio: u8)
+thread_configure(t: CapIdx, space: CapIdx, cspace: CapIdx, ipc_buffer: CapIdx, fault_ep: CapIdx?, prio: u8 | flags)
   requires  prio ≤ the caller's own maximum controlled priority
+  flags     THREAD_FPU (1 << 8, 0.2.0): the thread may use x87/SSE; the
+            substrate saves and restores its FXSAVE area on every switch
+            to and from it. Any other thread runs with CR0.TS set and
+            clean registers, so its first FPU instruction faults (#NM)
+            and no FPU state leaks between threads.
 thread_write_registers(t, regs) / thread_read_registers(t) -> regs
 thread_resume(t) / thread_suspend(t)
 yield()
@@ -376,7 +381,7 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI (Phase 10): `interrupt_create` with flags bit 1 takes one of 16 message vectors (72–87) instead of a line; `IDENTIFY` on that capability returns the message address and data to program into the device (the supervisor enables MSI-X, the driver writes its table). Message interrupts are edge-triggered and need no unmasking. Without interrupt remapping, a device can still send any vector it is programmed with. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
 | Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode; with argument 1 it returns the timer ticks and the wakeups from idle since boot instead (Phase 10, for measuring idle), and with 2 the energy budget left and the flags of the request the last reply to the caller answered. `IDENTIFY` on a `Memory` capability also returns its size, the bytes carved from it, and the total and free frames (Phase 10, for memory accounting). `VOUCH` (Phase 4) is described under I7. `PAGE_BITS` (Phase 7) is as §7.2: a pager cell learns which of its pages were used through the frame capabilities it holds; there is no global page table to read. |
-| Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4, 256 since stage D3, 512 since 0.2.0: egui apps take a slot per page of their image and arena), one `Memory` block holding the largest free run of RAM less 4 MiB kept for the substrate (Phase 10; 159 MiB of a 256 MiB QEMU guest), `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack. Free memory outside that run, and the ACPI tables, are not handed over yet. |
+| Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4, 256 since stage D3, 512 since 0.2.0: egui apps take a slot per page of their image and arena), one `Memory` block holding the largest free run of RAM less 4 MiB kept for the substrate (Phase 10; 159 MiB of a 256 MiB QEMU guest), `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack (since 0.2.0 the image's frames are made before the `Memory` block, which a larger image no longer runs out of room for). Free memory outside that run, and the ACPI tables, are not handed over yet. |
 | Multicore | One CPU (O4 unchanged). |
 | Size (§11) | 3,893 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

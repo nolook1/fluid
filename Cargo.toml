@@ -7,7 +7,7 @@ members = ["crates/apps", "crates/boot-abi", "crates/cellir", "crates/cells", "c
 default-members = ["xtask"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
