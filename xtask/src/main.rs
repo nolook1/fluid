@@ -68,13 +68,14 @@ fn main() -> ExitCode {
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
         Some("restart") => restart_test(),
+        Some("audio") => audio_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|repro|size|verify|ci> [--release] [--check] [--window]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|audio|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -413,6 +414,24 @@ static CPU: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// device.
 static TPM: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
+/// QEMU's audio backend for the virtio-sound device: `none` (sound is
+/// played and dropped), `wav,...` in the audio test, the host's own in
+/// `run`.
+static AUDIODEV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether this QEMU has virtio-sound (8.2 and later); without it the
+/// sound cell has no device and `beep` says so.
+fn has_virtio_sound() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        Command::new(env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into()))
+            .args(["-device", "help"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("\"virtio-sound-pci\""))
+            .unwrap_or(false)
+    })
+}
+
 fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
     let (code, vars) = ovmf()?;
     // The firmware writes to its variable store, so each ESP gets a copy.
@@ -469,6 +488,13 @@ fn attach_devices(cmd: &mut Command, image: &Path) {
     cmd.arg("-drive")
         .arg(format!("file={},if=none,id=d0,format=raw", image.display()))
         .args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]);
+    // A sound card, behind the IOMMU like the others.
+    if has_virtio_sound() {
+        let backend = AUDIODEV.lock().unwrap().clone().unwrap_or_else(|| "none".into());
+        cmd.arg("-audiodev")
+            .arg(format!("{backend},id=snd0"))
+            .args(["-device", "virtio-sound-pci,audiodev=snd0,disable-legacy=on,iommu_platform=on"]);
+    }
 }
 
 const WELCOME: &[u8] = b"Welcome to fluid. Every program you talk to here is a cell in its own address space.\n";
@@ -488,6 +514,9 @@ fn run(release: bool, window: bool) -> Result {
         // `-display` wins); type `desktop` in the shell to start it.
         cmd.args(["-display", "default"]);
     }
+    // Sound through the host (`beep` in the shell).
+    let host = if cfg!(target_os = "macos") { "coreaudio" } else { "pa" };
+    *AUDIODEV.lock().unwrap() = Some(env::var("FLUID_AUDIODEV").unwrap_or_else(|_| host.into()));
     attach_devices(&mut cmd, &image);
     status(&mut cmd, "qemu")
 }
@@ -839,6 +868,77 @@ fn desktop_test() -> Result {
 /// A cell restarted from scratch attaches its frames to its servers
 /// again: the shell crashes itself, natively and in the sandbox (where the
 /// attach is a direct call), and must come back and work.
+/// The sound cell plays a tone into QEMU's WAV backend; the test reads
+/// the file back and measures the tone's pitch from its zero crossings.
+fn audio_test() -> Result {
+    if !has_virtio_sound() {
+        eprintln!("xtask: audio test skipped: this QEMU has no virtio-sound-pci (QEMU 8.2 or later has it)");
+        return Ok(());
+    }
+    eprintln!("xtask: audio test: the sound cell starts on demand and plays a 440 Hz tone");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("audio-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let wav = root().join("target").join("audio-test.wav");
+    let _ = fs::remove_file(&wav);
+    *AUDIODEV.lock().unwrap() =
+        Some(format!("wav,path={},out.frequency=48000,out.channels=2,out.format=s16", wav.display()));
+    let result = shell_session(&esp, &image, &["beep 440 500", "halt"], None, false);
+    *AUDIODEV.lock().unwrap() = None;
+    let (code, out) = result?;
+    let clean = without_logs(&out);
+    if code != QEMU_SUCCESS || !clean.contains("beep: played 24000 frames of a 440 Hz tone") {
+        return Err(format!("audio test: the tone was not played (status {code})"));
+    }
+    let data = fs::read(&wav).map_err(|e| format!("{}: {e}", wav.display()))?;
+    let (pitch, frames) = wav_pitch(&data).ok_or("audio test: the WAV file holds no tone")?;
+    eprintln!(
+        "xtask: audio test: QEMU recorded {frames} non-silent frames ({} ms) at {pitch:.1} Hz",
+        frames * 1000 / 48_000
+    );
+    if (pitch - 440.0).abs() > 5.0 || frames < 20_000 {
+        return Err(format!("audio test: expected about 24000 frames at 440 Hz, got {frames} at {pitch:.1} Hz"));
+    }
+    Ok(())
+}
+
+/// The pitch of the non-silent part of a 16-bit stereo WAV file, from
+/// the left channel's sign changes, and how many frames it spans.
+fn wav_pitch(wav: &[u8]) -> Option<(f64, usize)> {
+    // Find the `data` chunk after the RIFF header.
+    let mut at = 12;
+    let data = loop {
+        let id = wav.get(at..at + 4)?;
+        let len = u32::from_le_bytes(wav.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+        if id == b"data" {
+            // QEMU fills in the length when it closes the file.
+            let end = if len == 0 { wav.len() } else { (at + 8 + len).min(wav.len()) };
+            break &wav[at + 8..end];
+        }
+        at += 8 + len;
+    };
+    let left: Vec<i16> = data.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])).collect();
+    let first = left.iter().position(|&s| s != 0)?;
+    let last = left.iter().rposition(|&s| s != 0)?;
+    let tone = &left[first..=last];
+    let mut crossings = 0usize;
+    let (mut first_cross, mut last_cross) = (None, 0);
+    for i in 1..tone.len() {
+        if (tone[i - 1] < 0) != (tone[i] < 0) {
+            crossings += 1;
+            first_cross.get_or_insert(i);
+            last_cross = i;
+        }
+    }
+    let first_cross = first_cross?;
+    if crossings < 3 {
+        return None;
+    }
+    // Two sign changes per period.
+    let periods = (crossings - 1) as f64 / 2.0;
+    Some((periods * 48_000.0 / (last_cross - first_cross) as f64, tone.len()))
+}
+
 fn restart_test() -> Result {
     eprintln!("xtask: restart test: the shell crashes and restarts from scratch; the outbox replays exactly once");
     for sandbox in ["", "console,shell"] {
@@ -1931,6 +2031,7 @@ fn test() -> Result {
     cache_test()?;
     desktop_test()?;
     restart_test()?;
+    audio_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

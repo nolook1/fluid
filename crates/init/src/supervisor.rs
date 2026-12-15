@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 19] = [
+const CELLS: [(&str, &[u8]); 20] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -47,6 +47,7 @@ const CELLS: [(&str, &[u8]); 19] = [
     ("virtio-tablet", include_bytes!(env!("FLUID_CELL_VIRTIO_TABLET"))),
     ("notes", include_bytes!(env!("FLUID_CELL_NOTES"))),
     ("monitor", include_bytes!(env!("FLUID_CELL_MONITOR"))),
+    ("audio", include_bytes!(env!("FLUID_CELL_AUDIO"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that

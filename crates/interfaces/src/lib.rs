@@ -61,6 +61,28 @@ rt::interface! {
 }
 
 rt::interface! {
+    /// Sound output (Phase 10): 16-bit stereo at [`audio::RATE`] frames
+    /// per second.
+    pub trait Audio, client AudioClient, serve serve_audio {
+        /// The rate in frames per second, and the channels above bit 32.
+        1 Idempotent fn info();
+        /// Plays a square-wave tone of `hz` for `ms` milliseconds at
+        /// volume `level` (0..=32767), and returns when the device has
+        /// taken the last of it. Returns the frames played.
+        2 Irreversible fn tone(hz, ms, level);
+        /// Plays the `len` bytes of samples (16-bit little-endian, left
+        /// then right) at the start of the shared frame.
+        3 Irreversible fn play(len);
+    }
+}
+
+/// Constants of the `Audio` interface.
+pub mod audio {
+    pub const RATE: u64 = 48_000;
+    pub const CHANNELS: u64 = 2;
+}
+
+rt::interface! {
     /// The desktop (Phase 10): windows over the display, and the input
     /// that goes to them. A client attaches its surface (frames, in order:
     /// `w * h` pixels of 0x00RRGGBB, rows packed) and then a notification,

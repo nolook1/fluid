@@ -294,6 +294,25 @@ impl Queue {
         Some((id as u16, rd::<u32>(self.used + 4 + 8 * slot + 4)))
     }
 
+    /// Offers the chain `descs` to the device in descriptors `first..`
+    /// (linked in order) and notifies it; [`Queue::take_used`] reports it
+    /// done by `first`. The caller keeps chains in flight from overlapping.
+    pub fn submit(&mut self, first: u16, descs: &[Desc]) {
+        for (i, d) in descs.iter().enumerate() {
+            let id = first + i as u16;
+            let last = i + 1 == descs.len();
+            let flags = if last { d.flags & !DESC_NEXT } else { d.flags | DESC_NEXT };
+            let entry = Desc { addr: d.addr, len: d.len, flags, next: if last { 0 } else { id + 1 } };
+            wr(self.desc + 16 * u64::from(id), entry);
+        }
+        let slot = u64::from(self.next_avail % self.size);
+        wr::<u16>(self.avail + 4 + 2 * slot, first);
+        fence(Ordering::SeqCst);
+        self.next_avail = self.next_avail.wrapping_add(1);
+        wr::<u16>(self.avail + 2, self.next_avail);
+        self.notify();
+    }
+
     /// Posts the chain `descs` (linked in order) and waits until the
     /// device has used it. Returns the length the device wrote.
     pub fn run(&mut self, descs: &[Desc], dev: &Device) -> Result<u32, &'static str> {

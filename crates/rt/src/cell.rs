@@ -10,11 +10,11 @@ pub const SERVE: u64 = 1;
 /// [`MAX_USES`]). They
 /// carry the Grant right, so the cell can `attach` frames to them.
 pub const USES: u64 = 2;
-pub const MAX_USES: u64 = 8;
+pub const MAX_USES: u64 = 9;
 /// Send-only endpoint to the supervisor (badged with the cell's id). The
 /// server loop sends [`READY`] on it before waiting for its first
 /// request, which is how the supervisor times recovery.
-pub const SUPERVISOR: u64 = 15;
+pub const SUPERVISOR: u64 = 16;
 pub const READY: u64 = 0x2ead;
 /// To the supervisor, from a `launcher=yes` cell: start the
 /// `start=demand` cell named in `words[0]` (Phase 10).
@@ -26,44 +26,44 @@ pub const MEMINFO: u64 = 0x3e3f;
 /// loop calls [`COMMIT`] on it after each request, before replying. The
 /// supervisor then makes the cell's current memory and registers its
 /// checkpoint (copy-on-write, see `crates/init/src/supervisor.rs`).
-pub const CHECKPOINT: u64 = 16;
+pub const CHECKPOINT: u64 = 17;
 pub const COMMIT: u64 = 0xc0aa17;
 /// Word 0 of the reply to [`COMMIT`] when the cell has just been rolled
 /// back to that commit: capabilities it received after it are still in
 /// its table, and the server loop drops them.
 pub const ROLLED_BACK: u64 = 0x0b0a_c4ed;
 /// I/O ports for the device the cell drives (`ports=` or `pci=`).
-pub const PORTS: u64 = 10;
+pub const PORTS: u64 = 11;
 /// The device's interrupt (`irq=`), and a notification for the cell to
 /// bind it to.
-pub const IRQ: u64 = 11;
-pub const IRQ_NOTE: u64 = 12;
+pub const IRQ: u64 = 12;
+pub const IRQ_NOTE: u64 = 13;
 /// The cell's own address space, so a server can map frames its clients
 /// attach. A cell has exactly one thread, so it may map them anywhere
 /// (spec I7).
-pub const SELF_SPACE: u64 = 13;
+pub const SELF_SPACE: u64 = 14;
 /// The DMA address space its PCI device is bound to (IOMMU domain), if
 /// the machine has an IOMMU. See [`dma_address`].
-pub const IOSPACE: u64 = 14;
+pub const IOSPACE: u64 = 15;
 /// Present only when the cell was moved here from another rung: a frame
 /// holding the state its previous placement saved (`rt::placement`).
 /// The server loop restores it before serving, then deletes it.
-pub const MIGRATE_IN: u64 = 17;
+pub const MIGRATE_IN: u64 = 18;
 /// Only in the placement policy cell (`placement=yes`): the supervisor's
 /// board (read-only frame) and the notification it signals on changes.
-pub const PLACEMENT_BOARD: u64 = 18;
-pub const PLACEMENT_NOTE: u64 = 19;
+pub const PLACEMENT_BOARD: u64 = 19;
+pub const PLACEMENT_NOTE: u64 = 20;
 /// Only in cells whose manifest says `memory=N`: the cell's own
 /// capability table and `N` pages of untyped memory, so it can make its
 /// own frames (the pager does).
-pub const OWN_TABLE: u64 = 20;
-pub const OWN_MEMORY: u64 = 21;
+pub const OWN_TABLE: u64 = 21;
+pub const OWN_MEMORY: u64 = 22;
 /// Only in cells whose manifest says `outbox=yes`, on the address-space
 /// rung: the cell's outbox page, which outlives restarts and rollbacks
 /// (see [`crate::outbox`]).
-pub const OUTBOX: u64 = 22;
+pub const OUTBOX: u64 = 23;
 /// First slot for capabilities the cell receives.
-pub const FIRST_FREE: u64 = 23;
+pub const FIRST_FREE: u64 = 24;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
