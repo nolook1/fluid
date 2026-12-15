@@ -236,7 +236,7 @@ macro_rules! cell_main {
         #[cfg(target_arch = "x86")]
         #[unsafe(no_mangle)]
         extern "C" fn fluid_op(badge: u64, label: u64, w0: u64, w1: u64, w2: u64, w3: u64) -> u64 {
-            $crate::idl::fused_op(badge, label, [w0, w1, w2, w3])
+            $crate::idl::fused_op(badge, label, w0, w1, w2, w3)
         }
 
         #[panic_handler]
