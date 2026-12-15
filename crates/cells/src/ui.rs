@@ -169,12 +169,13 @@ impl Surface {
     pub fn fill(&mut self, r: Rect, rgb: u32) {
         let Some(r) = r.and(self.clip) else { return };
         for y in r.y..r.y + r.h {
-            // SAFETY: the row lies inside the clip, inside the surface.
-            let row = self.px.wrapping_add((y as u32 * self.w) as usize);
-            for x in r.x..r.x + r.w {
-                // SAFETY: as above.
-                unsafe { core::ptr::write_volatile(row.add(x as usize), rgb) };
-            }
+            let row = self.px.wrapping_add((y as u32 * self.w + r.x as u32) as usize);
+            // SAFETY: the span lies inside the clip, inside the surface's
+            // pixels, which only this cell writes; a plain fill (not
+            // volatile) lets it run as wide stores. Whoever reads the
+            // surface (the compositor) does so while this cell does not
+            // run (see `Surface::new`).
+            unsafe { core::slice::from_raw_parts_mut(row, r.w as usize) }.fill(rgb);
         }
     }
 

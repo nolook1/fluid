@@ -198,7 +198,7 @@ so dragging no longer shows half-drawn windows. Next: settings (D5). See
 ## Commands
 
 ```sh
-cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X); --window for the desktop
+cargo xtask run           # boot to the shell in QEMU, serial console on stdio (quit: Ctrl-A X); --window for the desktop (built optimised; add --debug for a debug build)
 cargo xtask test          # host unit tests, kernel and user tests, panic paths, cells, sandbox and undo tests
 cargo xtask cells         # just the cells test: shell session, reboot, disk check, screenshot
 cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recovery, crossing costs
