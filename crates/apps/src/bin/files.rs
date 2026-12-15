@@ -10,7 +10,7 @@
 #![no_main]
 
 use apps::docs::{Docs, Entry};
-use apps::egui::{self, Key, RichText};
+use apps::egui::{self, Key, Modifiers, RichText};
 use apps::platform::{self, Control};
 use interfaces::files::PATH_MAX;
 
@@ -137,12 +137,12 @@ impl Files {
             if self.prompt == Prompt::None {
                 ui.weak(format!("{} items  {}", self.items.len(), self.status));
             } else {
+                let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 ui.horizontal(|ui| {
                     ui.label(if self.prompt == Prompt::NewFolder { "Folder name:" } else { "New name:" });
                     let r =
                         ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(ui.available_width() - 140.0));
                     r.request_focus();
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if ui.button("OK").clicked() || enter {
                         self.confirm();
                     }

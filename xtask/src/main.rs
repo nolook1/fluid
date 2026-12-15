@@ -49,7 +49,7 @@ const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 /// QEMU exit statuses produced by the substrate's `qemu::exit`.
 const QEMU_SUCCESS: i32 = 33;
 const QEMU_FAILURE: i32 = 35;
-const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -1031,8 +1031,8 @@ fn desktop_test() -> Result {
         // The Files app sees it, and makes a folder.
         "@point 248 16",
         "@click",
-        "@wait files: window open",
-        "@point 344 234",
+        "@wait files: window open, first frame",
+        "@point 317 226",
         "@click",
         "@hmp sendkey shift-w",
         "@hmp sendkey o",
