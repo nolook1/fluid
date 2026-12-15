@@ -27,8 +27,11 @@ pub const MEMINFO: u64 = 0x3e3f;
 /// 1 and 2: bytes 0..8 and 8..16 of its name. [`REFUSED`] for anyone
 /// else.
 pub const CELLINFO: u64 = 0xce11;
-/// To the supervisor, from the launcher: the name (8 bytes) of the
-/// `words[0]`th app it can start, or [`REFUSED`] past the last.
+/// To the supervisor, from the launcher: the `words[0]`th app it can
+/// start (from the manifests of `app=yes`, `start=demand` cells), or
+/// [`REFUSED`] past the last. `words[1]` 0: its name (8 bytes, for
+/// [`LAUNCH`]); 1 and 2: bytes 0..8 and 8..16 of its `title=` (0 if it
+/// has none).
 pub const APPS: u64 = 0xa995;
 /// The supervisor's answer to a call the caller may not make.
 pub const REFUSED: u64 = u64::MAX;
@@ -44,6 +47,8 @@ pub mod cellinfo {
     /// An app that may manage all of the user's documents
     /// (`documents=yes`).
     pub const DOCUMENTS: u64 = 8;
+    /// An assistive cell, such as a screen reader (`assistive=yes`).
+    pub const ASSISTIVE: u64 = 16;
 }
 
 /// To the supervisor, from a `start=demand` cell: it is done (an app whose
@@ -225,6 +230,12 @@ pub fn set_manifest(m: &'static [u8]) {
     // SAFETY: written once, by the cell's entry point, before any other
     // code of the cell runs.
     unsafe { (&raw mut MANIFEST).write(m) };
+}
+
+/// The cell's manifest (empty before `main`).
+pub fn manifest() -> &'static [u8] {
+    // SAFETY: only written before `main`.
+    unsafe { (&raw const MANIFEST).read() }
 }
 
 /// The cell's name, from its manifest (empty before `main`).

@@ -126,6 +126,18 @@ path = "src/bin/intruder.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "access"
+path = "src/bin/access.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "reader"
+path = "src/bin/reader.rs"
+test = false
+bench = false
+
 
 [lib]
 test = false

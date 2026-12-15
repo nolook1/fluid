@@ -23,13 +23,13 @@ use rt::cell::{MEMINFO, REFUSED, SUPERVISOR};
 use rt::sys;
 
 rt::manifest!(
-    b"name=terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files\nheap=251\ngrow=707\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
+    b"name=terminal\ntitle=Terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files,access?\nheap=252\ngrow=708\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
 );
 apps::app_main!(main);
 
 const W: u32 = 640;
 const H: u32 = 400;
-const _: () = assert!(platform::heap_pages(W, H) == 251 && platform::GROW_PAGES == 707);
+const _: () = assert!(platform::heap_pages(W, H) == 252 && platform::GROW_PAGES == 708);
 
 /// Scrollback lines kept, and commands remembered.
 const LINES: usize = 1000;

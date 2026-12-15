@@ -15,13 +15,13 @@ use apps::platform::{self, Control};
 use interfaces::files;
 
 rt::manifest!(
-    b"name=notes\napp=yes\nuses=display,files\nheap=209\ngrow=707\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
+    b"name=notes\ntitle=Notes\napp=yes\nuses=display,files,access?\nheap=210\ngrow=708\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
 );
 apps::app_main!(main);
 
 const W: u32 = 560;
 const H: u32 = 380;
-const _: () = assert!(platform::heap_pages(W, H) == 209 && platform::GROW_PAGES == 707);
+const _: () = assert!(platform::heap_pages(W, H) == 210 && platform::GROW_PAGES == 708);
 /// The longest document Notes opens whole.
 const MAX: usize = 256 * 1024;
 
@@ -39,7 +39,10 @@ struct Notes {
 impl Notes {
     /// Remembers the file a pick answered with.
     fn chose(&mut self, f: (u64, String)) {
-        if let (Some(d), Some((old, _))) = (self.docs.as_mut(), self.file.take()) {
+        // The same file picked again comes back with the same handle.
+        if let (Some(d), Some((old, _))) = (self.docs.as_mut(), self.file.take())
+            && old != f.0
+        {
             d.close(old);
         }
         self.file = Some(f);

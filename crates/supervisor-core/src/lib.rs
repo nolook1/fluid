@@ -104,6 +104,13 @@ pub struct Manifest<'a> {
     /// `rt::fonts::BASE` (0.2.0, for app cells whose toolkit reads font
     /// files: egui). Public data, shared by every cell that asks.
     pub fonts: bool,
+    /// `assistive=yes`: an assistive cell (a screen reader), which the
+    /// accessibility service lets read every cell's tree and act on it.
+    /// Never an app: that is authority over every window.
+    pub assistive: bool,
+    /// `title=`: what the launcher calls an app (up to 16 bytes); its
+    /// name, capitalised, if none.
+    pub title: Option<&'a str>,
 }
 
 impl Manifest<'_> {
@@ -167,6 +174,9 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "fpu" => m.fpu = v == "yes",
             "arena" => m.arena = number(v)?,
             "fonts" => m.fonts = v == "yes",
+            "assistive" => m.assistive = v == "yes",
+            "title" if v.is_empty() || v.len() > 16 => return Err("title= takes 1 to 16 bytes"),
+            "title" => m.title = Some(v),
             _ => return Err("unknown manifest key"),
         }
     }
@@ -205,10 +215,11 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     Ok(m)
 }
 
-/// The services an app may use: its window, and (from stage D3) files
-/// the user picks for it and its settings. Each one hands out authority
-/// per app, by the badge on the app's messages, never all of it.
-pub const APP_SERVICES: [&str; 3] = ["display", "files", "settings"];
+/// The services an app may use: its window, (from stage D3) files the
+/// user picks for it and its settings, and (0.2.0) the accessibility
+/// service, to show its own tree. Each one hands out authority per app,
+/// by the badge on the app's messages, never all of it.
+pub const APP_SERVICES: [&str; 4] = ["display", "files", "settings", "access"];
 
 /// What an app's manifest asks for, reduced to facts (strings are matched
 /// in [`AppFacts::new`], so the rule itself is checked by Kani without
@@ -220,7 +231,8 @@ pub struct AppFacts {
     pub hardware: bool,
     /// Untyped memory, a pager, the placement board, extra slots.
     pub objects: bool,
-    /// It may start other cells.
+    /// It may start other cells, or (`assistive=yes`) read and drive
+    /// every cell's accessibility tree.
     pub launcher: bool,
     /// It serves an endpoint of its own.
     pub provides: bool,
@@ -234,7 +246,7 @@ impl AppFacts {
             app: m.app,
             hardware: m.ports.is_some() || m.irq.is_some() || m.pci.is_some(),
             objects: m.memory > 0 || m.pager.is_some() || m.placement || m.slots > 0,
-            launcher: m.launcher,
+            launcher: m.launcher || m.assistive,
             provides: m.provides.is_some(),
             app_services_only: m
                 .uses
@@ -256,7 +268,7 @@ pub fn may_load_app(f: &AppFacts) -> Result<(), &'static str> {
     } else if f.hardware {
         Err("an app may not drive hardware")
     } else if f.objects || f.launcher {
-        Err("an app may not have memory, a pager, slots, the board or launch cells")
+        Err("an app may not have memory, a pager, slots, the board, launch cells or be assistive")
     } else if f.provides {
         Err("an app may not serve an endpoint")
     } else if !f.app_services_only {
@@ -472,11 +484,17 @@ mod tests {
             "name=x\napp=yes\nplacement=yes\n",
             "name=x\napp=yes\npager=pager\n",
             "name=x\napp=yes\nprovides=files\n",
+            "name=x\napp=yes\nassistive=yes\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be refused");
         }
         // Not an app: the same manifest is fine.
         assert!(parse("name=x\nuses=fs\n").is_ok());
+        assert!(parse("name=reader\nuses=access\nassistive=yes\n").unwrap().assistive);
+        assert_eq!(parse("name=x\ntitle=System Monitor\n").unwrap().title, Some("System Monitor"));
+        assert!(parse("name=x\ntitle=A title much too long\n").is_err());
+        // Apps may show their own accessibility tree.
+        assert!(parse("name=x\napp=yes\nuses=display,access?\n").is_ok());
     }
 
     #[test]

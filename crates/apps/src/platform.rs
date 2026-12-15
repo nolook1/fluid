@@ -12,20 +12,47 @@
 //! blinking caret are off for the same reason, and because there is no
 //! timer service to wake an app later: a repaint egui wants after a delay
 //! is deferred to the next event.
+//!
+//! Accessibility: when the manifest uses `access?` and the service is
+//! there, egui's AccessKit output is turned into the service's tree
+//! format (`interfaces::access`) after each frame and published when it
+//! changed; actions a screen reader asks for wake the app like an event
+//! and reach egui as AccessKit action requests, so widgets handle them
+//! as their own (a click, a new text value).
 
 use crate::render::{Renderer, Target};
+use cells::Shared;
 use cells::window::{Event, MAX_PAGES, Window, pages_for};
+use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportId};
+use interfaces::access::{self as ax, Writer, flag, role};
+use interfaces::{Access, AccessClient};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Heap page shared with the documents service ([`crate::docs`]).
+pub const DOCS_PAGE: u64 = 0;
+/// Heap page shared with the accessibility service.
+pub const ACCESS_PAGE: u64 = 1;
+/// Where the window's surface starts.
+const SURFACE: u64 = 2;
+
 /// Heap pages an app with a resizable `w` x `h` window asks for (`heap=`):
-/// the page it shares with services, and its surface.
+/// the pages it shares with services, and its surface.
 pub const fn heap_pages(w: u32, h: u32) -> u64 {
-    1 + pages_for(w, h)
+    SURFACE + pages_for(w, h)
 }
 /// Its `grow=`: the surface at the largest window.
-pub const GROW_PAGES: u64 = 1 + MAX_PAGES;
+pub const GROW_PAGES: u64 = SURFACE + MAX_PAGES;
+
+/// The endpoint slot of service `name` in the cell's `uses=`.
+pub fn uses_slot(name: &str) -> Option<u64> {
+    let m = std::str::from_utf8(rt::cell::manifest()).ok()?;
+    let uses = m.lines().find_map(|l| l.strip_prefix("uses="))?;
+    let k = uses.split(',').position(|u| u.trim_end_matches('?') == name)?;
+    Some(rt::cell::USES + k as u64)
+}
 
 /// What the app asks of the platform during a frame.
 #[derive(Default)]
@@ -178,6 +205,10 @@ pub struct Platform {
     streak: u32,
     /// Draw and present the whole window on the next frame.
     full: bool,
+    /// The accessibility service, and the tree last shown to it.
+    access: Option<AccessClient>,
+    shown: Vec<u8>,
+    title: String,
 }
 
 impl Platform {
@@ -185,9 +216,17 @@ impl Platform {
     /// needs `heap=` [`heap_pages`], `grow=` [`GROW_PAGES`], `notify=yes`,
     /// `fpu=yes`, `fonts=yes` and an `arena=`.
     pub fn open(title: &[u8], w: u32, h: u32) -> Result<Platform, u64> {
-        let win = Window::open_resizable(w, h, title)?;
+        let win = Window::open_resizable_at(SURFACE, w, h, title)?;
         let ctx = Context::default();
         style(&ctx);
+        // The notification first, the frame last (see the access service).
+        let access = uses_slot("access").map(AccessClient::new).and_then(|mut a| {
+            let ok = a.attach(rt::cell::IRQ_NOTE).and_then(|_| a.attach(rt::cell::HEAP_FRAMES + ACCESS_PAGE));
+            ok.is_ok().then_some(a)
+        });
+        if access.is_some() {
+            ctx.enable_accesskit();
+        }
         Ok(Platform {
             win,
             ctx,
@@ -199,6 +238,9 @@ impl Platform {
             start: Instant::now(),
             streak: 0,
             full: true,
+            access,
+            shown: Vec::new(),
+            title: String::from_utf8_lossy(title).into_owned(),
         })
     }
 
@@ -276,7 +318,10 @@ impl Platform {
             ..Default::default()
         };
         let had_input = !input.events.is_empty();
-        let out = self.ctx.run_ui(input, |ui| app.ui(ui, ctl));
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, ctl));
+        if let Some(u) = out.platform_output.accesskit_update.take() {
+            self.publish(&u);
+        }
         self.renderer.update_textures(&out.textures_delta);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         if self.back.len() != w * h {
@@ -320,18 +365,115 @@ impl Platform {
     }
 
     /// Waits for input (or not, when `now`), gathers every event that is
-    /// waiting, and returns false if the user closed the window.
+    /// waiting, and returns false if the user closed the window. Window
+    /// events and a screen reader's actions wake the same notification.
     pub fn input(&mut self, now: bool) -> bool {
         let mut open = true;
-        if !now {
-            let e = self.win.wait();
-            open &= self.event(e);
+        loop {
+            while let Some(e) = self.win.poll() {
+                open &= self.event(e);
+            }
+            self.actions();
+            if now || !self.events.is_empty() || !open {
+                return open;
+            }
+            let _ = rt::sys::wait(rt::cell::IRQ_NOTE);
         }
-        while let Some(e) = self.win.poll() {
-            open &= self.event(e);
-        }
-        open
     }
+
+    /// Takes the actions a screen reader asked for, as egui input.
+    fn actions(&mut self) {
+        let Some(a) = self.access.as_mut() else { return };
+        while let Ok(kind) = a.action() {
+            let (node, value) = ax::get_action(Shared(rt::cell::heap(ACCESS_PAGE)).bytes());
+            let (action, data) = match kind {
+                ax::action::CLICK => (accesskit::Action::Click, None),
+                ax::action::FOCUS => (accesskit::Action::Focus, None),
+                ax::action::SET_VALUE => (accesskit::Action::SetValue, Some(accesskit::ActionData::Value(value.into()))),
+                _ => continue,
+            };
+            self.events.push(egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(node),
+                data,
+            }));
+        }
+    }
+
+    /// Shows the accessibility service egui's tree, if it changed.
+    fn publish(&mut self, u: &accesskit::TreeUpdate) {
+        let Some(a) = self.access.as_mut() else { return };
+        let frame = Shared(rt::cell::heap(ACCESS_PAGE)).bytes();
+        let len = encode(u, &self.title, &mut frame[..]);
+        if frame[..len] != self.shown[..] {
+            self.shown = frame[..len].to_vec();
+            let _ = a.publish(len as u64);
+        }
+    }
+}
+
+/// Writes egui's tree in the access service's format: the window first,
+/// then the widgets in order. Text runs (per-glyph detail) and unnamed
+/// containers are left out; their children move up a level.
+fn encode(u: &accesskit::TreeUpdate, title: &str, out: &mut [u8]) -> usize {
+    let nodes: HashMap<accesskit::NodeId, &accesskit::Node> = u.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    let Some(root) = u.tree.as_ref().map(|t| t.root) else { return 0 };
+    let mut w = Writer::new(out);
+    w.push(&ax::Node { id: root.0, role: role::WINDOW, label: title, ..ax::Node::default() });
+    let mut stack: Vec<(accesskit::NodeId, u8)> = nodes.get(&root).map_or(Vec::new(), |n| {
+        n.children().iter().rev().map(|c| (*c, 1)).collect()
+    });
+    while let Some((id, depth)) = stack.pop() {
+        let Some(n) = nodes.get(&id) else { continue };
+        if n.role() == Role::TextRun {
+            continue;
+        }
+        let r = match n.role() {
+            Role::Window => role::WINDOW,
+            Role::Button | Role::DefaultButton => role::BUTTON,
+            Role::TextInput | Role::MultilineTextInput | Role::PasswordInput | Role::SearchInput => role::TEXT_INPUT,
+            Role::List | Role::ListBox => role::LIST,
+            Role::ListItem | Role::ListBoxOption => role::LIST_ITEM,
+            Role::Label | Role::Paragraph => role::LABEL,
+            Role::CheckBox => role::CHECK_BOX,
+            _ if n.label().is_some() => role::GROUP,
+            _ => role::OTHER,
+        };
+        let shown = r != role::OTHER;
+        if shown {
+            let mut flags = 0;
+            if u.focus == id {
+                flags |= flag::FOCUSED;
+            }
+            if n.is_selected() == Some(true) {
+                flags |= flag::SELECTED;
+            }
+            if n.is_disabled() {
+                flags |= flag::DISABLED;
+            }
+            if n.toggled() == Some(Toggled::True) {
+                flags |= flag::CHECKED;
+            }
+            if n.role() == Role::MultilineTextInput {
+                flags |= flag::MULTILINE;
+            }
+            let b = n.bounds().unwrap_or_default();
+            let c = |v: f64| v.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            w.push(&ax::Node {
+                id: id.0,
+                role: r,
+                flags,
+                depth,
+                bounds: [c(b.x0), c(b.y0), c(b.x1 - b.x0), c(b.y1 - b.y0)],
+                label: n.label().unwrap_or(""),
+                value: n.value().unwrap_or(""),
+            });
+        }
+        let d = if shown { depth.saturating_add(1) } else { depth };
+        stack.extend(n.children().iter().rev().map(|c| (*c, d)));
+    }
+    w.len()
 }
 
 /// Opens a window and runs `app` in it until it exits.

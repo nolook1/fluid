@@ -27,6 +27,8 @@
 //! * `size`               count substrate code against its budget (spec §11)
 //! * `verify`             run the Kani model checks in `substrate-core`,
 //!   `sandbox-core`, `supervisor-core` and `ecs`
+//! * `access`             a test-only screen reader saves and opens a file
+//!   in Notes through the picker, by the accessibility service alone
 //! * `ci`                 everything CI runs: fmt, clippy, size, test, gdb
 //!   check, repro (Kani runs as a separate CI job)
 //!
@@ -77,6 +79,7 @@ fn main() -> ExitCode {
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
         Some("apps") => apps_test(),
+        Some("access") => access_test(),
         Some("restart") => restart_test(),
         Some("audio") => audio_test(),
         Some("recovery") => recovery_test(),
@@ -1255,6 +1258,70 @@ fn apps_test() -> Result {
         eprintln!("xtask: apps test: {}", l.trim_start_matches(['|', ' ']));
     }
     eprintln!("xtask: apps test passed");
+    Ok(())
+}
+
+/// A screen reader (the test-only `reader` cell) saves what the user
+/// typed in Notes through the file picker, and opens it again, by the
+/// accessibility service alone: it reads Notes' tree (from egui's
+/// AccessKit output) and the picker's (drawn in-house), and presses,
+/// types and chooses there without the pointer or the keyboard.
+fn access_test() -> Result {
+    eprintln!("xtask: access test: a screen reader saves and opens a file through the picker");
+    let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
+    let image = root().join("target").join("access-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let mut script = vec![
+        "desktop",
+        "@wait compositor: desktop started",
+        "@point 100 16",
+        "@click",
+        "@wait notes: window open",
+    ];
+    // Typed by the user; the reader acts once it sees the words.
+    for k in ["r", "e", "a", "d", "e", "r", "spc", "t", "e", "s", "t"] {
+        script.push(match k {
+            "spc" => "@hmp sendkey spc",
+            k => Box::leak(format!("@hmp sendkey {k}").into_boxed_str()),
+        });
+    }
+    script.extend([
+        "@wait reader: done",
+        "@sleep 300",
+        "@shot access-notes",
+        "halt",
+    ]);
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("access test: exited with status {code}"));
+    }
+    for want in [
+        "access: reader is assistive",
+        "reader: listening",
+        "reader: press button \"Save\" in notes",
+        "reader: documents shows \"Save a document from Notes\"",
+        "reader: type into text field \"Name\" in documents",
+        "reader: press button \"Save\" in documents",
+        "documents: the user gave Notes reader.txt for writing",
+        "notes: saved reader.txt (11 bytes)",
+        "reader: press button \"Clear\" in notes",
+        "reader: press list item \"reader.txt\" in documents",
+        "documents: the user gave Notes reader.txt for reading",
+        "notes: opened reader.txt (11 bytes)",
+        "reader: done: Notes shows the saved text again",
+    ] {
+        if !out.contains(want) {
+            return Err(format!("access test: no {want:?} in the log"));
+        }
+    }
+    let on_disk = disk::files(&image)?;
+    if !on_disk.iter().any(|(n, d)| n == "home/reader.txt" && d == b"reader test") {
+        return Err("access test: home/reader.txt does not hold \"reader test\"".into());
+    }
+    for l in out.lines().filter(|l| l.contains("reader: ")) {
+        eprintln!("xtask: access test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    eprintln!("xtask: access test passed");
     Ok(())
 }
 

@@ -420,3 +420,268 @@ rt::interface! {
         6 Idempotent fn poison(x);
     }
 }
+
+rt::interface! {
+    /// Accessibility (0.2.0): cells show what is on their screen as a
+    /// tree of nodes ([`access`]), and an assistive cell (a screen
+    /// reader, `assistive=yes`) reads every tree and asks for actions on
+    /// it. Trees and actions travel in the caller's attached frame; a
+    /// caller may also attach its notification, which the service
+    /// signals when there is something for it: an action for a cell that
+    /// shows a tree, a changed tree for an assistive cell.
+    pub trait Access, client AccessClient, serve serve_access {
+        /// Shows the caller's tree: `len` bytes of nodes from the start
+        /// of the frame (at most [`access::TREE_MAX`]). 0 takes it down.
+        1 Replayable fn publish(len);
+        /// The next action asked of the caller: its node id and any value
+        /// go to the action area; returns the kind ([`access::action`]),
+        /// or `NOT_FOUND`.
+        2 Replayable fn action();
+        /// Assistive cells only: the `index`th tree shown (from 0) into
+        /// the frame, its cell's name at [`access::NAME`]. Returns
+        /// `len | handle << 16 | system << 24` (`system`: 1 unless the
+        /// cell is an app), or `NOT_FOUND` past the last.
+        3 Idempotent fn tree(index);
+        /// Assistive cells only: asks the cell whose tree has `handle` to
+        /// do `kind` on node `node`; a value for it is in the action
+        /// area.
+        4 Replayable fn act(handle, node, kind);
+    }
+}
+
+/// The wire format of the [`Access`] interface: a tree is a list of
+/// nodes in depth-first order, each a 22-byte header (id, role, flags,
+/// depth, label and value lengths, bounds in window pixels) followed by
+/// its label and value (UTF-8, cut to [`access::LABEL_MAX`] and
+/// [`access::VALUE_MAX`] bytes). There are no child lists: a node's
+/// children are the nodes after it one level deeper.
+pub mod access {
+    /// Bytes of the frame a tree may take.
+    pub const TREE_MAX: usize = 3584;
+    /// Where an action's node id (8 bytes), value length (2) and value
+    /// go: after the tree.
+    pub const ACTION: usize = TREE_MAX;
+    /// Where `tree` puts the name of the cell (16 bytes).
+    pub const NAME: usize = TREE_MAX;
+    pub const LABEL_MAX: usize = 255;
+    /// The most value bytes in a node (longer text is cut), or in an
+    /// action.
+    pub const VALUE_MAX: usize = 480;
+    const HEADER: usize = 22;
+
+    /// What a node is.
+    pub mod role {
+        pub const OTHER: u8 = 0;
+        pub const WINDOW: u8 = 1;
+        pub const BUTTON: u8 = 2;
+        pub const TEXT_INPUT: u8 = 3;
+        pub const LIST: u8 = 4;
+        pub const LIST_ITEM: u8 = 5;
+        pub const LABEL: u8 = 6;
+        pub const CHECK_BOX: u8 = 7;
+        pub const GROUP: u8 = 8;
+    }
+
+    pub mod flag {
+        pub const FOCUSED: u8 = 1;
+        pub const SELECTED: u8 = 2;
+        pub const DISABLED: u8 = 4;
+        pub const CHECKED: u8 = 8;
+        pub const MULTILINE: u8 = 16;
+    }
+
+    /// What an assistive cell asks for.
+    pub mod action {
+        /// Press it (a button), choose it (a list item).
+        pub const CLICK: u64 = 1;
+        pub const FOCUS: u64 = 2;
+        /// Replace its text with the value.
+        pub const SET_VALUE: u64 = 3;
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Node<'a> {
+        pub id: u64,
+        pub role: u8,
+        pub flags: u8,
+        pub depth: u8,
+        /// x, y, width, height.
+        pub bounds: [i16; 4],
+        pub label: &'a str,
+        pub value: &'a str,
+    }
+
+    impl Node<'_> {
+        pub fn role_name(&self) -> &'static str {
+            match self.role {
+                role::WINDOW => "window",
+                role::BUTTON => "button",
+                role::TEXT_INPUT => "text field",
+                role::LIST => "list",
+                role::LIST_ITEM => "list item",
+                role::LABEL => "label",
+                role::CHECK_BOX => "check box",
+                role::GROUP => "group",
+                _ => "other",
+            }
+        }
+    }
+
+    /// The longest prefix of `s` that is at most `max` bytes and whole
+    /// characters.
+    pub fn cut(s: &str, max: usize) -> &str {
+        if s.len() <= max {
+            return s;
+        }
+        let mut n = max;
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        &s[..n]
+    }
+
+    /// Writes nodes into a buffer, dropping those that do not fit.
+    pub struct Writer<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+        /// Nodes dropped for want of room.
+        pub dropped: usize,
+    }
+
+    impl<'a> Writer<'a> {
+        pub fn new(buf: &'a mut [u8]) -> Self {
+            let n = buf.len().min(TREE_MAX);
+            Writer { buf: &mut buf[..n], len: 0, dropped: 0 }
+        }
+
+        pub fn push(&mut self, n: &Node) {
+            let label = cut(n.label, LABEL_MAX);
+            let value = cut(n.value, VALUE_MAX);
+            let end = self.len + HEADER + label.len() + value.len();
+            if end > self.buf.len() {
+                self.dropped += 1;
+                return;
+            }
+            let b = &mut self.buf[self.len..end];
+            b[0..8].copy_from_slice(&n.id.to_le_bytes());
+            b[8] = n.role;
+            b[9] = n.flags;
+            b[10] = n.depth;
+            b[11] = label.len() as u8;
+            b[12..14].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            for (k, v) in n.bounds.iter().enumerate() {
+                b[14 + 2 * k..16 + 2 * k].copy_from_slice(&v.to_le_bytes());
+            }
+            b[HEADER..HEADER + label.len()].copy_from_slice(label.as_bytes());
+            b[HEADER + label.len()..].copy_from_slice(value.as_bytes());
+            self.len = end;
+        }
+
+        /// Bytes written.
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    /// The nodes of a tree, in order; stops at the first malformed one.
+    pub fn nodes(buf: &[u8]) -> Nodes<'_> {
+        Nodes { buf, at: 0 }
+    }
+
+    pub struct Nodes<'a> {
+        buf: &'a [u8],
+        at: usize,
+    }
+
+    impl<'a> Iterator for Nodes<'a> {
+        type Item = Node<'a>;
+        fn next(&mut self) -> Option<Node<'a>> {
+            let b = self.buf.get(self.at..)?;
+            let h = b.get(..HEADER)?;
+            let ll = usize::from(h[11]);
+            let vl = usize::from(u16::from_le_bytes([h[12], h[13]]));
+            let text = b.get(HEADER..HEADER + ll + vl)?;
+            let label = core::str::from_utf8(&text[..ll]).ok()?;
+            let value = core::str::from_utf8(&text[ll..]).ok()?;
+            let mut bounds = [0i16; 4];
+            for (k, v) in bounds.iter_mut().enumerate() {
+                *v = i16::from_le_bytes([h[14 + 2 * k], h[15 + 2 * k]]);
+            }
+            let id = u64::from_le_bytes(h[0..8].try_into().ok()?);
+            self.at += HEADER + ll + vl;
+            Some(Node { id, role: h[8], flags: h[9], depth: h[10], bounds, label, value })
+        }
+    }
+
+    /// Writes an action's node and value into the action area of `frame`.
+    pub fn put_action(frame: &mut [u8], node: u64, value: &str) {
+        let v = cut(value, VALUE_MAX);
+        frame[ACTION..ACTION + 8].copy_from_slice(&node.to_le_bytes());
+        frame[ACTION + 8..ACTION + 10].copy_from_slice(&(v.len() as u16).to_le_bytes());
+        frame[ACTION + 10..ACTION + 10 + v.len()].copy_from_slice(v.as_bytes());
+    }
+
+    /// An action's node and value, from the action area of `frame`.
+    pub fn get_action(frame: &[u8]) -> (u64, &str) {
+        let node = u64::from_le_bytes(frame[ACTION..ACTION + 8].try_into().unwrap_or([0; 8]));
+        let n = usize::from(u16::from_le_bytes([frame[ACTION + 8], frame[ACTION + 9]])).min(VALUE_MAX);
+        (node, core::str::from_utf8(&frame[ACTION + 10..ACTION + 10 + n]).unwrap_or(""))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn round_trip() {
+            let mut buf = [0u8; 4096];
+            let mut w = Writer::new(&mut buf);
+            let a = Node { id: 7, role: role::WINDOW, depth: 0, label: "Notes", ..Node::default() };
+            let b = Node {
+                id: u64::MAX,
+                role: role::TEXT_INPUT,
+                flags: flag::FOCUSED,
+                depth: 1,
+                bounds: [1, -2, 300, 40],
+                label: "",
+                value: "héllo",
+            };
+            w.push(&a);
+            w.push(&b);
+            let n = w.len();
+            let got: [Node; 2] = {
+                let mut it = nodes(&buf[..n]);
+                [it.next().unwrap(), it.next().unwrap()]
+            };
+            assert_eq!(got, [a, b]);
+            assert!(nodes(&buf[..n]).nth(2).is_none());
+            // A cut in the middle of a node ends the list.
+            assert_eq!(nodes(&buf[..n - 1]).count(), 1);
+        }
+
+        #[test]
+        fn long_text_is_cut_and_full_trees_drop_nodes() {
+            let long = "é".repeat(400); // 800 bytes
+            assert_eq!(cut(&long, 5), "éé");
+            let mut buf = [0u8; 4096];
+            let mut w = Writer::new(&mut buf);
+            for i in 0..20 {
+                w.push(&Node { id: i, value: &long, ..Node::default() });
+            }
+            assert!(w.len() <= TREE_MAX && w.dropped > 0);
+            let n = w.len();
+            assert!(nodes(&buf[..n]).all(|x| x.value.len() == VALUE_MAX));
+        }
+
+        #[test]
+        fn actions() {
+            let mut f = [0u8; 4096];
+            put_action(&mut f, 42, "reader.txt");
+            assert_eq!(get_action(&f), (42, "reader.txt"));
+        }
+    }
+}
