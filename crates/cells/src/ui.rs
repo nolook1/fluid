@@ -479,7 +479,7 @@ impl<const N: usize> Text<N> {
         (start, end)
     }
     /// The editing keys common to one-line and multi-line text.
-    fn edit_key(&mut self, ch: Option<char>, code: u16) -> bool {
+    pub fn edit_key(&mut self, ch: Option<char>, code: u16) -> bool {
         match code {
             key::BACKSPACE => self.backspace(),
             key::DELETE => self.delete(),
