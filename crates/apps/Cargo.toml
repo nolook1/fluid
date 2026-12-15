@@ -12,6 +12,24 @@ path = "src/bin/monitor.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "notes"
+path = "src/bin/notes.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "src/bin/files.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "terminal"
+path = "src/bin/terminal.rs"
+test = false
+bench = false
+
 [lib]
 test = false
 bench = false

@@ -115,26 +115,8 @@ test = false
 bench = false
 
 [[bin]]
-name = "notes"
-path = "src/bin/notes.rs"
-test = false
-bench = false
-
-[[bin]]
 name = "documents"
 path = "src/bin/documents.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "files"
-path = "src/bin/files.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "terminal"
-path = "src/bin/terminal.rs"
 test = false
 bench = false
 

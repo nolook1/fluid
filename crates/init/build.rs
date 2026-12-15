@@ -6,7 +6,7 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 23] = [
+const CELLS: [&str; 20] = [
     "console",
     "virtio-blk",
     "virtio-net",
@@ -24,15 +24,12 @@ const CELLS: [&str; 23] = [
     "store",
     "virtio-keyboard",
     "virtio-tablet",
-    "notes",
     "audio",
     "documents",
-    "files",
-    "terminal",
     "intruder",
 ];
 /// App cells built with std and egui (`crates/apps`, `FLUID_APPS_DIR`).
-const APPS: [&str; 1] = ["monitor"];
+const APPS: [&str; 4] = ["notes", "monitor", "files", "terminal"];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
 const IR_CELLS: [&str; 7] = ["console", "kv", "ping", "pinger", "shell", "ramdisk", "store"];
 

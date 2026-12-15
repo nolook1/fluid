@@ -18,9 +18,10 @@ const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 const SUBSTRATE_RESERVE_PAGES: u64 = 1024; // 4 MiB
 const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts
-/// (about 13,100 slots; the D3 desktop, with every app open, takes about
-/// 6,800). 1 MiB.
-const INIT_TABLE_PAGES: u64 = 256;
+/// (about 26,200 slots; the 0.2.0 desktop, with its egui apps open, took
+/// more than the 13,100 of 256 pages: a slot per page of each app's image
+/// and arena). 2 MiB.
+const INIT_TABLE_PAGES: u64 = 512;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 
@@ -78,13 +79,16 @@ pub fn create() {
         let mut v = start;
         while v < end {
             let mut f = alloc(ObjType::Frame, 1);
-            // Copy the part of the segment that overlaps this page.
-            for (i, b) in data.iter().enumerate() {
-                let addr = seg.vaddr + i as u64;
-                if addr >= v && addr < v + PAGE_SIZE {
-                    // SAFETY: fresh frame, offset < 4096.
-                    unsafe { object::ptr::<u8>(f.object + (addr - v)).write(*b) };
-                }
+            // Copy the part of the segment that overlaps this page (only
+            // that part: walking the whole segment for every page made
+            // booting quadratic in the image's size).
+            let (lo, hi) = (v.max(seg.vaddr), (v + PAGE_SIZE).min(seg.vaddr + data.len() as u64));
+            if lo < hi {
+                let src = &data[(lo - seg.vaddr) as usize..(hi - seg.vaddr) as usize];
+                // SAFETY: fresh frame; `lo - v + src.len()` <= 4096.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), object::ptr::<u8>(f.object + (lo - v)), src.len())
+                };
             }
             f.rights =
                 if seg.writable() { Rights::READ.union(Rights::WRITE) } else { Rights::READ.union(Rights::EXECUTE) };

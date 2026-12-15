@@ -16,6 +16,7 @@
 //! window and the app-facing services their manifest names.
 
 pub mod alloc;
+pub mod docs;
 pub mod platform;
 pub mod render;
 mod std_abi;
