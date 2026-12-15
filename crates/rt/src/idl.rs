@@ -140,31 +140,22 @@ pub fn badge() -> u64 {
 /// Client side of one operation. `attached` is the frame slot last
 /// attached to this server (0 for none), re-attached after a restart.
 pub fn invoke(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
+    // The fused rung's path first, kept small: a fused call returns its
+    // value and leaves the status in the context word, with no `Option`
+    // or `Result` built in memory on the way.
     #[cfg(target_arch = "x86")]
-    if let Some(r) = fused_call(ep, label, args) {
-        return r;
+    if args.len() <= 4 {
+        let w = |i: usize| args.get(i).copied().unwrap_or(0);
+        // SAFETY: imports the compiler resolves (fused rung) or the host
+        // answers with status 0 ("not fused").
+        let value = unsafe { fluid_fused(ep, label, w(0), w(1), w(2), w(3)) };
+        match unsafe { fluid_aux_get() } {
+            FUSED_OK => return Ok(value),
+            FUSED_ERR => return Err(value),
+            _ => {}
+        }
     }
     send_request(ep, attached, label, args, replay)
-}
-
-/// The fused rung's path, kept out of [`send_request`]: the unoptimising
-/// IR compiler clears every local of a function on entry, so a fused
-/// call must not pay for the message path's locals.
-#[cfg(target_arch = "x86")]
-#[inline(never)]
-fn fused_call(ep: u64, label: u64, args: &[u64]) -> Option<Result<u64, u64>> {
-    if args.len() > 4 {
-        return None;
-    }
-    let w = |i: usize| if i < args.len() { args[i] } else { 0 };
-    // SAFETY: imports the compiler resolves (fused rung) or the host
-    // answers with status 0 ("not fused").
-    let (value, status) = unsafe { (fluid_fused(ep, label, w(0), w(1), w(2), w(3)), fluid_aux_get()) };
-    match status {
-        FUSED_OK => Some(Ok(value)),
-        FUSED_ERR => Some(Err(value)),
-        _ => None,
-    }
 }
 
 #[inline(never)]
@@ -578,7 +569,7 @@ const FUSED_ERR: u64 = 2;
 /// `dyn` pointer: the fused path is the hot path, and each layer of
 /// indirection costs a call in the IR compiler.
 #[doc(hidden)]
-pub type Fused = (fn(*const (), &Msg) -> Result<u64, u64>, *const ());
+pub type Fused = (fn(*const (), u64, u64, u64, u64, u64) -> Result<u64, u64>, *const ());
 
 /// The server's handler for fused calls: the interface's dispatch only.
 /// Tracing, load reports and checkpoints belong to the fused group's
@@ -589,15 +580,19 @@ static mut FUSED: Option<Fused> = None;
 /// A fused caller's request (exported as `fluid_op`). Status 0 if this
 /// cell is not serving yet, so the caller falls back to a message.
 #[cfg(target_arch = "x86")]
-pub fn fused_op(badge: u64, label: u64, words: [u64; 4]) -> u64 {
+pub fn fused_op(badge: u64, label: u64, w0: u64, w1: u64, w2: u64, w3: u64) -> u64 {
     // SAFETY: set once by `serve`, which never returns; a fused group runs
     // one request at a time on its entry's thread.
     let (status, value) = match unsafe { *(&raw const FUSED) } {
         None => (0, 0),
         Some((dispatch, server)) => {
-            BADGE.store(badge, Ordering::Relaxed);
-            let m = Msg { badge, label, words, word_count: 4, caps: 0 };
-            match dispatch(server, &m) {
+            // A plain write: in the IR an atomic store is a call into
+            // `core`, and a fused group runs one request at a time.
+            // SAFETY: nothing else touches BADGE during this request.
+            unsafe { BADGE.as_ptr().write(badge) };
+            // Straight to the operation, the words as scalars: no message
+            // to build and decode, no array copied through memory.
+            match dispatch(server, label, w0, w1, w2, w3) {
                 Ok(v) => (FUSED_OK, v),
                 Err(e) => (FUSED_ERR, e),
             }
@@ -606,6 +601,17 @@ pub fn fused_op(badge: u64, label: u64, words: [u64; 4]) -> u64 {
     // SAFETY: an intrinsic: writes this cell's context word.
     unsafe { fluid_aux_set(status) };
     value
+}
+
+/// Binds an operation's arguments to a fused call's words, in order.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __fused_args {
+    ([$($w:ident),*];) => {};
+    ([$w:ident $(, $rest:ident)*]; $a:ident $(, $more:ident)*) => {
+        let $a = $w;
+        $crate::__fused_args!([$($rest),*]; $($more),*);
+    };
 }
 
 /// Reads the arguments of a received message.
@@ -705,10 +711,34 @@ macro_rules! interface {
                 }
             }
             let server = core::cell::RefCell::new(server);
+            /// The fused rung's dispatch: the words as they came, no
+            /// message.
+            fn direct<S: $name>(
+                server: *const (),
+                label: u64,
+                w0: u64,
+                w1: u64,
+                w2: u64,
+                w3: u64,
+            ) -> Result<u64, u64> {
+                let _ = (w0, w1, w2, w3);
+                // SAFETY: `server` is the `RefCell` below, which lives as
+                // long as the cell: `serve` never returns.
+                let server = unsafe { &*(server as *const core::cell::RefCell<&mut S>) };
+                match label {
+                    $(
+                        $label => {
+                            $crate::__fused_args!([w0, w1, w2, w3]; $($arg),*);
+                            server.borrow_mut().$op($($arg),*)
+                        }
+                    )*
+                    _ => Err($crate::idl::err::UNSUPPORTED),
+                }
+            }
             let fused: $crate::idl::Fused = (
-                // SAFETY: the data is `server` below, which lives as long as
-                // the cell: `serve` never returns.
-                |p, m| dispatch::<S>(unsafe { &*(p as *const core::cell::RefCell<&mut S>) }, m),
+                // The function itself, not a closure around it: one call
+                // fewer on the fused path.
+                direct::<S>,
                 &server as *const core::cell::RefCell<&mut S> as *const (),
             );
             fn irreversible(label: u64) -> bool {
