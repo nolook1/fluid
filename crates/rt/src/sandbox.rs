@@ -74,9 +74,25 @@ pub const fn fault_badge(host_id: u64, k: u64) -> u64 {
 /// Host to supervisor: instance `words[0]` trapped; `words[1]` is 1 if
 /// the caller is that instance's own thread (which then waits to be
 /// restarted), 0 if it is another thread (which gets a reply);
-/// `words[2]` is the trap code ([`trap`]) and `words[3]` the operation of
-/// the request it was serving for another thread (0 if not known).
+/// `words[2]` is the trap code ([`trap`]). The rest says what it was
+/// doing, for the bug report and for quarantine across clients: the
+/// request it was serving (`words[3]` its operation, 0 if none,
+/// `words[4..8]` its arguments, `words[8]` its hash as
+/// `rt::idl::request_hash` makes it), `words[9]` the requests it had
+/// finished, and, if it panicked, the message (`words[10]` bytes, from
+/// `words[11]` on, at most [`PANIC_MAX`]).
 pub const CRASHED: u64 = 0xc7_a54e;
+/// Test builds only (the host's `host-fault` feature): a system call
+/// that makes the host fault in its own code while it serves the cell
+/// that made it. `a0` = 1: once; 2: also each time that cell's thread
+/// starts again, so recovering the cell alone does not help and the
+/// whole sandbox restarts.
+pub const HOST_FAULT: u64 = 0xfa17;
+
+/// Words of a [`CRASHED`] message before the panic message.
+pub const CRASHED_WORDS: usize = 11;
+/// Bytes of a panic message the host keeps for the bug report.
+pub const PANIC_MAX: usize = 96;
 
 /// Bits of `Instance::state`.
 pub mod state {
@@ -140,7 +156,7 @@ pub mod import {
 /// Trap codes the compiled code returns. Must match
 /// `cellir::x64::code` (checked in `crates/cellir/tests/x64.rs`).
 pub mod trap {
-    pub const NAMES: [&str; 10] = [
+    pub const NAMES: [&str; 11] = [
         "none",
         "unreachable",
         "out-of-bounds memory access",
@@ -151,11 +167,17 @@ pub mod trap {
         "stack exhausted",
         "host",
         "blocked by its memory key",
+        "memory fault",
     ];
     pub const HOST: u32 = 8;
     /// A protection key stopped an access (the memory-key rung); the
     /// supervisor makes the code take its trap exit with this code.
     pub const MEMORY_KEY: u32 = 9;
+    /// Any other fault in the cell's compiled code (an access to an
+    /// unmapped address, which only a compiler bug makes): the supervisor
+    /// sends the code to its trap exit with this code (0.1.1; it used to
+    /// restart the whole sandbox).
+    pub const FAULT: u32 = 10;
 }
 
 /// Padding that puts the host's fields of [`Instance`] on its second page.
@@ -269,6 +291,17 @@ pub struct Instance {
     /// code traps, their contexts are reset too (a trap inside a fused
     /// call leaves the callee's context set up for the caller's stack).
     pub fused: [u8; 4],
+    /// The request the cell's own thread is serving: its operation (0
+    /// when none) and four argument words, for bug reports and
+    /// quarantine ([`CRASHED`]).
+    pub request: [u64; 5],
+    /// Requests the cell has finished (on its own thread or in direct
+    /// calls). The host's, so a rollback leaves it as it is.
+    pub finished: u64,
+    /// The message of the cell's last panic (`fluid_abort`), until it is
+    /// reported.
+    pub panic_len: u64,
+    pub panic: [u8; PANIC_MAX],
 }
 
 impl Instance {

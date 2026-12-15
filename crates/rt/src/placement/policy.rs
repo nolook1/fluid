@@ -11,7 +11,8 @@
 //! * **track** restarts a cell's counters when a move finished or was
 //!   refused;
 //! * **decide** fills the outbox: demote a cell that crashed
-//!   [`DEMOTE_AFTER`] times in the sandbox (and never promote it again),
+//!   [`DEMOTE_AFTER`] times in the sandbox, or that had a request
+//!   quarantined on any rung (0.1.1), and never promote it again;
 //!   promote a first-party cell that served [`PROMOTE_AFTER`] requests
 //!   on the address-space rung without crashing.
 //!
@@ -44,6 +45,8 @@ pub struct Since {
     pub moves: u64,
     pub requests: u64,
     pub crashes: u64,
+    /// Requests quarantined for it, as last seen.
+    pub quarantined: u64,
     /// Demoted for crashing: stays behind a hardware boundary.
     pub demoted: bool,
     /// A move was asked for and not yet seen done.
@@ -57,18 +60,21 @@ pub struct Want {
     pub index: u8,
     pub to: u64,
     pub count: u64,
+    /// A demotion because a request was quarantined (`count` is then the
+    /// number quarantined).
+    pub quarantine: bool,
 }
 
 impl Record for Since {
     fn record(&self, d: &mut Digest) {
-        d.word(self.moves).word(self.requests).word(self.crashes);
+        d.word(self.moves).word(self.requests).word(self.crashes).word(self.quarantined);
         d.word(self.demoted as u64 | (self.asked as u64) << 1);
     }
 }
 
 impl Record for Want {
     fn record(&self, d: &mut Digest) {
-        d.word(self.index as u64).word(self.to).word(self.count);
+        d.word(self.index as u64).word(self.to).word(self.count).word(self.quarantine as u64);
     }
 }
 
@@ -77,9 +83,17 @@ impl Record for Entry {
         for w in self.name.chunks(8) {
             d.word(u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
         }
-        for w in
-            [self.rung, self.trust, self.secrets, self.has_ir, self.requests, self.crashes, self.moves, self.moving]
-        {
+        for w in [
+            self.rung,
+            self.trust,
+            self.secrets,
+            self.has_ir,
+            self.requests,
+            self.crashes,
+            self.moves,
+            self.moving,
+            self.quarantined,
+        ] {
             d.word(w);
         }
     }
@@ -102,8 +116,18 @@ impl Default for World {
     }
 }
 
-const EMPTY: Entry =
-    Entry { name: [0; 16], rung: 0, trust: 0, secrets: 0, has_ir: 0, requests: 0, crashes: 0, moves: 0, moving: 0 };
+const EMPTY: Entry = Entry {
+    name: [0; 16],
+    rung: 0,
+    trust: 0,
+    secrets: 0,
+    has_ir: 0,
+    requests: 0,
+    crashes: 0,
+    moves: 0,
+    moving: 0,
+    quarantined: 0,
+};
 
 impl World {
     pub const fn new() -> Self {
@@ -112,8 +136,15 @@ impl World {
             cells: Entities::new(),
             at: [None; MAX_CELLS],
             observed: Column::new(EMPTY),
-            since: Column::new(Since { moves: 0, requests: 0, crashes: 0, demoted: false, asked: false }),
-            want: Column::new(Want { index: 0, to: 0, count: 0 }),
+            since: Column::new(Since {
+                moves: 0,
+                requests: 0,
+                crashes: 0,
+                quarantined: 0,
+                demoted: false,
+                asked: false,
+            }),
+            want: Column::new(Want { index: 0, to: 0, count: 0, quarantine: false }),
         }
     }
 
@@ -157,7 +188,13 @@ impl System<World> for Observe {
                         let _ = w.observed.insert(id, e);
                         let _ = w.since.insert(
                             id,
-                            Since { moves: e.moves, requests: e.requests, crashes: e.crashes, ..Since::default() },
+                            Since {
+                                moves: e.moves,
+                                requests: e.requests,
+                                crashes: e.crashes,
+                                quarantined: e.quarantined,
+                                ..Since::default()
+                            },
                         );
                         w.at[i] = Some(id);
                     }
@@ -192,6 +229,7 @@ impl System<World> for Track {
                     moves: e.moves,
                     requests: e.requests,
                     crashes: e.crashes,
+                    quarantined: s.quarantined,
                     demoted: s.demoted,
                     asked: false,
                 };
@@ -217,9 +255,18 @@ impl System<World> for Decide {
                 continue;
             }
             let (requests, crashes) = (e.requests - s.requests, e.crashes - s.crashes);
-            let want = if e.rung == rung::SANDBOX && crashes >= DEMOTE_AFTER {
+            // A quarantined request is a deterministic crash: the cell
+            // goes behind a hardware boundary at once, and stays there.
+            let quarantined = e.quarantined > s.quarantined;
+            if quarantined {
+                s.quarantined = e.quarantined;
                 s.demoted = true;
-                Want { index: i as u8, to: rung::ADDRESS_SPACE, count: crashes }
+            }
+            let want = if e.rung == rung::SANDBOX && quarantined {
+                Want { index: i as u8, to: rung::ADDRESS_SPACE, count: e.quarantined, quarantine: true }
+            } else if e.rung == rung::SANDBOX && crashes >= DEMOTE_AFTER {
+                s.demoted = true;
+                Want { index: i as u8, to: rung::ADDRESS_SPACE, count: crashes, quarantine: false }
             } else if e.rung == rung::ADDRESS_SPACE
                 && !s.demoted
                 && crashes == 0
@@ -227,7 +274,7 @@ impl System<World> for Decide {
                 && e.trust == trust::FIRST_PARTY
                 && super::allowed(e, rung::SANDBOX).is_ok()
             {
-                Want { index: i as u8, to: rung::SANDBOX, count: requests }
+                Want { index: i as u8, to: rung::SANDBOX, count: requests, quarantine: false }
             } else {
                 continue;
             };
@@ -265,7 +312,11 @@ mod tests {
         board[0].requests = 128;
         board[1].requests = 128;
         step(&mut w, &board);
-        assert_eq!(w.want.values(), [Want { index: 0, to: rung::SANDBOX, count: 128 }], "third-party code stays");
+        assert_eq!(
+            w.want.values(),
+            [Want { index: 0, to: rung::SANDBOX, count: 128, quarantine: false }],
+            "third-party code stays"
+        );
         // Asked once: no second request while it waits.
         step(&mut w, &board);
         assert_eq!(w.wants().count(), 0);
@@ -275,7 +326,7 @@ mod tests {
         step(&mut w, &board);
         board[0].crashes = 2;
         step(&mut w, &board);
-        assert_eq!(w.want.values(), [Want { index: 0, to: rung::ADDRESS_SPACE, count: 2 }]);
+        assert_eq!(w.want.values(), [Want { index: 0, to: rung::ADDRESS_SPACE, count: 2, quarantine: false }]);
         board[0] = Entry { moves: 2, rung: rung::ADDRESS_SPACE, requests: 1000, ..board[0] };
         step(&mut w, &board);
         assert_eq!(w.wants().count(), 0, "a demoted cell is not promoted again");
@@ -284,6 +335,32 @@ mod tests {
         board[1] = Entry::default();
         step(&mut w, &board);
         assert!(w.since(1).is_none());
+    }
+
+    #[test]
+    fn a_quarantine_demotes_at_once_and_for_good() {
+        let mut board = [Entry::default(); MAX_CELLS];
+        board[0] = Entry { rung: rung::SANDBOX, ..cell("ping", trust::FIRST_PARTY) };
+        board[1] = cell("kv", trust::FIRST_PARTY);
+        let mut w = World::new();
+        step(&mut w, &board);
+        // One crash only (below DEMOTE_AFTER), but its request was
+        // quarantined: demoted now.
+        board[0].crashes = 1;
+        board[0].quarantined = 1;
+        step(&mut w, &board);
+        assert_eq!(w.want.values(), [Want { index: 0, to: rung::ADDRESS_SPACE, count: 1, quarantine: true }]);
+        board[0] = Entry { moves: 1, rung: rung::ADDRESS_SPACE, requests: 1000, ..board[0] };
+        step(&mut w, &board);
+        assert_eq!(w.wants().count(), 0, "never promoted again");
+        // On the address-space rung already: no move, but no promotion
+        // later either.
+        board[1].quarantined = 1;
+        step(&mut w, &board);
+        board[1].requests = 1000;
+        step(&mut w, &board);
+        assert_eq!(w.wants().count(), 0);
+        assert!(w.since(1).unwrap().demoted);
     }
 
     #[test]

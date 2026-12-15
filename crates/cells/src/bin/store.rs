@@ -15,12 +15,12 @@
 #![no_main]
 
 use cells::Shared;
-use interfaces::{Block, BlockClient, Store, serve_store};
+use interfaces::{Block, BlockClient, Ping, PingClient, Store, serve_store};
 use rt::cell::{self, HEAP_FRAMES, heap};
 use rt::idl::err;
 use rt::sys;
 
-rt::manifest!(b"name=store\nprovides=store\nuses=ramdisk\nheap=1\ncheckpoint=yes\n");
+rt::manifest!(b"name=store\nprovides=store\nuses=ramdisk,ping?\nheap=1\ncheckpoint=yes\n");
 rt::cell_main!(main);
 
 const SLOTS: usize = 255;
@@ -142,6 +142,13 @@ impl Store for Server {
         bench(&mut self.remote, ops.min(SLOTS as u64 * 8))
     }
     fn stray(&mut self, addr: u64) -> Result<u64, u64> {
+        // Test builds only: addresses 1 and 2 make the sandbox host fault
+        // in its own code while it serves this cell (see the host).
+        #[cfg(all(feature = "host-fault", target_arch = "x86"))]
+        if addr == 1 || addr == 2 {
+            sys::raw(rt::sandbox::HOST_FAULT, [addr, 0, 0, 0, 0, 0]);
+            return Ok(0);
+        }
         #[cfg(all(feature = "planted-bug", target_arch = "x86"))]
         {
             unsafe extern "C" {
@@ -156,6 +163,13 @@ impl Store for Server {
         {
             let _ = addr;
             Err(err::UNSUPPORTED)
+        }
+    }
+
+    fn poison(&mut self, x: u64) -> Result<u64, u64> {
+        match PingClient::new(cell::USES + 1).poison(x) {
+            Ok(v) => Ok(v),
+            Err(e) => Ok(e),
         }
     }
 

@@ -13,7 +13,7 @@ by our own code at build time.
 
 ## Status
 
-The current release is **0.1.0**: everything described below. Planned work, by version, is in [`ROADMAP.md`](ROADMAP.md), and the design in [`docs/design-overview.md`](docs/design-overview.md). The phases named below are how 0.1.0 was built; [`docs/build-log-0.1.0.md`](docs/build-log-0.1.0.md) has the details and measurements.
+The current release is **0.1.1**: everything described below, with the recovery fixes of [`docs/build-log-0.1.1.md`](docs/build-log-0.1.1.md) (quarantine across clients, per-cell recovery from sandbox host faults, a timeout on the native-code cache load, a bounded outbox, fuller bug reports). Planned work, by version, is in [`ROADMAP.md`](ROADMAP.md), and the design in [`docs/design-overview.md`](docs/design-overview.md). The phases named below are how 0.1.0 was built; [`docs/build-log-0.1.0.md`](docs/build-log-0.1.0.md) has the details and measurements.
 
 **Phase 0 (foundations): done.** UEFI boot in QEMU through our own loader,
 serial console, panic handler, GDB, reproducible builds, CI.
@@ -207,7 +207,8 @@ cargo xtask sandbox       # just the sandbox test: five IR cells, per-cell recov
 cargo xtask placement     # just the Phase 5 test: live moves between rungs under load
 cargo xtask undo          # just the kernel-undo test: crash injection during file I/O
 cargo xtask bugreport     # Phase 9: a bug captured on one QEMU CPU model reproduces on another
-cargo xtask cache         # Phase 9: the TPM-signed native-code cache (uses swtpm if installed)
+cargo xtask cache         # Phase 9: the TPM-signed native-code cache (uses swtpm if installed); 0.1.1: load timeout
+cargo xtask recovery      # 0.1.1: quarantine across clients, bug reports, outbox overflow, sandbox host faults
 cargo xtask desktop       # Phase 10: the desktop, launcher, input, RAM in use and idle wakeups
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output

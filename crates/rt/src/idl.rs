@@ -100,6 +100,10 @@ pub mod err {
     /// The caller may not make this request (an app asking for what only
     /// a driver or the system may do).
     pub const DENIED: u64 = 0x10a;
+    /// The request would make more irreversible calls than the server's
+    /// outbox log holds (`rt::outbox`): the call that would not fit was
+    /// not sent, and the request stops there.
+    pub const OUTBOX_FULL: u64 = 0x10b;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);
@@ -134,7 +138,7 @@ static QUARANTINE: [AtomicU64; QUARANTINE_SLOTS] = [const { AtomicU64::new(0) };
 static QUARANTINED: AtomicU64 = AtomicU64::new(0);
 
 /// FNV-1a over the request, never 0.
-fn request_hash(ep: u64, label: u64, args: &[u64]) -> u64 {
+fn client_hash(ep: u64, label: u64, args: &[u64]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for w in [ep, label].iter().chain(args) {
         h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
@@ -144,6 +148,63 @@ fn request_hash(ep: u64, label: u64, args: &[u64]) -> u64 {
 
 fn quarantined(h: u64) -> bool {
     QUARANTINE.iter().any(|q| q.load(Ordering::Relaxed) == h)
+}
+
+/// Server side: the hash of a request, from its label and first four
+/// words (an irreversible request's id and attempt, words 4 and 5, are
+/// left out, so every replay and every client sending the same request
+/// gets the same hash). Never 0. The supervisor computes the same hash
+/// for IR cells from what the sandbox host saw.
+pub fn request_hash(label: u64, words: [u64; 4]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in [label, words[0], words[1], words[2], words[3]] {
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | 1
+}
+
+/// Requests this cell refuses whichever client sends them: the
+/// supervisor's quarantine list for it (see [`crate::cell::QUARANTINE`]).
+/// In ordinary memory: a rollback may revert it, so the server loop reads
+/// it again after every rollback.
+static REFUSED: [AtomicU64; QUARANTINE_SLOTS] = [const { AtomicU64::new(0) }; QUARANTINE_SLOTS];
+
+/// Reads this cell's quarantine list from the supervisor.
+fn load_refused() {
+    for (i, r) in REFUSED.iter().enumerate() {
+        let h = match crate::sys::call(crate::cell::SUPERVISOR, crate::cell::QUARANTINE, [i as u64, 0, 0, 0]) {
+            Ok(m) => m.words[0],
+            Err(_) => 0,
+        };
+        r.store(h, Ordering::Relaxed);
+    }
+}
+
+fn refused(h: u64) -> bool {
+    REFUSED.iter().any(|q| {
+        let v = q.load(Ordering::Relaxed);
+        v != 0 && v == h
+    })
+}
+
+/// Requests this cell has finished (for the request note).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Writes the request note the supervisor reads when this cell crashes
+/// (`cell::REQUEST_NOTE`). IR cells have none: the sandbox host sees
+/// their requests itself.
+#[inline(always)]
+fn note(hash: u64, label: u64) {
+    #[cfg(not(target_arch = "x86"))]
+    // SAFETY: the top of this cell's stack, above where its thread
+    // started (the supervisor leaves the note area free); only this
+    // thread writes it.
+    unsafe {
+        let n = crate::cell::REQUEST_NOTE as *mut [u64; 4];
+        n.write_volatile([crate::cell::NOTE_MAGIC, hash, FINISHED.load(Ordering::Relaxed), label]);
+    }
+    #[cfg(target_arch = "x86")]
+    let _ = (hash, label);
 }
 
 fn quarantine(h: u64) {
@@ -179,7 +240,7 @@ pub fn invoke(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) 
 
 #[inline(never)]
 fn send_request(ep: u64, attached: u64, label: u64, args: &[u64], replay: Replay) -> Result<u64, u64> {
-    let hash = request_hash(ep, label, args);
+    let hash = client_hash(ep, label, args);
     if quarantined(hash) {
         return Err(err::QUARANTINED);
     }
@@ -379,11 +440,22 @@ pub fn serve(
             // Only the supervisor holds the unbadged endpoint.
             park(slot.get(), &mut save);
             Err(err::INVALID)
-        } else if irreversible(m.label) && m.word_count >= 6 {
-            serve_irreversible(m, &mut dispatch)
         } else {
-            dispatch(m)
+            // A request the supervisor quarantined for this cell (it
+            // crashed the cell on every try, from whichever client) is
+            // refused without running it.
+            let hash = request_hash(m.label, m.words);
+            note(hash, m.label);
+            if refused(hash) {
+                Err(err::QUARANTINED)
+            } else if irreversible(m.label) && m.word_count >= 6 {
+                serve_irreversible(m, &mut dispatch)
+            } else {
+                dispatch(m)
+            }
         };
+        FINISHED.fetch_add(1, Ordering::Relaxed);
+        note(0, 0);
         served.set(served.get() + 1);
         if served.get() == crate::placement::LOAD_EVERY {
             served.set(0);
@@ -396,15 +468,17 @@ pub fn serve(
         // The request is complete: this state is the new checkpoint. A
         // crash in the next request rolls back to here.
         if commit() {
-            drop_unclaimed(slot.get());
+            recovered(slot.get());
         }
         match result {
             Ok(v) => (OK, v),
             Err(e) => (ERR, e),
         }
     };
+    note(0, 0);
+    load_refused();
     if commit() {
-        drop_unclaimed(slot.get());
+        recovered(slot.get());
     }
     #[cfg(target_arch = "x86")]
     {
@@ -440,7 +514,7 @@ pub fn serve(
             // Rolled back to the last checkpoint by the sandbox host.
             // SAFETY: as above.
             if unsafe { (&raw mut RESUMED).replace(false) } {
-                drop_unclaimed(slot.get());
+                recovered(slot.get());
             }
         }
         let mut next = ipc::recv(ep, &[slot.get()]);
@@ -486,6 +560,14 @@ fn serve_irreversible(m: &Msg, dispatch: &mut impl FnMut(&Msg) -> Result<u64, u6
         Err(e) => outbox::end(false, e),
     }
     r
+}
+
+/// The cell was just rolled back to its last checkpoint: drops what the
+/// restored state does not know it holds, and reads its quarantine list
+/// again (the request that crashed it may have just been added).
+fn recovered(first: u64) {
+    drop_unclaimed(first);
+    load_refused();
 }
 
 /// Capabilities that arrived after the checkpoint the cell was just

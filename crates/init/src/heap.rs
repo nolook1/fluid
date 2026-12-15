@@ -18,11 +18,14 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use rt::sys::{self, init_slots as slots, kind, perm};
 
 const BASE: u64 = 0x2000_0000;
-/// At most 8 MiB: compiling one cell peaks at about 2.5 MiB (measured on
+/// At most 10 MiB: compiling one cell peaks at about 2.5 MiB (measured on
 /// the Phase 4 cells), and a bump allocator wastes some of what it frees.
 /// Pages are mapped as the carved top first reaches them (Phase 10), so
-/// init holds its high-water mark, not the maximum.
-pub const PAGES: u64 = 2048;
+/// init holds its high-water mark, not the maximum. It was 8 MiB until
+/// 0.1.1, whose cells' code is about 8% larger: a boot that reads the
+/// native-code cache from disk (a 2 MiB buffer) and compiles one cell
+/// whose entry failed its check ran out of it.
+pub const PAGES: u64 = 2560;
 
 struct Bump {
     /// End of the mapped heap (0 until `init`).

@@ -33,6 +33,10 @@ impl Ping for Local {
     fn bump(&mut self) -> Result<u64, u64> {
         Err(rt::idl::err::INVALID)
     }
+
+    fn poison(&mut self, _: u64) -> Result<u64, u64> {
+        Err(rt::idl::err::INVALID)
+    }
 }
 
 /// Cycles per call of `ping`; an error if an answer was wrong.
@@ -87,6 +91,25 @@ impl Bench for Pinger {
             panic!("crashing after an irreversible call (outbox test)");
         }
         Ok(n)
+    }
+
+    fn logged_many(&mut self, n: u64) -> Result<u64, u64> {
+        let mut ping = PingClient::new(cell::USES);
+        let mut last = 0;
+        for _ in 0..n {
+            last = ping.bump()?;
+        }
+        if !rt::outbox::replaying() {
+            panic!("crashing after {n} irreversible calls (outbox overflow test)");
+        }
+        Ok(last)
+    }
+
+    fn poison(&mut self, x: u64) -> Result<u64, u64> {
+        match PingClient::new(cell::USES).poison(x) {
+            Ok(v) => Ok(v),
+            Err(e) => Ok(e),
+        }
     }
 }
 

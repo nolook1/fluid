@@ -466,7 +466,28 @@ impl Shell {
                     self.out(b" FAILURES\n");
                 }
             }
-            _ => self.out(b"store: bench N or test N\n"),
+            b"poison" => {
+                let r = st.poison(n);
+                self.poisoned(b"store", n, r);
+            }
+            _ => self.out(b"store: bench N, test N or poison N\n"),
+        }
+    }
+
+    /// What a `poison` request through `who` (a client of the ping cell)
+    /// came back with.
+    fn poisoned(&mut self, who: &[u8], n: u64, r: Result<u64, u64>) {
+        self.out(who);
+        self.out(b" poison ");
+        self.number(n);
+        match r {
+            Ok(v) if v == err::QUARANTINED => self.out(b": refused, the request is quarantined\n"),
+            Ok(v) => {
+                self.out(b": ping answered ");
+                self.number(v);
+                self.out(b"\n");
+            }
+            Err(_) => self.out(b": failed\n"),
         }
     }
 
@@ -494,7 +515,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS] [crash-after|crash-during], stress N, kvtest N, bench N|check|crash|crash-ping|outbox|fs, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS] [crash-after|crash-during], stress N, kvtest N, bench N|check|crash|crash-ping|outbox [N]|poison N|fs, kv stats|crash, reclaim [ROUNDS], store bench|test|poison N, hostfault [sticky], trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -660,6 +681,47 @@ impl Shell {
                     _ => self.out(b"bench outbox: failed\n"),
                 }
             }
+            b"bench" if rest.starts_with(b"outbox ") => {
+                // One request that makes N irreversible calls, then
+                // crashes the pinger (0.1.1: outbox overflow).
+                let n = number(&rest[7..]);
+                // ping's counter before and after, each read with one more
+                // logged bump.
+                let before = BenchClient::new(USES + 5).logged();
+                let r = BenchClient::new(USES + 5).logged_many(n);
+                let after = BenchClient::new(USES + 5).logged().map(|c| c - 1);
+                self.out(b"bench outbox ");
+                self.number(n);
+                match (before, r, after) {
+                    (Ok(a), Ok(_), Ok(b)) => {
+                        self.out(b": the pinger crashed after its calls and replayed; ping counted ");
+                        self.number(b - a);
+                        self.out(b"\n");
+                    }
+                    (Ok(a), Err(e), Ok(b)) if e == err::OUTBOX_FULL => {
+                        self.out(b": refused cleanly (outbox full) after ");
+                        self.number(b - a);
+                        self.out(b" calls; nothing lost\n");
+                    }
+                    _ => self.out(b": failed\n"),
+                }
+            }
+            b"bench" if rest.starts_with(b"poison ") => {
+                let n = number(&rest[7..]);
+                let r = BenchClient::new(USES + 5).poison(n);
+                self.poisoned(b"bench", n, r);
+            }
+            b"hostfault" => {
+                // Test builds only (`host-fault`): the sandbox host faults
+                // in its own code while it serves the store cell.
+                let sticky = rest == b"sticky";
+                let r = StoreClient::new(USES + 7).stray(if sticky { 2 } else { 1 });
+                self.out(match r {
+                    Ok(_) => b"hostfault: the host did not fault\n",
+                    Err(e) if e == err::UNSUPPORTED => b"hostfault: not in this build\n",
+                    Err(_) => b"hostfault: the call failed; the store cell was recovered\n",
+                });
+            }
             b"bench" if rest == b"crash" => {
                 let r = BenchClient::new(USES + 5).crash();
                 self.out(if r == Err(err::RESTARTED) {
@@ -720,6 +782,13 @@ fn keytest(sh: &mut Shell, what: &[u8]) {
             Err(_) => b": stopped, the store cell was recovered\n",
         });
     }
+}
+
+/// The decimal number at the start of `s` (0 if none).
+fn number(s: &[u8]) -> u64 {
+    s.iter()
+        .take_while(|c| c.is_ascii_digit())
+        .fold(0u64, |a, c| a.saturating_mul(10).saturating_add(u64::from(c - b'0')))
 }
 
 fn trim(s: &[u8]) -> &[u8] {

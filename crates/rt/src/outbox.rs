@@ -31,6 +31,14 @@
 //!   ([`Repeat::Safe`], such as a packet, which networks may duplicate
 //!   anyway) or not ([`Repeat::Never`], such as a sound: the replay
 //!   answers `UNCERTAIN` instead).
+//!
+//! The log is a ring of [`CAPACITY`] entries. A request uses one to say
+//! it started, one per irreversible call and two per device effect. A
+//! request that would need more than the ring holds would overwrite its
+//! own oldest entries, and a replay would then send those calls again; so
+//! the call that would not fit is refused with `OUTBOX_FULL` before it is
+//! sent, on the first attempt and on every replay alike (0.1.1). The
+//! request fails there, cleanly: every call it made is still logged.
 
 use crate::cell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -63,6 +71,8 @@ const STARTED: u64 = u64::MAX;
 /// Entry 0 is the header: where the next entry goes (in `badge`). It
 /// lives in the page, not in the cell's memory, which a rollback resets.
 const ENTRIES: usize = 4096 / size_of::<Entry>();
+/// Entries one request may use (the ring, without the header): 101.
+pub const CAPACITY: usize = ENTRIES - 1;
 
 /// Whether this cell has an outbox (mapped by [`open`]).
 static ENABLED: AtomicU64 = AtomicU64::new(0);
@@ -73,6 +83,8 @@ static RID: AtomicU64 = AtomicU64::new(0);
 /// Irreversible calls made so far while serving it.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static REPLAYING: AtomicU64 = AtomicU64::new(0);
+/// Log entries the request being served has (found or appended).
+static USED: AtomicU64 = AtomicU64::new(0);
 
 /// Answers of finished requests, in the cell's ordinary memory (so a
 /// checkpoint commits them with the state): `(badge, rid, ok, value)`.
@@ -109,6 +121,7 @@ fn find(badge: u64, rid: u64, seq: u64) -> Option<usize> {
 }
 
 fn append(e: Entry) {
+    USED.fetch_add(1, Relaxed);
     let l = log();
     let n = l[0].badge as usize % (ENTRIES - 1);
     l[0].badge = n as u64 + 1;
@@ -143,9 +156,17 @@ pub(crate) fn begin(badge: u64, rid: u64) {
     SEQ.store(0, Relaxed);
     let replay = find(badge, rid, STARTED).is_some();
     REPLAYING.store(u64::from(replay), Relaxed);
+    // What an earlier attempt left in the log counts against this one.
+    let used = log()[1..].iter().filter(|e| e.rid == rid && e.badge == badge).count();
+    USED.store(used as u64, Relaxed);
     if !replay {
         append(Entry { badge, rid, seq: STARTED, ok: 0, value: 0 });
     }
+}
+
+/// Whether `n` more entries fit in the log for the request being served.
+fn fits(n: u64) -> bool {
+    USED.load(Relaxed) + n <= CAPACITY as u64
 }
 
 /// The request was answered: its answer goes into the cell's memory, to
@@ -186,6 +207,8 @@ pub(crate) fn before_call() -> Result<Result<u64, u64>, u64> {
             let e = log()[i];
             Ok(if e.ok != 0 { Ok(e.value) } else { Err(e.value) })
         }
+        // Its answer would not fit: refused, not sent.
+        None if !fits(1) => Ok(Err(crate::idl::err::OUTBOX_FULL)),
         None => Err(seq),
     }
 }
@@ -228,13 +251,20 @@ pub fn device(repeat: Repeat, effect: impl FnOnce() -> Result<u64, u64>) -> Resu
         Err(seq) => seq,
     };
     let (badge, rid) = (BADGE.load(Relaxed), RID.load(Relaxed));
-    if find(badge, rid, seq | IN_FLIGHT).is_some() && repeat == Repeat::Never {
+    let started = find(badge, rid, seq | IN_FLIGHT).is_some();
+    // A device effect logs that it started and then its answer.
+    if !started && !fits(2) {
+        return Err(crate::idl::err::OUTBOX_FULL);
+    }
+    if started && repeat == Repeat::Never {
         // Started and never finished: it may have happened.
         let r = Err(crate::idl::err::UNCERTAIN);
         after_call(seq, r);
         return r;
     }
-    append(Entry { badge, rid, seq: seq | IN_FLIGHT, ok: 0, value: 0 });
+    if !started {
+        append(Entry { badge, rid, seq: seq | IN_FLIGHT, ok: 0, value: 0 });
+    }
     let r = effect();
     after_call(seq, r);
     r

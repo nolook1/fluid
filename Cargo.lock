@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "boot-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "cellir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rt",
  "sandbox-core",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "cells"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecs",
  "fluidfs",
@@ -28,19 +28,19 @@ dependencies = [
 
 [[package]]
 name = "ecs"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "fluidfs"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "fontgen"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "init"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boot-abi",
  "cellir",
@@ -52,21 +52,21 @@ dependencies = [
 
 [[package]]
 name = "interfaces"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rt",
 ]
 
 [[package]]
 name = "loader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boot-abi",
 ]
 
 [[package]]
 name = "rt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecs",
  "sandbox-core",
@@ -75,14 +75,14 @@ dependencies = [
 
 [[package]]
 name = "sandbox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "substrate-core",
 ]
 
 [[package]]
 name = "substrate"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boot-abi",
  "substrate-core",
@@ -90,15 +90,15 @@ dependencies = [
 
 [[package]]
 name = "substrate-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "supervisor-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cellir",
  "fluidfs",

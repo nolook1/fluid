@@ -29,6 +29,9 @@ planted-clz-bug = ["cellir/planted-clz-bug"]
 # Test builds only: flip a bit of the store cell's cached code, so the
 # cache test sees a signature check fail (crate::codecache).
 tamper-cache = []
+# Test builds only: the native-code cache's file system never answers, so
+# the cache load at boot times out (crate::diskcache).
+stall-cache-load = []
 # Test builds only: the launcher offers the hostile test app (`intruder`),
 # which tries what an app must not be able to do.
 test-apps = []

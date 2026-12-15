@@ -65,6 +65,9 @@ pub struct Entry {
     pub moves: u64,
     /// A move is in progress.
     pub moving: u64,
+    /// Requests quarantined for it so far (it crashed on each of them on
+    /// every try, `supervisor_core::quarantine`).
+    pub quarantined: u64,
 }
 
 impl Entry {

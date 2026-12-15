@@ -112,6 +112,23 @@ pub const OWN_MEMORY: u64 = 22;
 pub const OUTBOX: u64 = 23;
 /// First slot for capabilities the cell receives.
 pub const FIRST_FREE: u64 = 24;
+/// Top of a native cell's stack. The supervisor starts the thread below a
+/// small area at the very top, [`REQUEST_NOTE`].
+pub const STACK_TOP: u64 = 0x0000_7000_0000_0000;
+/// The request note of a native cell (four words at the top of its
+/// stack): [`NOTE_MAGIC`], the hash of the request its server loop is
+/// serving (0 between requests), the requests it has finished, and the
+/// request's label. The supervisor reads it when the cell crashes, before
+/// rolling it back or restarting it: a request that crashes the cell
+/// again and again is quarantined for every client (`rt::idl`).
+pub const REQUEST_NOTE: u64 = STACK_TOP - 32;
+pub const NOTE_MAGIC: u64 = 0x5e5f_ed0c_a11e_d000;
+
+/// Cell to supervisor: entry `words[0]` of the cell's quarantine list
+/// (requests that crashed it on every try, from any client, as hashes
+/// from `rt::idl::request_hash`); 0 past the end. The server loop reads
+/// the list when it starts and after every rollback.
+pub const QUARANTINE: u64 = 0x9a2a;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
@@ -294,7 +311,41 @@ macro_rules! cell_main {
             $crate::println!("\npanic in cell: {info}");
             // An invalid-opcode fault (or, in an IR cell, a trap) goes to
             // the supervisor, which decides what happens to the cell.
-            $crate::sys::abort()
+            $crate::cell::panicked(info)
         }
     };
+}
+
+/// Ends the cell after a panic. An IR cell hands the sandbox host the
+/// message (the first `rt::sandbox::PANIC_MAX` bytes), for the bug
+/// report; a native cell's is on the console only.
+pub fn panicked(info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "x86")]
+    {
+        struct Buf {
+            bytes: [u8; crate::sandbox::PANIC_MAX],
+            len: usize,
+        }
+        impl core::fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let n = s.len().min(self.bytes.len() - self.len);
+                self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        // A static: the stack may be what ran out.
+        static mut BUF: Buf = Buf { bytes: [0; crate::sandbox::PANIC_MAX], len: 0 };
+        // SAFETY: one thread runs the cell's code at a time, and this one
+        // does not return.
+        let b = unsafe { &mut *(&raw mut BUF) };
+        b.len = 0;
+        let _ = core::fmt::write(b, format_args!("{}", info.message()));
+        crate::sys::abort_with(&b.bytes[..b.len])
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = info;
+        crate::sys::abort()
+    }
 }
