@@ -322,8 +322,14 @@ fn thread_start(t: u64, thread: u64, rip: u64, rsp: u64, arg: u64) -> Result<(),
     }
     let r = regs(th.object);
     *r = crate::cpu::Frame::zeroed();
-    // SAFETY: a live thread (looked up above).
-    unsafe { object::get::<Tcb>(th.object).pkru = 0 }; // a fresh start: every key allowed
+    // SAFETY: a live thread (looked up above). A fresh start: every key allowed, and no fault
+    // pending (a thread restarted while its fault message waited for a
+    // reply would otherwise send that message as its next call).
+    unsafe {
+        let tcb = object::get::<Tcb>(th.object);
+        tcb.pkru = 0;
+        tcb.is_fault = false;
+    }
     r.rip = rip;
     r.rsp = rsp;
     r.rdi = arg;

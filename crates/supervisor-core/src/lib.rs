@@ -15,10 +15,14 @@
 //!   trust and secrets invariants are `rt::placement::allowed`, checked
 //!   before this).
 //!
+//! * [`quarantine`]: which requests a cell refuses from every client.
+//!
 //! The Kani proofs at the end check the safety-relevant ones for every
 //! input (`cargo xtask verify`); the unit tests pin the rest.
 
 #![no_std]
+
+pub mod quarantine;
 
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).

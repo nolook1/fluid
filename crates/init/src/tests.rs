@@ -41,6 +41,7 @@ pub fn run(boot: &Boot, s: &mut Slots) {
         ("untrusted_code_needs_its_own_space", untrusted_code_needs_its_own_space),
         ("revoke_memory_reclaims_everything", revoke_memory_reclaims_everything),
         ("earliest_deadline_runs_first", earliest_deadline_runs_first),
+        ("replies_carry_no_capabilities", replies_carry_no_capabilities),
     ];
     for (name, test) in tests {
         sys::print("utest: ");
@@ -410,4 +411,43 @@ fn earliest_deadline_runs_first(_: &Boot, s: &mut Slots) {
     for (th, _, _) in workers {
         sys::delete(th).unwrap();
     }
+}
+
+/// The child of `replies_carry_no_capabilities`: offers slot 5 for a
+/// capability, calls, and reports what the reply brought.
+extern "sysv64" fn reply_child(_: u64) -> ! {
+    rt::ipc::buffer().recv_slots = [5, 0, 0, 0];
+    let (rax, out) = sys::raw(sys::sys::CALL, [CHILD_ENDPOINT, rt::abi::info(1, 0, 0), 0, 0, 0, 0]);
+    let caps = rt::abi::info_caps(out[1]);
+    let empty = sys::identify(5).is_err();
+    let _ = sys::call(CHILD_ENDPOINT, 2, [rax, caps, u64::from(empty), 0]);
+    loop {
+        sys::yield_now();
+    }
+}
+
+/// 0.1.1: a reply never carries a capability, whatever the server puts
+/// in it, so a cell's own calls cannot leave capabilities in its table
+/// that a rollback would not know about. Only requests carry them, into
+/// the slots a server loop offers (which it drops after a rollback).
+fn replies_carry_no_capabilities(b: &Boot, s: &mut Slots) {
+    let table = slots::SELF_CAP_TABLE;
+    let (ep, frame, ipc) = (s.take(), s.take(), s.take());
+    sys::retype(slots::MEMORY, kind::ENDPOINT, 1, table, ep).unwrap();
+    sys::retype(slots::MEMORY, kind::FRAME, 1, table, frame).unwrap();
+    let c = make_child(b, s);
+    sys::derive(ep, c.table, CHILD_ENDPOINT, W | GRANT, 7).unwrap();
+    sys::retype(slots::MEMORY, kind::FRAME, 1, table, ipc).unwrap();
+    sys::map(c.space, ipc, rt::abi::INIT_IPC_BUFFER, perm::READ | perm::WRITE).unwrap();
+    sys::set_ipc_buffer(c.thread, ipc).unwrap();
+    start_child(&c, reply_child, 0, 0);
+    let m = sys::recv(ep).unwrap();
+    assert_eq!((m.badge, m.label), (7, 1));
+    // Reply with a frame capability attached.
+    rt::ipc::buffer().send_caps[0] = frame;
+    let (rax, out) = sys::raw(sys::sys::REPLY_RECV, [ep, rt::abi::info(9, 0, 1), 0, 0, 0, 0]);
+    assert_eq!(rax, 0);
+    assert_eq!(out[0], 7);
+    assert_eq!((out[2], out[3], out[4]), (0, 0, 1), "the reply arrived, carried no capability, and slot 5 is empty");
+    sys::delete(c.thread).unwrap();
 }

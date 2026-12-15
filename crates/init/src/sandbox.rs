@@ -75,7 +75,9 @@ fn imports(m: &Module) -> Result<[u8; import::MAX], &'static str> {
         let (n, params, result): (u8, &[Ty], Option<Ty>) = match imp.name.as_slice() {
             b"fluid_syscall" => (import::SYSCALL, &[Ty::I64; 7], Some(Ty::I64)),
             b"fluid_rdtsc" => (import::RDTSC, &[], Some(Ty::I64)),
-            b"fluid_abort" => (import::ABORT, &[], None),
+            // The panic message: its address in the cell's memory and its
+            // length (i32 each).
+            b"fluid_abort" => (import::ABORT, &[Ty::I32, Ty::I32], None),
             // Compiled inline (`cellir::x64::compile_fused`); the host only
             // answers `fluid_fused` when the call is not fused.
             b"fluid_fused" => (import::FUSED, &[Ty::I64; 6], Some(Ty::I64)),
@@ -411,6 +413,10 @@ pub fn start(
             served_cycles: 0,
             handler_cycles: 0,
             fused,
+            request: [0; 5],
+            finished: 0,
+            panic_len: 0,
+            panic: [0; sb::PANIC_MAX],
             _pad: [0; sb::CTX_PAD],
         };
         let bytes = rec.as_mut_ptr() as *mut u8;

@@ -149,15 +149,52 @@ impl core::fmt::Display for OptName<'_> {
 
 /// Prints the bug report for an IR cell that trapped: the report tuple,
 /// what happened, and the hash of the code that ran.
-pub fn report(cell: &str, status: u64, op: u64, ir: &[u8; 32], code: &[u8; 32]) {
+pub fn report(cell: &str, status: u64, request: &Request, ir: &[u8; 32], code: &[u8; 32]) {
     let l = get();
     let trap = rt::sandbox::trap::NAMES.get(status as usize).copied().unwrap_or("?");
+    let a = request.args;
     rt::println!(
-        "bug report: cell={cell} trap=\"{trap}\" op={op} ir={} compiler={} cpu={} opt={} code={}",
+        "bug report: cell={cell} trap=\"{trap}\" op={} args={:#x},{:#x},{:#x},{:#x} ir={} compiler={} cpu={} opt={} \
+         code={}{}",
+        request.op,
+        a[0],
+        a[1],
+        a[2],
+        a[3],
         cellir::sha256::Hex(&ir[..16]),
         compiler(),
         CpuName(l.options.cpu),
         OptName(l),
         cellir::sha256::Hex(&code[..16]),
+        Panic(request.panic),
     );
+}
+
+/// What the cell was doing when it trapped: the request it was serving
+/// (operation 0: none known) and its panic message, if it panicked.
+pub struct Request<'a> {
+    pub op: u64,
+    pub args: [u64; 4],
+    pub panic: &'a [u8],
+}
+
+/// ` panic="..."`, with quotes and anything unprintable escaped; nothing
+/// without a message.
+struct Panic<'a>(&'a [u8]);
+
+impl core::fmt::Display for Panic<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        f.write_str(" panic=\"")?;
+        for &b in self.0 {
+            match b {
+                b'"' | b'\\' => write!(f, "\\{}", b as char)?,
+                0x20..=0x7e => write!(f, "{}", b as char)?,
+                _ => write!(f, "\\x{b:02x}")?,
+            }
+        }
+        f.write_str("\"")
+    }
 }

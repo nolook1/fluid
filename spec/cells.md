@@ -155,12 +155,20 @@ is treated as the cause (Phase 10): the stub fails it with
 request (same endpoint, operation and arguments; the last 8 such) without
 sending it.
 
-Not yet: the outbox (holding a request's external effects until it
-commits, which would let irreversible operations be replayed too),
-checkpoints of device state, and quarantine that holds across clients:
-it lives in each client's stub, so another client can still send the
-same crashing request, and only the placement policy's crash count
-demotes the server.
+Since 0.1.1 quarantine also holds across clients. The supervisor learns
+which request a cell was serving when it crashed (a native cell's request
+note at the top of its stack, `rt::cell::REQUEST_NOTE`; the sandbox host's
+`CRASHED` message for an IR cell) and counts crashes in a row on the same
+request (its operation and first four words). After 9, with no request
+finished in between, the request goes on the cell's quarantine list, which
+the supervisor keeps across restarts and moves. The server loop reads the
+list (`QUARANTINE`) when it starts and after every rollback, and refuses
+those requests from every client with `QUARANTINED` without running them.
+The placement policy demotes a sandboxed cell with a quarantined request
+and never promotes it again.
+
+Not yet: deferring external effects until a request commits (the outbox
+logs them, `rt::outbox`), and checkpoints of device state.
 
 ## 5. Placement and the sandbox rung (Phase 4)
 

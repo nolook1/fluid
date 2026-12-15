@@ -114,8 +114,12 @@ fn ir_image(name: &str) -> Option<&'static [u8]> {
 
 /// Window in init's own space used to fill a cell's pages.
 pub(crate) const SCRATCH: u64 = 0x3000_0000;
-const STACK_TOP: u64 = 0x0000_7000_0000_0000;
+const STACK_TOP: u64 = abi::STACK_TOP;
+/// Where the supervisor sees each native cell's request note (the top
+/// page of its stack, read-only), by cell id.
+const NOTE_VIEW: u64 = 0x6100_0000;
 // Manifests and the memory a cell gets: pure, tested and proved there.
+use supervisor_core::quarantine::{Suspects, Verdict};
 use supervisor_core::{Call, STACK_PAGES, may_call, space_pages, table_pages};
 pub(crate) use supervisor_core::{IRQ_MSI, Manifest, parse};
 const _: () = assert!(supervisor_core::HEAP_MAX == abi::HEAP_MAX);
@@ -481,6 +485,13 @@ fn start(
         sys::retype(mem, kind::FRAME, 1, me, f).map_err(e)?;
         let v = STACK_TOP - (STACK_PAGES - i) * PAGE;
         sys::map(space, f, v, perm::READ | perm::WRITE).map_err(e)?;
+        if i == STACK_PAGES - 1 {
+            // The top page holds the cell's request note: the supervisor
+            // reads it when the cell crashes (quarantine across clients).
+            let view = s.take();
+            sys::derive(f, me, view, R, 0).map_err(e)?;
+            sys::map(slots::SELF_SPACE, view, NOTE_VIEW + id * PAGE, perm::READ).map_err(e)?;
+        }
         if nw < writable.len() {
             writable[nw] = (f, v);
             nw += 1;
@@ -547,7 +558,8 @@ fn start(
     let prio = if m.launcher { CELL_PRIORITY + 1 } else { CELL_PRIORITY };
     sys::thread_configure(thread, space, table, fault, prio).map_err(|_| "thread configure")?;
     sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
-    sys::thread_start(thread, elf.entry, STACK_TOP - 8, 0).map_err(|_| "thread start")?;
+    // Below the request note, which the thread's stack never reaches.
+    sys::thread_start(thread, elf.entry, abi::REQUEST_NOTE - 8, 0).map_err(|_| "thread start")?;
     match confined {
         Some(true) => println!("supervisor: {}: device DMA confined to its I/O space (IOMMU)", m.name),
         Some(false) => println!("supervisor: {}: no IOMMU for its device; DMA is NOT confined", m.name),
@@ -768,6 +780,9 @@ struct Host {
 /// Recovery bookkeeping of one IR cell in the sandbox.
 #[derive(Clone, Copy, Default)]
 struct Member {
+    /// Its finished-request count when it was last recovered from a
+    /// fault in the host's own code, until the next.
+    fault_finished: Option<u64>,
     restarts: u32,
     /// TSC when it last crashed, until it reports ready again.
     crashed_at: u64,
@@ -806,10 +821,14 @@ struct Supervisor {
     disk: Option<crate::diskcache::DiskCache>,
     disk_buf: alloc::vec::Vec<u8>,
     disk_started: u64,
+    /// The cache load timed out: the thread's report comes late, if ever.
+    disk_late: bool,
     /// The sandbox host waits for the cache to load: its cells.
     pending_host: Option<[bool; sb::MAX_INSTANCES as usize]>,
     /// Frames lent to cells that grew their heap, and frames given back.
     pool: alloc::vec::Vec<Lent>,
+    /// Each cell's crash history and quarantine list (whatever its rung).
+    suspects: [Suspects; MAX_CELLS],
 }
 
 /// Work for the mover thread: the endpoint and the frame to send.
@@ -834,6 +853,18 @@ extern "sysv64" fn mover(note: u64) -> ! {
         let info = rt::abi::info(placement::MIGRATE, 0, 1);
         let _ = sys::raw(rt::abi::sys::SEND, [ep, info, 0, 0, 0, 0]);
     }
+}
+
+/// What native cell `i` was serving when it crashed, from its request
+/// note: the request's hash (0 between requests), the requests it had
+/// finished, and the operation. `None` if the note is not there (the
+/// cell never reached its server loop).
+fn request_note(i: usize) -> Option<(u64, u64, u64)> {
+    let at = NOTE_VIEW + (i as u64 + 1) * PAGE + (abi::REQUEST_NOTE - (STACK_TOP - PAGE));
+    // SAFETY: `start` mapped the top page of the cell's stack read-only at
+    // this view; the cell is stopped (it faulted), so the words are stable.
+    let n = unsafe { (at as *const [u64; 4]).read_volatile() };
+    (n[0] == abi::NOTE_MAGIC).then_some((n[1], n[2], n[3]))
 }
 
 fn refusal(code: u64) -> &'static str {
@@ -879,8 +910,10 @@ pub fn run(s: &mut Slots) -> ! {
         disk: None,
         disk_buf: alloc::vec::Vec::new(),
         disk_started: 0,
+        disk_late: false,
         pending_host: None,
         pool: alloc::vec::Vec::new(),
+        suspects: [Suspects::new(); MAX_CELLS],
     };
     sup.boot();
     sup.serve()
@@ -1150,8 +1183,11 @@ impl Supervisor {
                 // once they are loaded.
                 self.disk_buf = alloc::vec![0; 2 << 20];
                 d.start(crate::diskcache::LOAD, &mut self.disk_buf);
-                self.disk = Some(d);
                 self.disk_started = sys::rdtsc();
+                // A file system that never answers must not keep the
+                // sandbox from starting.
+                d.arm(self.disk_started + crate::diskcache::LOAD_TIMEOUT_MS * self.tsc_khz);
+                self.disk = Some(d);
             }
             Err(why) => {
                 println!("codecache: no disk cache ({why})");
@@ -1160,13 +1196,32 @@ impl Supervisor {
         }
     }
 
-    /// The cache thread's report.
+    /// The cache thread's report, or the watchdog's.
     fn on_disk(&mut self, m: &sys::Msg) {
         let Some(d) = self.disk.as_mut() else { return };
+        if m.label == crate::diskcache::TIMEOUT {
+            if self.pending_host.is_some() && d.busy {
+                // The thread still has the buffer and may yet write it:
+                // leave it there, and start without the cache. Its late
+                // report, if any, is then ignored.
+                println!(
+                    "codecache: the file system did not answer in {} ms; starting the sandbox without the disk cache",
+                    crate::diskcache::LOAD_TIMEOUT_MS
+                );
+                self.disk_late = true;
+                self.start_pending_host();
+            }
+            return;
+        }
         d.busy = false;
+        d.disarm();
         let buf = core::mem::take(&mut self.disk_buf);
         let (bytes, files) = (m.words[0] as usize, m.words[1]);
-        if m.label == crate::diskcache::LOAD {
+        if m.label == crate::diskcache::LOAD && core::mem::take(&mut self.disk_late) {
+            println!("codecache: the file system answered after the timeout; its {files} files were not used");
+            drop(buf);
+            self.store_cache();
+        } else if m.label == crate::diskcache::LOAD {
             let n = crate::codecache::load(&buf[..bytes.min(buf.len())], &mut self.s);
             let ms = (sys::rdtsc() - self.disk_started) / self.tsc_khz;
             println!(
@@ -1249,7 +1304,11 @@ impl Supervisor {
             crate::sandbox::start(image, self.members.get(), active, id, mem, self.fault_ep, &self.services, s, ckpts);
         if r.is_ok() {
             let ms = (sys::rdtsc() - t0) / self.tsc_khz.max(1);
-            println!("supervisor: sandbox host and its cells set up in {ms} ms (including compiling or loading code)");
+            println!(
+                "supervisor: sandbox host and its cells set up in {ms} ms (including compiling or loading code); \
+                 init's heap high-water mark {} KiB",
+                crate::heap::mapped() / 1024
+            );
         }
         let end_slot = s.0;
         let started = r?;
@@ -1530,6 +1589,7 @@ impl Supervisor {
                 return None;
             }
             placement::PARKED => return self.parked(i, m.words[0]),
+            abi::QUARANTINE => return Some(self.suspects[i].entry(m.words[0])),
             abi::LAUNCH if cell.launcher => return Some(self.launch(m.words[0])),
             abi::LAUNCH => return Some(2),
             abi::MEMINFO if may_call(cell.app, cell.sysinfo, cell.launcher, cell.serves_apps, Call::SysInfo) => {
@@ -1622,8 +1682,13 @@ impl Supervisor {
             m.words[1]
         );
         let name = cell.name;
+        let note = request_note(i);
         let rolled = ckpt.rollback(cell.thread).map(|pages| (pages, ckpt.rollbacks));
         self.crashed(i);
+        if let Some((hash, finished, op)) = note {
+            let after = if rolled.is_some() { finished } else { 0 };
+            self.suspect(i, hash, finished, after, op);
+        }
         if let Some((pages, n)) = rolled {
             let us = (sys::rdtsc() - t0) * 1000 / tsc_khz;
             println!(
@@ -1659,6 +1724,27 @@ impl Supervisor {
         }
     }
 
+    /// Cell `i` crashed while serving the request `hash` (operation `op`),
+    /// having finished `finished` requests, and has `after` finished once
+    /// recovered. Quarantines the request for every client once it has
+    /// crashed the cell often enough in a row; the policy hears of it
+    /// (and demotes the cell).
+    fn suspect(&mut self, i: usize, hash: u64, finished: u64, after: u64, op: u64) {
+        let Some(s) = self.suspects.get_mut(i) else { return };
+        if s.crashed(hash, finished, after) != Verdict::Quarantined {
+            return;
+        }
+        let name = self.cells[i].as_ref().map_or("?", |c| c.name);
+        println!(
+            "supervisor: operation {op} crashed {name} {} times in a row; quarantined for every client",
+            supervisor_core::quarantine::AFTER
+        );
+        if let Some(e) = board().cells.get_mut(i) {
+            e.quarantined = u64::from(s.added());
+        }
+        self.changed();
+    }
+
     /// Cell `i` crashed, on any rung: the policy hears of it.
     fn crashed(&mut self, i: usize) {
         if let Some(e) = board().cells.get_mut(i) {
@@ -1672,12 +1758,24 @@ impl Supervisor {
         self.host.as_ref()?;
         if m.label == sb::CRASHED {
             let k = m.words[0] as usize;
-            if let Some(member) = self.members.get().get(k) {
+            let w = |n: usize| ipc::word(m, n);
+            let (op, args, hash, finished) = (w(3), [w(4), w(5), w(6), w(7)], w(8), w(9));
+            let mut panic = [0u8; sb::PANIC_MAX];
+            let len = (w(10) as usize).min(sb::PANIC_MAX);
+            for (n, b) in panic[..len].iter_mut().enumerate() {
+                *b = (w(sb::CRASHED_WORDS + n / 8) >> (8 * (n % 8))) as u8;
+            }
+            if let Some(member) = self.members.get().get(k).copied() {
                 if let Some(host) = self.host.as_ref() {
                     let st = &host.started;
-                    crate::lowering::report(member.name, m.words[2], m.words[3], &st.ir_hash[k], &st.code_hash[k]);
+                    let request = crate::lowering::Request { op, args, panic: &panic[..len] };
+                    crate::lowering::report(member.name, m.words[2], &request, &st.ir_hash[k], &st.code_hash[k]);
                 }
-                self.crashed(member.id as usize - 1);
+                let i = member.id as usize - 1;
+                self.crashed(i);
+                // The host keeps the finished count, which a rollback
+                // leaves as it is.
+                self.suspect(i, hash, finished, finished, op);
             }
             self.recover_member(k);
             // A fused group is one recovery unit: what the crashed request
@@ -1695,7 +1793,7 @@ impl Supervisor {
         // trapped, and the host recovers that cell alone.
         if m.label == label::FAULT | 14
             && m.words[2] & PF_PROTECTION_KEY != 0
-            && let Some(r) = self.key_fault(m)
+            && let Some(r) = self.key_fault(m, sb::trap::MEMORY_KEY)
         {
             return Some(r);
         }
@@ -1708,6 +1806,16 @@ impl Supervisor {
             }
         }
         if m.label & !0xffff != label::FAULT {
+            return None;
+        }
+        // Any other fault in a cell's compiled code (a compiler bug) is a
+        // trap of that cell, as a memory key's is.
+        if let Some(r) = self.key_fault(m, sb::trap::FAULT) {
+            return Some(r);
+        }
+        // A fault in the host's own code: recover only the cells its
+        // thread was serving, if that is enough.
+        if self.host_fault(m) {
             return None;
         }
         let t0 = sys::rdtsc();
@@ -1741,11 +1849,12 @@ impl Supervisor {
         None
     }
 
-    /// A protection-key fault on a sandbox thread. If it was in an IR
-    /// cell's compiled code, sends that code to its trap exit with
-    /// [`sb::trap::MEMORY_KEY`] and resumes the thread; `None` if it was
-    /// anywhere else (the host's own code: the whole sandbox restarts).
-    fn key_fault(&mut self, m: &sys::Msg) -> Option<u64> {
+    /// A fault on a sandbox thread in an IR cell's compiled code (a
+    /// protection key stopped an access, or an access hit an unmapped
+    /// address): sends that code to its trap exit with `trap` and
+    /// resumes the thread, so the host recovers that cell alone. `None`
+    /// if it was anywhere else (the host's own code).
+    fn key_fault(&mut self, m: &sys::Msg, trap: u32) -> Option<u64> {
         let host = self.host.as_ref()?;
         let t = ((m.badge >> 8) as usize).checked_sub(1)?;
         let thread = *host.started.threads.get(t)?;
@@ -1754,11 +1863,81 @@ impl Supervisor {
         let q = rip.checked_sub(sb::code(0))? / span;
         let member = self.members.get().get(q as usize)?;
         let mut regs = sys::thread_read_registers(thread).ok()?;
-        regs[0] = u64::from(sb::trap::MEMORY_KEY); // rax
+        regs[0] = u64::from(trap); // rax
         regs[15] = sb::code(q) + u64::from(host.started.exits[q as usize]); // rip
         sys::thread_write_registers(thread, &regs).ok()?;
-        println!("supervisor: memory key stopped {} accessing {addr:#x} (rip {rip:#x})", member.name);
+        if trap == sb::trap::MEMORY_KEY {
+            println!("supervisor: memory key stopped {} accessing {addr:#x} (rip {rip:#x})", member.name);
+        } else {
+            println!("supervisor: {} faulted accessing {addr:#x} in its compiled code (rip {rip:#x})", member.name);
+        }
         Some(0)
+    }
+
+    /// A fault in the sandbox host's own code (a bug in the host) on the
+    /// thread of instance `t`. The host's state for the other cells is
+    /// separate from what that thread was doing, so only the cells it was
+    /// in the middle of are recovered, as if they had trapped: its own
+    /// cell, and any whose lock it held (a direct call it was serving).
+    /// Returns false if that is not enough, and the whole sandbox must
+    /// restart: the thread is not a running cell's, or one of those cells
+    /// faulted the host before and has finished no request since (the
+    /// per-cell reset did not clear the fault).
+    fn host_fault(&mut self, m: &sys::Msg) -> bool {
+        let Some(host) = self.host.as_ref() else { return false };
+        let Some(t) = ((m.badge >> 8) as usize).checked_sub(1) else { return false };
+        let members = self.members.get();
+        let Some(member) = members.get(t).copied() else { return false };
+        let running = |k: usize| {
+            members.get(k).is_some_and(|x| {
+                self.cells[x.id as usize - 1].as_ref().is_some_and(|c| c.rung == rung::SANDBOX && c.k == Some(k))
+            })
+        };
+        if !running(t) {
+            return false;
+        }
+        // Its own cell, and the cells whose lock it holds.
+        let mut involved = [false; sb::MAX_INSTANCES as usize];
+        for (k, x) in involved.iter_mut().enumerate().take(members.len()) {
+            *x = k == t || crate::sandbox::record(k).lock.load(Ordering::Acquire) == t as u64 + 1;
+        }
+        let ks = || involved.iter().enumerate().filter(|(_, x)| **x).map(|(k, _)| k);
+        if ks().any(|k| !running(k) || host.members[k].fault_finished == Some(crate::sandbox::record(k).finished)) {
+            println!("supervisor: the sandbox host faulted again before {} finished a request", member.name);
+            return false;
+        }
+        let mut names = alloc::string::String::new();
+        for k in ks() {
+            if !names.is_empty() {
+                names.push_str(", ");
+            }
+            names.push_str(members[k].name);
+        }
+        println!(
+            "supervisor: the sandbox host faulted in its own code (address {:#x}, rip {:#x}) on {}'s thread; \
+             recovering {names} only",
+            m.words[0], m.words[1], member.name
+        );
+        let ids: [Option<usize>; sb::MAX_INSTANCES as usize] = core::array::from_fn(|n| ks().nth(n));
+        for k in ids.into_iter().flatten() {
+            let r = crate::sandbox::record(k);
+            // No direct calls into it until it is recovered, then let go
+            // of the lock the faulted thread held.
+            r.state.fetch_or(sb::state::BROKEN, Ordering::AcqRel);
+            r.in_request = 0;
+            r.request = [0; 5];
+            r.lock.store(0, Ordering::Release);
+            if let Some(h) = self.host.as_mut() {
+                h.members[k].fault_finished = Some(r.finished);
+            }
+            self.recover_member(k);
+            let group: [Option<usize>; sb::MAX_INSTANCES as usize] =
+                core::array::from_fn(|n| self.fused_into(k).nth(n));
+            for j in group.into_iter().flatten() {
+                self.recover_member(j);
+            }
+        }
+        true
     }
 
     /// Per-cell recovery in the sandbox: IR cell `k` trapped. Stops its
@@ -1946,6 +2125,10 @@ impl Supervisor {
 
     /// Starts cell `i` on rung `to` with the state in frame `migrate`.
     fn place(&mut self, i: usize, to: u64, migrate: u64) -> Result<(), &'static str> {
+        // Its finished-request count starts again on the new rung.
+        if let Some(x) = self.suspects.get_mut(i) {
+            x.moved();
+        }
         if to != rung::SANDBOX {
             return self.start_native(i, migrate);
         }

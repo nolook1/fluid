@@ -15,7 +15,10 @@
 //! * `bugreport`          Phase 9: a bug captured on one QEMU CPU model
 //!   reproduces on another from its report tuple
 //! * `cache`              Phase 9: the native-code cache, signed by a TPM
-//!   (swtpm) and by the fallback key, with a tampered entry
+//!   (swtpm) and by the fallback key, with a tampered entry; 0.1.1: a load
+//!   that times out
+//! * `recovery`           0.1.1: quarantine across clients, bug reports,
+//!   outbox overflow and a fault in the sandbox host, each injected
 //! * `desktop`            Phase 10 and stages D1-D2: the desktop through its
 //!   launcher and input devices, closing and reopening an app, the hostile
 //!   test app's attempts refused, RAM in use and idle wakeups
@@ -75,13 +78,14 @@ fn main() -> ExitCode {
         Some("desktop") => desktop_test(),
         Some("restart") => restart_test(),
         Some("audio") => audio_test(),
+        Some("recovery") => recovery_test(),
         Some("repro") => repro(),
         Some("ci") => ci(),
         Some("size") => size(),
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|audio|repro|size|verify|ci> [--release] [--check] [--window]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|audio|recovery|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -1255,6 +1259,138 @@ fn wav_pitch(wav: &[u8]) -> Option<(f64, usize)> {
     Some((periods * 48_000.0 / (last_cross - first_cross) as f64, tone.len()))
 }
 
+/// 0.1.1, recovery fixes, each with a fault injected:
+///
+/// * Quarantine across clients: `ping`'s `poison 13` crashes it every
+///   time. Sent by the pinger, it is replayed eight times and then
+///   quarantined, by the pinger's stub and by the supervisor for every
+///   client: the store cell, a second client, is refused without a crash.
+///   Once in the sandbox (the host reports the request) and once on the
+///   address-space rung (the cell's request note).
+/// * Bug reports: the sandbox trap of `ping`'s own thread names the
+///   request and the panic message.
+/// * Outbox overflow: a request that makes 100 irreversible calls (as
+///   many as the log holds) crashes and replays without sending any
+///   again; one that makes 101 is refused at the 101st, which is not sent.
+/// * A fault in the sandbox host's own code recovers only the cells its
+///   thread was serving (the shell and the store), not the whole sandbox.
+fn recovery_test() -> Result {
+    eprintln!("xtask: recovery test (0.1.1): quarantine, bug reports, outbox overflow, host faults");
+    let image = root().join("target").join("recovery-test.img");
+    let run = |sandbox: &'static str, features: &[&str], script: &[&str], log: &str| -> Result<String> {
+        let mut b = Build::new(true, features);
+        b.policy = false;
+        b.sandbox = sandbox;
+        let esp = build(&b)?;
+        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        let (code, out) = shell_session(&esp, &image, script, None, true)?;
+        let _ = fs::write(root().join("target").join(log), &out);
+        if code != QEMU_SUCCESS {
+            return Err(format!("recovery test: exited with status {code} (see target/{log})"));
+        }
+        Ok(out)
+    };
+    let expect = |out: &str, what: &[&str], log: &str| -> Result {
+        let clean = without_logs(out);
+        for w in what {
+            if !out.contains(w) && !clean.contains(w) {
+                return Err(format!("recovery test: expected {w:?} in the output (see target/{log})"));
+            }
+        }
+        Ok(())
+    };
+    let poison = ["bench poison 5", "bench poison 13", "store poison 13", "bench poison 5"];
+    for (sandbox, rung, log) in
+        [("console,ping", "sandbox", "recovery-sandbox.log"), ("", "address-space rung", "recovery-native.log")]
+    {
+        let mut script = poison.to_vec();
+        if sandbox.is_empty() {
+            script.extend(["bench outbox 100", "bench outbox 101"]);
+        }
+        script.push("halt");
+        let out = run(sandbox, &["qemu-exit"], &script, log)?;
+        expect(
+            &out,
+            &[
+                "bench poison 5: ping answered 5",
+                "crashed its server 9 times in a row; quarantined",
+                "supervisor: operation 5 crashed ping 9 times in a row; quarantined for every client",
+                "bench poison 13: refused, the request is quarantined",
+                "store poison 13: refused, the request is quarantined",
+            ],
+            log,
+        )?;
+        // Count the supervisor's crash lines, not the cell's panic text: the
+        // panic is printed by the dying cell and can interleave on the
+        // serial line with the supervisor's own output.
+        let crashes = out.matches("supervisor: cell ping crashed").count();
+        if crashes != 9 {
+            return Err(format!("recovery test: ping crashed {crashes} times in the {rung}, not 9 (see target/{log})"));
+        }
+        eprintln!(
+            "xtask: recovery test: in the {rung}, poison 13 crashed ping 9 times from the pinger, then the store \
+             cell's identical request was refused without a crash"
+        );
+        if sandbox.is_empty() {
+            expect(
+                &out,
+                &[
+                    "bench outbox 100: the pinger crashed after its calls and replayed; ping counted 100",
+                    "bench outbox 101: refused cleanly (outbox full) after 100 calls; nothing lost",
+                ],
+                log,
+            )?;
+            eprintln!(
+                "xtask: recovery test: 100 irreversible calls in one request replayed from the outbox (ping counted \
+                 100, not 200); the 101st was refused before it was sent"
+            );
+        } else {
+            let report = out
+                .lines()
+                .find(|l| l.contains("bug report: cell=ping"))
+                .ok_or(format!("recovery test: no bug report for ping (see target/{log})"))?;
+            for w in ["op=5 args=0xd,0x0,0x0,0x0", "panic=\"poison(13): this request crashes the cell every time\""] {
+                if !report.contains(w) {
+                    return Err(format!("recovery test: the bug report lacks {w:?}: {report}"));
+                }
+            }
+            eprintln!("xtask: recovery test: the bug report names the request and the panic: {report}");
+        }
+    }
+
+    // A fault in the host's own code while it serves the store cell on
+    // the shell's thread: those two recover, the rest keeps running.
+    let log = "recovery-hostfault.log";
+    let out = run(
+        "console,shell,store,ramdisk",
+        &["qemu-exit", "cells/host-fault"],
+        &["store test 20", "hostfault", "store test 20", "halt"],
+        log,
+    )?;
+    expect(
+        &out,
+        &[
+            "sandbox: faulting in the host's own code (planted",
+            "on shell's thread; recovering shell, store only",
+            "store: 20 keys put and read back; all correct",
+        ],
+        log,
+    )?;
+    if out.matches("store: 20 keys put and read back; all correct").count() != 2 {
+        return Err(format!(
+            "recovery test: the store did not work before and after the host fault (see target/{log})"
+        ));
+    }
+    if out.contains("supervisor: cell sandbox crashed") {
+        return Err(format!("recovery test: the whole sandbox restarted after a host fault (see target/{log})"));
+    }
+    if out.matches("fluid shell. Type help for commands.").count() != 2 {
+        return Err(format!("recovery test: the shell did not come back once, cleanly (see target/{log})"));
+    }
+    eprintln!("xtask: recovery test: a fault in the host's own code recovered the shell and the store only");
+    Ok(())
+}
+
 fn restart_test() -> Result {
     eprintln!("xtask: restart test: the shell crashes and restarts from scratch; the outbox replays exactly once");
     for sandbox in ["", "console,shell"] {
@@ -1993,7 +2129,11 @@ impl Drop for Swtpm {
 fn cache_test() -> Result {
     eprintln!("xtask: native-code cache test: the sandbox host crashes and its cells come back from the cache");
     let image = root().join("target").join("cache-test.img");
-    let crash: &[&str] = &["store test 20", "keytest crash", "store test 20", "halt"];
+    // The host faults in its own code while serving the store cell, and
+    // again each time the store cell's thread starts: recovering the cell
+    // alone does not help, so the whole sandbox restarts (0.1.1; before,
+    // any fault in the host restarted it).
+    let crash: &[&str] = &["store test 20", "hostfault sticky", "store test 20", "halt"];
     let session = |features: &[&str], tpm: bool, script: &[&str], fresh: bool| -> Result<String> {
         let mut b = Build::new(true, features);
         b.policy = false;
@@ -2030,7 +2170,7 @@ fn cache_test() -> Result {
             .map(str::to_string)
             .collect()
     };
-    let base = ["qemu-exit", "init/planted-bug", "cells/planted-bug"];
+    let base = ["qemu-exit", "cells/host-fault"];
     // With a TPM: the first boot compiles and stores the entries in the
     // file system, and they come back from memory after the host crashes.
     let script = [&["@wait codecache: stored"][..], crash].concat();
@@ -2086,9 +2226,26 @@ fn cache_test() -> Result {
         return Err("cache test: entries signed with the fallback key were stored on disk".into());
     }
     eprintln!(
-        "xtask: cache test passed: without a TPM (fallback key, labelled), nothing stored on disk; 3 cells reloaded \
-         and the tampered entry refused and compiled again"
+        "xtask: without a TPM (fallback key, labelled), nothing stored on disk; 3 cells reloaded and the tampered \
+         entry refused and compiled again"
     );
+    // 0.1.1: the cache's file system never answers; the sandbox starts
+    // anyway once the load times out, compiling its cells.
+    let out = session(&["qemu-exit", "init/stall-cache-load"], true, &["store test 20", "halt"], true)?;
+    if !out.is_empty() {
+        let _ = fs::write(root().join("target").join("cache-timeout.log"), &out);
+        if !out.contains("codecache: the file system did not answer in")
+            || !out.contains("store: 20 keys put and read back; all correct")
+        {
+            return Err("cache test: the sandbox did not start after the cache load timed out".into());
+        }
+        eprintln!(
+            "xtask: with a file system that never answers, the cache load timed out and the sandbox started \
+             without it; sandbox set up in {} ms after the timeout (QEMU TCG)",
+            setup_ms(&out).first().map_or("?", |s| s.as_str())
+        );
+    }
+    eprintln!("xtask: cache test passed");
     Ok(())
 }
 
@@ -2404,6 +2561,7 @@ fn test() -> Result {
     desktop_test()?;
     restart_test()?;
     audio_test()?;
+    recovery_test()?;
     eprintln!("xtask: all tests passed");
     Ok(())
 }

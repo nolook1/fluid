@@ -21,11 +21,9 @@ The first version: everything built through Phases 0â€“10 and desktop stages D1â
 - First real-hardware boot: the boot log on a 2017 MacBook Pro's display.
 - Desktop: compositor, anti-aliased fonts rasterised at build time, an in-house toolkit, apps with no ambient authority, documents service and trusted file picker, Notes, Files, Monitor, Terminal with `ush`, resizable windows that grow memory on demand, tear-free compositing and faster dragging.
 
-## Next
+### 0.1.1: Recovery fixes (Dec 15, 2026)
 
-### 0.1.1: Recovery fixes
-
-Fixes to kernel undo and recovery in what 0.1.0 already has. No new features.
+Fixes to kernel undo and recovery in what 0.1.0 already has. No new features. How each was fixed and tested is in [`docs/build-log-0.1.1.md`](docs/build-log-0.1.1.md).
 
 - [1] Quarantine across clients: a request that crashes a cell deterministically is refused whichever client sends it, and the cell is demoted.
 - [2] A fault in the sandbox host's own code recovers only the affected cell where possible, instead of restarting the whole sandbox.
@@ -34,6 +32,8 @@ Fixes to kernel undo and recovery in what 0.1.0 already has. No new features.
 - [5] Capabilities a cell receives in a reply to its own call are dropped on rollback, like those received in the server loop.
 - [6] Bug reports for a trap of a cell's own thread include the request, and a panic is reported with its message.
 - [7] Fault-injection tests for each fix, added to CI.
+
+## Next
 
 ### 0.2.0: App platform
 

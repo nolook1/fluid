@@ -54,7 +54,7 @@ unsafe extern "C" {
     /// Reads the time-stamp counter.
     fn fluid_rdtsc() -> u64;
     /// Ends the cell with a trap (the host reports it as a crash).
-    fn fluid_abort() -> !;
+    fn fluid_abort(msg: *const u8, len: usize) -> !;
 }
 
 #[cfg(target_arch = "x86")]
@@ -71,8 +71,17 @@ pub fn raw(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
 /// happens next.
 #[cfg(target_arch = "x86")]
 pub fn abort() -> ! {
-    // SAFETY: the host never returns from this import.
-    unsafe { fluid_abort() }
+    abort_with(&[])
+}
+
+/// [`abort`], handing the sandbox host a message for the bug report (a
+/// panic's). Native cells have none to hand over: their panic is on the
+/// console.
+#[cfg(target_arch = "x86")]
+pub fn abort_with(msg: &[u8]) -> ! {
+    // SAFETY: the host never returns from this import; it reads at most
+    // `len` bytes at `msg`, inside the cell's memory (checked).
+    unsafe { fluid_abort(msg.as_ptr(), msg.len()) }
 }
 
 /// Crashes the cell: the supervisor decides what happens next.

@@ -43,8 +43,18 @@ const JOURNAL: usize = 16;
 static mut WORLD: World = World::new();
 static mut SNAPSHOT: World = World::new();
 static mut JOURNAL_STEPS: Journal<[Entry; MAX_CELLS], JOURNAL> = Journal::new([EMPTY; MAX_CELLS]);
-const EMPTY: Entry =
-    Entry { name: [0; 16], rung: 0, trust: 0, secrets: 0, has_ir: 0, requests: 0, crashes: 0, moves: 0, moving: 0 };
+const EMPTY: Entry = Entry {
+    name: [0; 16],
+    rung: 0,
+    trust: 0,
+    secrets: 0,
+    has_ir: 0,
+    requests: 0,
+    crashes: 0,
+    moves: 0,
+    moving: 0,
+    quarantined: 0,
+};
 
 fn main() -> ! {
     let at = cell::ATTACH_BASE + cell::PLACEMENT_BOARD * 4096;
@@ -79,6 +89,8 @@ fn main() -> ! {
             let e = &cells[want.index as usize];
             if want.to == rung::SANDBOX {
                 rt::println!("placement: {} served {} requests: promoting it to the sandbox", e.name(), want.count);
+            } else if want.quarantine {
+                rt::println!("placement: {} had a request quarantined: demoting it", e.name());
             } else {
                 rt::println!("placement: {} crashed {} times in the sandbox: demoting it", e.name(), want.count);
             }

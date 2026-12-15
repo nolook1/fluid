@@ -307,6 +307,9 @@ rt::interface! {
         /// Adds one to a counter and returns it: an effect that must
         /// happen once per request (the outbox test).
         4 Irreversible fn bump();
+        /// Returns `x`, but panics on 13: a request that crashes the cell
+        /// every time, whoever sends it (the quarantine test, 0.1.1).
+        5 Idempotent fn poison(x);
     }
 }
 
@@ -332,6 +335,14 @@ rt::interface! {
         /// is a replay; returns what `bump` returned. With the pinger's
         /// outbox the replay does not bump again (`rt::outbox`).
         6 Irreversible fn logged();
+        /// Calls `Ping::bump` `n` times, then crashes the measuring cell
+        /// unless this is a replay; returns the last count. More calls
+        /// than the outbox log holds fail with `err::OUTBOX_FULL` at the
+        /// first that does not fit, which is not sent (0.1.1).
+        7 Irreversible fn logged_many(n);
+        /// Calls `Ping::poison(x)`; returns what it returned, or the
+        /// error the call got.
+        8 Idempotent fn poison(x);
     }
 }
 
@@ -403,5 +414,9 @@ rt::interface! {
         /// compiler does not bounds-check, as a miscompiled access would
         /// be. Otherwise `err::UNSUPPORTED`.
         5 Irreversible fn stray(addr);
+        /// Calls `Ping::poison(x)`, if this cell uses a ping cell: a
+        /// second client for the quarantine test. Returns what it
+        /// returned, or the error the call got.
+        6 Idempotent fn poison(x);
     }
 }

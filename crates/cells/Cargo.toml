@@ -161,6 +161,9 @@ inject-faults = []
 # Test builds only: the store cell's `stray` imports the planted compiler bug
 # (`fluid_poke`, see cellir's `planted-bug`).
 planted-bug = []
+# Test builds only: the sandbox host faults in its own code when a cell
+# asks (`rt::sandbox::HOST_FAULT`; the store cell's `stray` 1 and 2).
+host-fault = []
 
 [dependencies]
 rt = { path = "../rt" }

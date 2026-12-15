@@ -40,8 +40,10 @@
 //! had crashed behind an endpoint, and its stub replays or fails the
 //! request by the operation's IDL marking. Until it is recovered the cell
 //! is marked broken, and calls to it go through its endpoint, where they
-//! wait. A fault in the host's own code (a bug here) still takes the
-//! whole sandbox down, and the supervisor restarts it.
+//! wait. A fault in the host's own code (a bug here) recovers the cells
+//! the faulting thread was in the middle of (its own, and any whose lock
+//! it held, which is why a lock holds its owner); only if that does not
+//! clear the fault does the supervisor restart the whole sandbox (0.1.1).
 //!
 //! **Memory keys** (Phase 8). When the CPU has protection keys, each cell's
 //! memory and context, and each host thread's stack, carry their own key
@@ -94,6 +96,23 @@ const NOT_PROVIDED: u64 = 3;
 const BROKEN_WHILE_AWAY: u64 = 4;
 /// A fused callee made a system call other than printing.
 const FUSED_SYSCALL: u64 = 5;
+
+/// Test builds only: instances whose thread faults in the host again
+/// each time it starts (`sandbox::HOST_FAULT` with 2), one bit each.
+#[cfg(feature = "host-fault")]
+static STICKY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Test builds only: a bug in the host's own code, while it serves
+/// instance `k`: a store to an unmapped address.
+#[cfg(feature = "host-fault")]
+fn host_fault(k: u64, sticky: bool) {
+    if sticky {
+        STICKY.fetch_or(1 << k, Ordering::Relaxed);
+    }
+    rt::println!("sandbox: faulting in the host's own code (planted, for instance {k})");
+    // SAFETY: none: this is the bug under test. Address 8 is unmapped.
+    unsafe { (8 as *mut u64).write_volatile(0) };
+}
 
 /// Whether the memory-key rung is on (the CPU has protection keys).
 static KEYS: AtomicBool = AtomicBool::new(false);
@@ -256,6 +275,10 @@ extern "sysv64" fn _start(arg: u64) -> ! {
     if !WINDOWS_CHECKED.swap(true, Ordering::Relaxed) {
         check_windows(k);
     }
+    #[cfg(feature = "host-fault")]
+    if STICKY.load(Ordering::Relaxed) & 1 << k != 0 {
+        host_fault(k, true);
+    }
     // Recovered, but a move the supervisor started still holds.
     i.state.fetch_and(state::MOVING, Ordering::AcqRel);
     let status = match mode {
@@ -396,18 +419,59 @@ fn crashed(p: *mut Instance, status: u32) -> ! {
         (*p).state.fetch_or(state::BROKEN, Ordering::AcqRel);
         (*p).index
     };
+    // SAFETY: this thread still holds the lock (taken back below).
+    // The request it was in is over (it failed); it was not finished.
+    let request = unsafe {
+        (*p).in_request = 0;
+        core::mem::take(&mut (*p).request)
+    };
     unlock(p);
-    let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [k, 1, u64::from(status), 0]);
+    tell_crashed(p, k, true, status, request);
     // The supervisor gave up on the cell (too many restarts).
     loop {
         sys::yield_now();
     }
 }
 
+/// Takes instance `p`'s lock. The lock holds the taking thread's index
+/// plus one, so that after a fault in the host's own code the supervisor
+/// knows which cells that thread was in the middle of.
+/// Tells the supervisor that instance `k` (record `p`) trapped while
+/// serving `request` (operation 0: none known), with its panic message if
+/// it had one (see `sandbox::CRASHED`). `own`: on its own thread, which
+/// the supervisor then restarts.
+fn tell_crashed(p: *mut Instance, k: u64, own: bool, status: u32, request: [u64; 5]) {
+    let mut w = [0u64; sandbox::CRASHED_WORDS + sandbox::PANIC_MAX / 8];
+    w[0] = k;
+    w[1] = u64::from(own);
+    w[2] = u64::from(status);
+    w[3..8].copy_from_slice(&request);
+    if request[0] != 0 {
+        w[8] = rt::idl::request_hash(request[0], [request[1], request[2], request[3], request[4]]);
+    }
+    // SAFETY: the record's host part; the cell's code is not running (it
+    // trapped), and only this thread reports it.
+    let i = unsafe { &mut *p };
+    w[9] = i.finished;
+    let len = core::mem::take(&mut i.panic_len).min(sandbox::PANIC_MAX as u64) as usize;
+    w[10] = len as u64;
+    for (n, b) in i.panic[..len].iter().enumerate() {
+        w[sandbox::CRASHED_WORDS + n / 8] |= u64::from(*b) << (8 * (n % 8));
+    }
+    // Words past the fourth go through this thread's IPC buffer (the
+    // host's threads each have their own, not `rt::ipc`'s).
+    let real = sandbox::ipc_buffer(thread_index()) as *mut IpcBuffer;
+    // SAFETY: this thread's IPC buffer, used by no one else.
+    unsafe { (&mut (*real).words)[4..w.len()].copy_from_slice(&w[4..]) };
+    let info = abi::info(sandbox::CRASHED, w.len() as u64, 0);
+    let _ = sys::raw(nr::CALL, [cell::SUPERVISOR, info, w[0], w[1], w[2], w[3]]);
+}
+
 fn lock(p: *mut Instance) {
     // SAFETY: the record lives as long as the sandbox; the lock is atomic.
     let l = unsafe { &(*p).lock };
-    while l.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    let me = thread_index() + 1;
+    while l.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
         sys::yield_now();
     }
 }
@@ -472,7 +536,23 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
             r
         }
         import::RDTSC => Ok(sys::rdtsc()),
-        import::ABORT => Err(ABORTED),
+        import::ABORT => {
+            // A panic: keep its message for the bug report. A bad pointer
+            // only loses the message.
+            let len = args.get(1).copied().unwrap_or(0).min(sandbox::PANIC_MAX as u64);
+            let at = args.first().map(|&a| native(p, a, len));
+            // SAFETY: this thread holds the instance's lock; `at` is `len`
+            // bytes inside the cell's memory (checked).
+            unsafe {
+                (*p).panic_len = 0;
+                if let Some(Ok(at)) = at {
+                    let msg = core::slice::from_raw_parts(at as *const u8, len as usize);
+                    (&mut (*p).panic)[..len as usize].copy_from_slice(msg);
+                    (*p).panic_len = len;
+                }
+            }
+            Err(ABORTED)
+        }
         import::FUSED => {
             // Not fused: status 0, and the stub sends a message instead.
             // SAFETY: this thread holds the instance's lock.
@@ -503,6 +583,19 @@ extern "sysv64" fn bridge(ctx: *mut Ctx, imp: u32, args: *const u64, n: u32) -> 
     }
 }
 
+/// Whether a request with this operation counts for quarantine (as in
+/// `rt::idl`'s server loop): not an attach, which every client sends
+/// alike, nor the supervisor's move.
+/// `in_request` while the cell serves a control request (ATTACH,
+/// MIGRATE), which does not count as progress for quarantine.
+const CONTROL: u64 = 1;
+/// `in_request` while the cell serves a real request.
+const REQUEST: u64 = 2;
+
+fn quarantinable(label: u64) -> bool {
+    label != rt::idl::ATTACH && label != rt::placement::MIGRATE
+}
+
 /// The native address of `len` bytes at `addr` in the instance's memory.
 fn native(p: *mut Instance, addr: u64, len: u64) -> Result<u64, u64> {
     let (base, size) = memory(p);
@@ -512,6 +605,11 @@ fn native(p: *mut Instance, addr: u64, len: u64) -> Result<u64, u64> {
 /// `fluid_syscall(nr, a0..a5, out, ipc)`: returns `rax`, or why the cell
 /// must stop.
 fn syscall(p: *mut Instance, args: &[u64]) -> Result<u64, u64> {
+    #[cfg(feature = "host-fault")]
+    if args[0] == sandbox::HOST_FAULT {
+        // SAFETY: `index` never changes.
+        host_fault(unsafe { (*p).index }, args[1] == 2);
+    }
     let out = native(p, args[7], 48)? as *mut [u64; 6];
     let ipc = native(p, args[8], size_of::<IpcBuffer>() as u64)? as *mut IpcBuffer;
     // SAFETY: this thread holds the instance's lock.
@@ -667,7 +765,15 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
     if serve_loop {
         // Between requests: direct calls may come in now.
         // SAFETY: this thread holds the instance's lock.
-        unsafe { (*p).in_request = 0 };
+        unsafe {
+            // Only real requests count as progress for quarantine (not
+            // ATTACH, which a client resends after every crash).
+            if (*p).in_request == REQUEST {
+                (*p).finished += 1;
+            }
+            (*p).in_request = 0;
+            (*p).request = [0; 5];
+        }
     }
     let released = release(p);
     let r = sys::raw(in_window(p, n), a);
@@ -676,9 +782,17 @@ fn ipc_call(p: *mut Instance, n: u64, a: [u64; 6], ipc: *mut IpcBuffer) -> Done 
     }
     if serve_loop && r.0 == Error::Ok as u64 {
         // A request arrived: until the loop comes back here, direct calls
-        // into the cell queue on its endpoint.
+        // into the cell queue on its endpoint. What it is goes into bug
+        // reports and quarantine if the cell traps on it.
+        let label = abi::info_label(r.1[1]);
         // SAFETY: as above.
-        unsafe { (*p).in_request = 1 };
+        unsafe {
+            (*p).in_request = CONTROL;
+            if quarantinable(label) {
+                (*p).in_request = REQUEST;
+                (*p).request = [label, r.1[2], r.1[3], r.1[4], r.1[5]];
+            }
+        }
     }
     cell_buf.words[4..].copy_from_slice(&real.words[4..]);
     cell_buf.passport = real.passport;
@@ -792,9 +906,13 @@ fn serve_directly(
         rt::println!("sandbox: the request was operation {label} ({}, {}, {}, {})", a[2], a[3], a[4], a[5]);
         let was = qi.state.fetch_or(state::BROKEN, Ordering::AcqRel);
         if was & state::AWAY == 0 {
-            let _ = sys::call(cell::SUPERVISOR, sandbox::CRASHED, [qi.index, 0, u64::from(status), label]);
+            let request = if quarantinable(label) { [label, a[2], a[3], a[4], a[5]] } else { [0; 5] };
+            tell_crashed(q, qi.index, false, status, request);
         }
         return Err(Fail::Refused(Error::NoReply));
+    }
+    if quarantinable(label) {
+        qi.finished += 1;
     }
     if result != 0 {
         return Ok(None);

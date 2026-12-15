@@ -23,6 +23,12 @@ use crate::Slots;
 
 pub const LOAD: u64 = 1;
 pub const STORE: u64 = 2;
+/// The watchdog's report: the load did not finish in time (0.1.1).
+pub const TIMEOUT: u64 = 3;
+/// How long the sandbox waits for the cache to load at boot, in
+/// milliseconds (an estimate: four entries load in well under a second
+/// under QEMU TCG; a disk that has not answered in three has failed).
+pub const LOAD_TIMEOUT_MS: u64 = 3000;
 /// Badge of this thread's reports on the supervisor's endpoint (no cell
 /// has it: cells' badges are their index plus one, below 32).
 pub const REPORT_BADGE: u64 = 0xfe;
@@ -33,6 +39,8 @@ const IPC: u64 = 0x6003_0000;
 const FRAME: u64 = 0x6004_0000;
 const STACK: u64 = 0x6005_0000;
 const STACK_PAGES: u64 = 4;
+const WATCHDOG_IPC: u64 = 0x6009_0000;
+const WATCHDOG_STACK: u64 = 0x600a_0000;
 const PAGE: u64 = 4096;
 const W: u8 = 2;
 const GRANT: u8 = 8;
@@ -57,9 +65,14 @@ static FS: AtomicU64 = AtomicU64::new(0);
 static REPORT: AtomicU64 = AtomicU64::new(0);
 static FRAME_CAP: AtomicU64 = AtomicU64::new(0);
 
-/// The thread's notification, which starts each job.
+/// The time stamp the watchdog reports at (0: disarmed).
+static DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+/// The thread's notification, which starts each job, and the
+/// watchdog's.
 pub struct DiskCache {
     note: u64,
+    watchdog: u64,
     pub busy: bool,
 }
 
@@ -80,6 +93,15 @@ pub fn spawn(fs_ep: u64, report_ep: u64, s: &mut Slots) -> Result<DiskCache, &'s
         sys::retype(slots::MEMORY, kind::FRAME, 1, me, f).map_err(e)?;
         sys::map(slots::SELF_SPACE, f, STACK + i * PAGE, perm::READ | perm::WRITE).map_err(e)?;
     }
+    // Test builds only: the cache thread's file system is an endpoint
+    // nobody serves, so the load never finishes (the timeout test).
+    #[cfg(feature = "stall-cache-load")]
+    let fs_ep = {
+        let dead = s.take();
+        sys::retype(slots::MEMORY, kind::ENDPOINT, 1, me, dead).map_err(e)?;
+        let _ = fs_ep;
+        dead
+    };
     sys::derive(fs_ep, me, fs, W | GRANT, FS_BADGE).map_err(e)?;
     sys::derive(report_ep, me, report, W, REPORT_BADGE).map_err(e)?;
     FS.store(fs, Ordering::Relaxed);
@@ -88,10 +110,35 @@ pub fn spawn(fs_ep: u64, report_ep: u64, s: &mut Slots) -> Result<DiskCache, &'s
     sys::thread_configure(thread, slots::SELF_SPACE, me, 0, crate::supervisor::CELL_PRIORITY).map_err(e)?;
     sys::set_ipc_buffer(thread, ipc).map_err(e)?;
     sys::thread_start(thread, helper as *const () as u64, STACK + STACK_PAGES * PAGE - 8, note).map_err(e)?;
-    Ok(DiskCache { note, busy: false })
+    // The watchdog: a third thread, which only runs while a deadline is
+    // armed. The substrate has no timed wait, so it yields until the
+    // deadline passes; at the cells' priority it takes a turn between
+    // theirs, so it fires even if `fs` spins instead of blocking.
+    let (wthread, wipc, wnote, wstack) = (s.take(), s.take(), s.take(), s.take());
+    sys::retype(slots::MEMORY, kind::THREAD, 1, me, wthread).map_err(e)?;
+    sys::retype(slots::MEMORY, kind::NOTIFICATION, 1, me, wnote).map_err(e)?;
+    sys::retype(slots::MEMORY, kind::FRAME, 1, me, wipc).map_err(e)?;
+    sys::map(slots::SELF_SPACE, wipc, WATCHDOG_IPC, perm::READ | perm::WRITE).map_err(e)?;
+    sys::retype(slots::MEMORY, kind::FRAME, 1, me, wstack).map_err(e)?;
+    sys::map(slots::SELF_SPACE, wstack, WATCHDOG_STACK, perm::READ | perm::WRITE).map_err(e)?;
+    sys::thread_configure(wthread, slots::SELF_SPACE, me, 0, crate::supervisor::CELL_PRIORITY).map_err(e)?;
+    sys::set_ipc_buffer(wthread, wipc).map_err(e)?;
+    sys::thread_start(wthread, watchdog as *const () as u64, WATCHDOG_STACK + PAGE - 8, wnote).map_err(e)?;
+    Ok(DiskCache { note, watchdog: wnote, busy: false })
 }
 
 impl DiskCache {
+    /// Arms the watchdog: [`TIMEOUT`] is reported at time stamp `at`
+    /// unless [`DiskCache::disarm`] comes first.
+    pub fn arm(&mut self, at: u64) {
+        DEADLINE.store(at.max(1), Ordering::Release);
+        let _ = sys::signal(self.watchdog);
+    }
+
+    pub fn disarm(&mut self) {
+        DEADLINE.store(0, Ordering::Release);
+    }
+
     /// Starts `op` on `buf` (records to store, or room for what is
     /// loaded). The supervisor must not touch `buf` until the report.
     pub fn start(&mut self, op: u64, buf: &mut [u8]) {
@@ -183,6 +230,28 @@ fn store(records: &[u8]) -> u64 {
         }
     }
     files
+}
+
+extern "sysv64" fn watchdog(note: u64) -> ! {
+    loop {
+        if sys::wait(note).is_err() {
+            sys::yield_now();
+            continue;
+        }
+        loop {
+            let at = DEADLINE.load(Ordering::Acquire);
+            if at == 0 {
+                break;
+            }
+            if sys::rdtsc() >= at {
+                if DEADLINE.compare_exchange(at, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    let _ = sys::send(REPORT.load(Ordering::Relaxed), TIMEOUT, [0; 4]);
+                }
+                break;
+            }
+            sys::yield_now();
+        }
+    }
 }
 
 extern "sysv64" fn helper(note: u64) -> ! {

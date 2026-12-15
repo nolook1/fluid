@@ -43,6 +43,13 @@ impl Ping for Server {
         self.bumps += 1;
         Ok(self.bumps)
     }
+
+    fn poison(&mut self, x: u64) -> Result<u64, u64> {
+        if core::hint::black_box(x) == 13 {
+            panic!("poison({x}): this request crashes the cell every time");
+        }
+        Ok(x)
+    }
 }
 
 /// Leading zeros of the low `bits` bits of `x`, one bit at a time.
