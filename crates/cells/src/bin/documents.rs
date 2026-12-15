@@ -254,20 +254,9 @@ enum Outcome {
 /// What woke the picker: the user, or a screen reader acting for them.
 enum Input {
     Window(Event),
-    /// An action from the accessibility service: kind, node, value.
-    Access(u64, u64, Text),
-}
-
-/// A value from an action.
-struct Text {
-    b: [u8; ax::VALUE_MAX],
-    n: usize,
-}
-
-impl Text {
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.b[..self.n]).unwrap_or("")
-    }
+    /// An action from the accessibility service: kind and node (any
+    /// value stays in the shared frame's action area).
+    Access(u64, u64),
 }
 
 /// Node ids of the picker's tree.
@@ -409,17 +398,15 @@ impl Picker<'_> {
             if let Some(a) = self.svc.access.as_mut()
                 && let Ok(kind) = a.action()
             {
-                let (node, v) = ax::get_action(Shared(heap(ACCESS_PAGE)).bytes());
-                let mut t = Text { b: [0; ax::VALUE_MAX], n: v.len() };
-                t.b[..v.len()].copy_from_slice(v.as_bytes());
-                return Input::Access(kind, node, t);
+                let (node, _) = ax::get_action(Shared(heap(ACCESS_PAGE)).bytes());
+                return Input::Access(kind, node);
             }
             let _ = sys::wait(IRQ_NOTE);
         }
     }
 
     /// Does what a screen reader asked, as the user would.
-    fn act(&mut self, kind: u64, node: u64, value: &Text) -> Option<Outcome> {
+    fn act(&mut self, kind: u64, node: u64) -> Option<Outcome> {
         match (kind, node) {
             (action::CLICK, id::CANCEL) => Some(Outcome::Cancelled),
             (action::CLICK, id::OK) => self.activate(),
@@ -435,7 +422,7 @@ impl Picker<'_> {
                 if self.entry(row).path.is_folder() { self.activate() } else { None }
             }
             (action::SET_VALUE, id::NAME) if self.save => {
-                self.name.text.set(value.as_str());
+                self.name.text.set(ax::get_action(Shared(heap(ACCESS_PAGE)).bytes()).1);
                 None
             }
             _ => None,
@@ -488,8 +475,8 @@ impl Picker<'_> {
         loop {
             let e = match self.next() {
                 Input::Window(e) => e,
-                Input::Access(kind, node, value) => {
-                    if let Some(o) = self.act(kind, node, &value) {
+                Input::Access(kind, node) => {
+                    if let Some(o) = self.act(kind, node) {
                         return o;
                     }
                     self.draw();

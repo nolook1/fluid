@@ -26,10 +26,10 @@
 use cells::Shared;
 use interfaces::access::{self, TREE_MAX};
 use interfaces::{Access, serve_access};
+use rt::abi::kind;
 use rt::cell::{self, SUPERVISOR, heap};
 use rt::idl::err;
 use rt::sys;
-use rt::abi::kind;
 
 rt::manifest!(b"name=access\nprovides=access\nheap=8\n");
 rt::cell_main!(main);
@@ -173,9 +173,10 @@ impl Access for Service {
                 name[8..].copy_from_slice(&ask(2).to_le_bytes());
                 // A slot whose cell went away (it shows no tree and its
                 // frame is gone) is reused.
-                let free = self.clients.iter().position(|c| {
-                    c.as_ref().is_none_or(|c| c.frame.is_none() || sys::identify(slot_of(c)).is_err())
-                });
+                let free = self
+                    .clients
+                    .iter()
+                    .position(|c| c.as_ref().is_none_or(|c| c.frame.is_none() || sys::identify(slot_of(c)).is_err()));
                 let i = free.ok_or(err::NO_SPACE)?;
                 self.clients[i] = Some(Client {
                     badge,

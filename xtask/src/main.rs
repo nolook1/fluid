@@ -309,11 +309,24 @@ fn std_sources(b: &Build) -> Result<PathBuf> {
 /// (x86-64 with SSE2; the substrate saves those registers for cells
 /// whose manifest says `fpu=yes`). Returns the directory holding them.
 fn build_apps(b: &Build) -> Result<PathBuf> {
+    let dir = b.target_dir.join("apps");
+    let mut cmd = apps_cargo(b, "build")?;
+    // `profile.app` in Cargo.toml: optimised for size, one LTO unit.
+    let profile = if b.release { "app" } else { "debug" };
+    if b.release {
+        cmd.args(["--profile", "app"]);
+    }
+    status(&mut cmd, "build the app cells")?;
+    Ok(dir.join(APP_TARGET).join(profile))
+}
+
+/// `cargo SUB` for the app cells, with fluid's std (`build` or `clippy`).
+fn apps_cargo(b: &Build, sub: &str) -> Result<Command> {
     let lib = std_sources(b)?;
     let dir = b.target_dir.join("apps");
     let mut cmd = cargo();
     cmd.current_dir(&b.workspace)
-        .args(["build", "--package", "apps", "--bins"])
+        .args([sub, "--package", "apps", "--bins"])
         .args(["-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zjson-target-spec"])
         .arg("--target")
         .arg(b.workspace.join("std-fluid").join(format!("{APP_TARGET}.json")))
@@ -332,13 +345,7 @@ fn build_apps(b: &Build) -> Result<PathBuf> {
     ];
     let flags = ["-Cstrip=debuginfo".to_string()].into_iter().chain(remap).collect::<Vec<_>>();
     cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
-    // `profile.app` in Cargo.toml: optimised for size, one LTO unit.
-    let profile = if b.release { "app" } else { "debug" };
-    if b.release {
-        cmd.args(["--profile", "app"]);
-    }
-    status(&mut cmd, "build the app cells")?;
-    Ok(dir.join(APP_TARGET).join(profile))
+    Ok(cmd)
 }
 
 /// Cargo's home (where crates.io sources are unpacked).
@@ -1297,13 +1304,8 @@ fn access_test() -> Result {
     let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
     let image = root().join("target").join("access-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
-    let mut script = vec![
-        "desktop",
-        "@wait compositor: desktop started",
-        "@point 100 16",
-        "@click",
-        "@wait notes: window open",
-    ];
+    let mut script =
+        vec!["desktop", "@wait compositor: desktop started", "@point 100 16", "@click", "@wait notes: window open"];
     // Typed by the user; the reader acts once it sees the words.
     for k in ["r", "e", "a", "d", "e", "r", "spc", "t", "e", "s", "t"] {
         script.push(match k {
@@ -1311,12 +1313,7 @@ fn access_test() -> Result {
             k => Box::leak(format!("@hmp sendkey {k}").into_boxed_str()),
         });
     }
-    script.extend([
-        "@wait reader: done",
-        "@sleep 300",
-        "@shot access-notes",
-        "halt",
-    ]);
+    script.extend(["@wait reader: done", "@sleep 300", "@shot access-notes", "halt"]);
     let (code, out) = shell_session(&esp, &image, &script, None, false)?;
     if code != QEMU_SUCCESS {
         return Err(format!("access test: exited with status {code}"));
@@ -2914,6 +2911,10 @@ fn ci() -> Result {
         cmd.args(["--", "-D", "warnings"]);
         status(&mut cmd, &format!("clippy {pkg}"))?;
     }
+    // The app cells build with fluid's std, for their own target.
+    let mut cmd = apps_cargo(&Build::new(false, &[]), "clippy")?;
+    cmd.args(["--", "-D", "warnings"]);
+    status(&mut cmd, "clippy apps")?;
     size()?;
     test()?;
     gdb(false, true)?;

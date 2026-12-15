@@ -101,8 +101,7 @@ impl Service {
         let len = self.load(scope)?;
         let out = Shared(heap(1)).bytes();
         let store = &self.buf.bytes()[FS_DATA as usize..FS_DATA as usize + len];
-        let n = update(store, &k[..kn], value.map(|v| &frame[VALUE..VALUE + v]), &mut out[..])
-            .ok_or(err::NO_SPACE)?;
+        let n = update(store, &k[..kn], value.map(|v| &frame[VALUE..VALUE + v]), &mut out[..]).ok_or(err::NO_SPACE)?;
         self.buf.bytes()[FS_DATA as usize..FS_DATA as usize + n].copy_from_slice(&out[..n]);
         let name = self.store_name(scope)?;
         self.fs.write(name, n as u64)?;

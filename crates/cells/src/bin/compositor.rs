@@ -1318,8 +1318,11 @@ impl Compositor for Desktop {
                         let part = |p| sys::call(cell::SUPERVISOR, cell::APPS, [self.napps as u64, p, 0, 0]);
                         let t = (part(1).map_or(0, |m| m.words[0]), part(2).map_or(0, |m| m.words[0]));
                         self.apps[self.napps] = Name::from_words(w, 0);
-                        self.titles[self.napps] =
-                            if t.0 == 0 || t.0 == cell::REFUSED { self.apps[self.napps] } else { Name::from_words(t.0, t.1) };
+                        self.titles[self.napps] = if t.0 == 0 || t.0 == cell::REFUSED {
+                            self.apps[self.napps]
+                        } else {
+                            Name::from_words(t.0, t.1)
+                        };
                         self.napps += 1;
                     }
                     _ => break,

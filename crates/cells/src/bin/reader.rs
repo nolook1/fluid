@@ -190,7 +190,8 @@ impl Reader {
             }
             Step::Chosen
                 if has_picker
-                    && picker.find(|n| n.role == role::LIST_ITEM && n.label == FILE && n.flags & flag::SELECTED != 0)
+                    && picker
+                        .find(|n| n.role == role::LIST_ITEM && n.label == FILE && n.flags & flag::SELECTED != 0)
                         .is_some() =>
             {
                 if let Some(b) = picker.button("Open") {

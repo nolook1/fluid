@@ -124,8 +124,8 @@ impl Default for Appearance {
 impl Appearance {
     pub fn load(p: &mut crate::prefs::Prefs) -> Appearance {
         use crate::prefs::{SYSTEM, system};
-        let mut a = Appearance::default();
-        a.dark = p.get(SYSTEM, system::THEME).as_deref() == Some("dark");
+        let mut a =
+            Appearance { dark: p.get(SYSTEM, system::THEME).as_deref() == Some("dark"), ..Appearance::default() };
         if let Some(t) = p.get(SYSTEM, system::TEXT_SIZE).and_then(|t| t.parse::<f32>().ok()) {
             a.text = t.clamp(11.0, 18.0);
         }
@@ -276,7 +276,12 @@ impl Platform {
         if let Some(mut p) = crate::prefs::Prefs::connect() {
             let a = Appearance::load(&mut p);
             if a != Appearance::default() {
-                rt::println!("{}: appearance {} {} pt", rt::cell::name(), if a.dark { "dark" } else { "light" }, a.text);
+                rt::println!(
+                    "{}: appearance {} {} pt",
+                    rt::cell::name(),
+                    if a.dark { "dark" } else { "light" },
+                    a.text
+                );
             }
             a.apply(&ctx);
         }
@@ -446,7 +451,9 @@ impl Platform {
             let (action, data) = match kind {
                 ax::action::CLICK => (accesskit::Action::Click, None),
                 ax::action::FOCUS => (accesskit::Action::Focus, None),
-                ax::action::SET_VALUE => (accesskit::Action::SetValue, Some(accesskit::ActionData::Value(value.into()))),
+                ax::action::SET_VALUE => {
+                    (accesskit::Action::SetValue, Some(accesskit::ActionData::Value(value.into())))
+                }
                 _ => continue,
             };
             self.events.push(egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
@@ -478,9 +485,8 @@ fn encode(u: &accesskit::TreeUpdate, title: &str, out: &mut [u8]) -> usize {
     let Some(root) = u.tree.as_ref().map(|t| t.root) else { return 0 };
     let mut w = Writer::new(out);
     w.push(&ax::Node { id: root.0, role: role::WINDOW, label: title, ..ax::Node::default() });
-    let mut stack: Vec<(accesskit::NodeId, u8)> = nodes.get(&root).map_or(Vec::new(), |n| {
-        n.children().iter().rev().map(|c| (*c, 1)).collect()
-    });
+    let mut stack: Vec<(accesskit::NodeId, u8)> =
+        nodes.get(&root).map_or(Vec::new(), |n| n.children().iter().rev().map(|c| (*c, 1)).collect());
     while let Some((id, depth)) = stack.pop() {
         let Some(n) = nodes.get(&id) else { continue };
         if n.role() == Role::TextRun {
