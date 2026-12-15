@@ -263,6 +263,12 @@ struct Desktop {
     told_focus: Option<usize>,
     mods: u64,
     redraws: u64,
+    /// While a window is dragged or resized: pointer moves, composes,
+    /// time stamp ticks spent composing and pixels composed (logged
+    /// when the button goes up, to measure frame times).
+    meter: Meter,
+    /// Tablet coordinates reported and not yet acted on (see `input`).
+    moved: (Option<i32>, Option<i32>),
     events: u64,
     /// When the supervisor last heard of input, and the TSC rate.
     told: u64,
@@ -292,6 +298,29 @@ fn screen_in((w, h): (u32, u32), clip: Rect) -> Surface {
     s
 }
 
+/// The parts of `a` outside `b`: up to four rectangles (above, below,
+/// left and right of `b`).
+fn minus(a: Rect, b: Rect) -> [Option<Rect>; 4] {
+    let Some(i) = a.and(b) else { return [Some(a), None, None, None] };
+    let keep = |r: Rect| (r.w > 0 && r.h > 0).then_some(r);
+    [
+        keep(Rect::new(a.x, a.y, a.w, i.y - a.y)),
+        keep(Rect::new(a.x, i.y + i.h, a.w, a.y + a.h - (i.y + i.h))),
+        keep(Rect::new(a.x, i.y, i.x - a.x, i.h)),
+        keep(Rect::new(i.x + i.w, i.y, a.x + a.w - (i.x + i.w), i.h)),
+    ]
+}
+
+/// Frame-time figures for one drag or resize (see `Desktop::meter`).
+#[derive(Default)]
+struct Meter {
+    start: u64,
+    moves: u64,
+    composes: u64,
+    ticks: u64,
+    pixels: u64,
+}
+
 /// Rows composed off-screen at a time, in this cell's heap, before they
 /// are copied to the screen: the display shows only finished pixels, so
 /// a window being dragged never shows half-drawn.
@@ -309,15 +338,40 @@ fn band(r: Rect) -> Surface {
     s
 }
 
-/// Copies strip `r` from the band buffer to the screen.
-fn blit(r: Rect) {
+/// Parts of a strip already copied straight to the screen (window
+/// bodies nothing is drawn over), which `blit` leaves alone.
+#[derive(Default)]
+struct Direct {
+    r: [Rect; 8],
+    n: usize,
+}
+
+/// Copies strip `r` from the band buffer to the screen, but for the parts
+/// in `direct`.
+fn blit(r: Rect, direct: &Direct) {
     let buf = rt::cell::heap(0);
     for y in r.y..r.y + r.h {
-        let from = buf + (((y - r.y) as u32 * W + r.x as u32) * 4) as u64;
-        let to = FRAMEBUFFER + ((y as u32 * W + r.x as u32) * 4) as u64;
-        for k in 0..r.w as u64 {
-            // SAFETY: inside the band buffer and inside the screen.
-            unsafe { write_volatile((to + k * 4) as *mut u32, core::ptr::read((from + k * 4) as *const u32)) };
+        // The row's spans, left to right, between the direct parts.
+        let mut x = r.x;
+        while x < r.x + r.w {
+            let skip = direct.r[..direct.n].iter().find(|d| d.has(x, y));
+            if let Some(d) = skip {
+                x = d.x + d.w;
+                continue;
+            }
+            let end = direct.r[..direct.n]
+                .iter()
+                .filter(|d| y >= d.y && y < d.y + d.h && d.x > x)
+                .map(|d| d.x)
+                .min()
+                .unwrap_or(r.x + r.w)
+                .min(r.x + r.w);
+            let from = buf + (((y - r.y) as u32 * W + x as u32) * 4) as u64;
+            let to = FRAMEBUFFER + ((y as u32 * W + x as u32) * 4) as u64;
+            // SAFETY: a span inside the band buffer and inside the screen
+            // (plain framebuffer memory), which do not overlap.
+            unsafe { core::ptr::copy_nonoverlapping(from as *const u32, to as *mut u32, (end - x) as usize) };
+            x = end;
         }
     }
 }
@@ -427,6 +481,15 @@ impl Desktop {
 
     /// Redraws everything inside `r`, bottom to top.
     fn compose(&mut self, r: Rect) {
+        let t0 = sys::rdtsc();
+        self.compose_untimed(r);
+        let m = &mut self.meter;
+        m.composes += 1;
+        m.ticks += sys::rdtsc().wrapping_sub(t0);
+        m.pixels += r.and(SCREEN).map_or(0, |r| (r.w * r.h) as u64);
+    }
+
+    fn compose_untimed(&mut self, r: Rect) {
         self.redraws += 1;
         if !self.on {
             let plain = Rect::new(0, 0, PLAIN.0 as i32, PLAIN.1 as i32);
@@ -446,36 +509,106 @@ impl Desktop {
         }) {
             rt::println!("compositor: the app behind window {} went away", self.clients[dead].name.as_str());
             self.drop_client(dead);
-            return self.compose(r);
+            return self.compose_untimed(r);
         }
         let mut y = r.y;
         while y < r.y + r.h {
             let strip = Rect::new(r.x, y, r.w, BAND.min(r.y + r.h - y));
-            self.compose_band(strip);
-            blit(strip);
+            let direct = self.compose_band(strip);
+            blit(strip, &direct);
             y += BAND;
         }
     }
 
     /// Draws strip `r` (at most [`BAND`] rows) into the band buffer.
-    fn compose_band(&mut self, r: Rect) {
+    fn compose_band(&mut self, r: Rect) -> Direct {
+        // Only what no window frame above covers is drawn: the desktop
+        // under a window, and a window under another, are skipped.
+        let mut direct = Direct::default();
         let mut s = band(r);
-        for y in r.y..r.y + r.h {
-            s.fill(Rect::new(r.x, y, r.w, 1), desk_color(y));
+        let (spans, n) = self.uncovered(r, 0);
+        for &sp in &spans[..n] {
+            for y in sp.y..sp.y + sp.h {
+                s.fill(Rect::new(sp.x, y, sp.w, 1), desk_color(y));
+            }
         }
         let focused = self.focused();
         for zi in 0..self.nz {
             let i = self.z[zi];
             let c = self.clients[i];
-            if c.minimized || c.extent().and(r).is_none() {
+            let Some(e) = c.extent().and(r).filter(|_| !c.minimized) else { continue };
+            let (spans, n) = self.uncovered(e, zi + 1);
+            for &sp in &spans[..n] {
+                s.clip_to(sp);
+                self.draw_client(&mut s, zi, focused, r, sp, &mut direct);
+            }
+        }
+        s.clip_to(r);
+        self.draw_top(&mut s, r);
+        direct
+    }
+
+    /// The parts of `r` (up to 16 spans across it) that no frame of the
+    /// windows from `z[from]` up covers. A frame counts only where it
+    /// covers all of `r`'s rows, which a band mostly is; what is left
+    /// over is drawn, so an approximation only costs time.
+    fn uncovered(&self, r: Rect, from: usize) -> ([Rect; 16], usize) {
+        let mut out = [Rect::default(); 16];
+        out[0] = r;
+        let mut n = 1;
+        for &j in &self.z[from.min(self.nz)..self.nz] {
+            let c = &self.clients[j];
+            let f = c.frame();
+            if c.minimized || f.y > r.y || f.y + f.h < r.y + r.h {
                 continue;
             }
-            self.shadow(&mut s, c.frame());
+            let mut k = 0;
+            while k < n {
+                let sp = out[k];
+                let (a, b) = (sp.x, sp.x + sp.w);
+                let (fa, fb) = (f.x.max(a), (f.x + f.w).min(b));
+                if fa >= fb {
+                    k += 1;
+                    continue;
+                }
+                let left = Rect::new(a, r.y, fa - a, r.h);
+                let right = Rect::new(fb, r.y, b - fb, r.h);
+                match (left.w > 0, right.w > 0) {
+                    (false, false) => {
+                        out[k] = out[n - 1];
+                        n -= 1;
+                        continue;
+                    }
+                    (true, false) => out[k] = left,
+                    (false, true) => out[k] = right,
+                    (true, true) if n < out.len() => {
+                        out[k] = left;
+                        out[n] = right;
+                        n += 1;
+                    }
+                    (true, true) => {} // no room: keep the whole span
+                }
+                k += 1;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        (out, n)
+    }
+
+    /// Draws window `i` inside span `sp` of strip `r` (the surface is
+    /// clipped to `sp`).
+    fn draw_client(&self, s: &mut Surface, zi: usize, focused: Option<usize>, r: Rect, sp: Rect, direct: &mut Direct) {
+        let i = self.z[zi];
+        let c = self.clients[i];
+        {
+            self.shadow(s, c.frame());
             let f = c.frame();
             s.frame(f, BORDER);
             // Title bar, its text and buttons.
             let tb = c.title_bar();
-            if tb.and(r).is_some() {
+            if tb.and(sp).is_some() {
                 let on = Some(i) == focused;
                 s.fill(tb, if on { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
                 s.fill(Rect::new(tb.x, tb.y + tb.h - 1, tb.w, 1), 0x00d5_d9e0);
@@ -493,34 +626,58 @@ impl Desktop {
                     let x = s.text(&SANS, x, ty, " \u{2014} ", TITLE_MUTED);
                     s.text_fit(&SANS, x, ty, sub, right - x, TITLE_MUTED);
                 }
-                self.chrome_buttons(&mut s, i, on);
+                self.chrome_buttons(s, i, on);
             }
             // The client's surface; plain while it redraws at a new size.
             if c.asked.is_some() {
-                if let Some(b) = c.body().and(r) {
+                if let Some(b) = c.body().and(sp) {
                     s.fill(b, 0x00f4_f5f7);
                 }
-            } else if let Some(b) = c.body().and(r) {
+            } else if let Some(b) = c.body().and(sp) {
                 let base = SURFACES + i as u64 * REGION;
+                // Nothing drawn over it (no shadow of a window above, not
+                // the pointer): it goes straight to the screen, which
+                // then changes only from old pixels to finished ones,
+                // and it is copied once, not twice.
+                let (px, py) = self.pointer;
+                let over = Rect::new(px, py, 11, 16).and(b).is_some()
+                    || self.z[zi + 1..self.nz].iter().any(|&j| {
+                        let o = &self.clients[j];
+                        !o.minimized && o.extent().and(b).is_some()
+                    });
+                if !over && direct.n < direct.r.len() {
+                    direct.r[direct.n] = b;
+                    direct.n += 1;
+                    for y in b.y..b.y + b.h {
+                        let row = base + ((y - c.y) as u64 * c.w as u64 + (b.x - c.x) as u64) * 4;
+                        let out = FRAMEBUFFER + ((y as u32 * W + b.x as u32) * 4) as u64;
+                        // SAFETY: inside the client's surface (as below)
+                        // and inside the screen.
+                        unsafe { core::ptr::copy_nonoverlapping(row as *const u32, out as *mut u32, b.w as usize) };
+                    }
+                    return;
+                }
                 for y in b.y..b.y + b.h {
                     let row = base + ((y - c.y) as u64 * c.w as u64 + (b.x - c.x) as u64) * 4;
                     let out = rt::cell::heap(0) + ((y - r.y) as u64 * W as u64 + b.x as u64) * 4;
-                    for k in 0..b.w as u64 {
-                        // SAFETY: inside the client's surface (w * h pixels,
-                        // checked against its attached pages in `open`) and
-                        // inside the band buffer (`b` lies inside strip `r`).
-                        unsafe {
-                            let px = core::ptr::read_volatile((row + k * 4) as *const u32);
-                            write_volatile((out + k * 4) as *mut u32, px);
-                        }
-                    }
+                    // SAFETY: inside the client's surface (w * h pixels,
+                    // checked against its attached pages in `open`) and
+                    // inside the band buffer (`b` lies inside span `sp`, inside strip `r`).
+                    // The app does not run while this copies (one
+                    // processor, and the compositor has the higher
+                    // priority), so a plain copy reads a settled surface.
+                    unsafe { core::ptr::copy_nonoverlapping(row as *const u32, out as *mut u32, b.w as usize) };
                 }
             }
         }
+    }
+
+    /// The top bar and the pointer, above everything, in strip `r`.
+    fn draw_top(&self, s: &mut Surface, r: Rect) {
         // The top bar, always above the windows.
         let bar = Rect::new(0, 0, W as i32, BAR_H);
         if bar.and(r).is_some() {
-            self.draw_bar(&mut s);
+            self.draw_bar(s);
         }
         // The pointer, on top.
         let (px, py) = self.pointer;
@@ -545,10 +702,12 @@ impl Desktop {
         let Some(area) = outer.and(s.clip) else { return };
         for y in area.y..area.y + area.h {
             let dy = (sh.y - y).max(y - (sh.y + sh.h - 1)).max(0);
-            for x in area.x..area.x + area.w {
-                if f.has(x, y) {
-                    continue;
-                }
+            // Rows the frame crosses: only the parts left and right of it.
+            let (a, b) = (area.x, area.x + area.w);
+            let crosses = y >= f.y && y < f.y + f.h;
+            let left = if crosses { a..f.x.clamp(a, b) } else { a..b };
+            let right = if crosses { (f.x + f.w).clamp(a, b)..b } else { b..b };
+            for x in left.chain(right) {
                 let dx = (sh.x - x).max(x - (sh.x + sh.w - 1)).max(0);
                 let d = dx.max(dy) + dx.min(dy) / 2;
                 if d < SHADOW {
@@ -825,6 +984,20 @@ impl Desktop {
     fn click(&mut self, down: bool, button: u64) {
         let (x, y) = self.pointer;
         if !down {
+            if self.drag.is_some() || self.sizing.is_some() {
+                let m = core::mem::take(&mut self.meter);
+                let us = |t: u64| t * 1000 / self.khz;
+                let total = sys::rdtsc().wrapping_sub(m.start);
+                rt::println!(
+                    "compositor: {}: {} pointer moves, {} composes in {} ms, {} us per pointer move composing, {} kpixels per move",
+                    if self.drag.is_some() { "drag" } else { "resize" },
+                    m.moves,
+                    m.composes,
+                    us(total) / 1000,
+                    us(m.ticks) / m.moves.max(1),
+                    m.pixels / m.moves.max(1) / 1000
+                );
+            }
             self.drag = None;
             self.sizing = None;
             if let Some(i) = self.pressed.take() {
@@ -878,7 +1051,23 @@ impl Desktop {
         }
     }
 
+    /// Moves the pointer to the position reported since the last SYN.
+    fn flush_pointer(&mut self) {
+        if let (None, None) = self.moved {
+            return;
+        }
+        let (x, y) = (self.moved.0.unwrap_or(self.pointer.0), self.moved.1.unwrap_or(self.pointer.1));
+        self.moved = (None, None);
+        self.pointer_to(x, y);
+    }
+
     fn pointer_to(&mut self, x: i32, y: i32) {
+        if self.drag.is_some() || self.sizing.is_some() {
+            if self.meter.moves == 0 {
+                self.meter = Meter { start: sys::rdtsc(), ..Meter::default() };
+            }
+            self.meter.moves += 1;
+        }
         let old = Rect::new(self.pointer.0, self.pointer.1, 11, 16);
         self.pointer = (x.clamp(0, W as i32 - 1), y.clamp(0, H as i32 - 1));
         let (x, y) = self.pointer;
@@ -896,7 +1085,15 @@ impl Desktop {
             c.x = (x - dx).clamp(-c.w + 60, W as i32 - 60);
             c.y = (y - dy).clamp(BAR_H + TITLE_H, H as i32 - 20);
             let after = self.clients[i].extent();
-            self.compose(before.union(after).union(old));
+            // The window at its new place, and what it uncovered: not the
+            // box around both, which for a small move is twice the window.
+            self.compose(after);
+            for r in minus(before, after).into_iter().flatten() {
+                self.compose(r);
+            }
+            if after.and(old) != Some(old) {
+                self.compose(old);
+            }
             return;
         }
         self.compose(old);
@@ -959,6 +1156,7 @@ impl Compositor for Desktop {
     }
 
     fn input(&mut self, kind: u64, code: u64, value: u64) -> Result<u64, u64> {
+        const EV_SYN: u64 = 0;
         const EV_KEY: u64 = 1;
         const EV_REL: u64 = 2;
         const EV_ABS: u64 = 3;
@@ -997,6 +1195,11 @@ impl Compositor for Desktop {
             56 | 100 => event::ALT,
             _ => 0,
         };
+        // A position takes effect at the end of its report (SYN), so one
+        // move is one frame, not one for x and another for y.
+        if kind == EV_KEY || kind == EV_SYN {
+            self.flush_pointer();
+        }
         match (kind, code) {
             (EV_KEY, BTN_LEFT) => self.click(value != 0, 0),
             (EV_KEY, BTN_RIGHT) => self.click(value != 0, 1),
@@ -1021,14 +1224,8 @@ impl Compositor for Desktop {
                 }
             }
             (EV_REL, REL_WHEEL) => wheel(self, -(value as u32 as i32)),
-            (EV_ABS, 0) => {
-                let x = (value * u64::from(W) / 0x8000) as i32;
-                self.pointer_to(x, self.pointer.1);
-            }
-            (EV_ABS, 1) => {
-                let y = (value * u64::from(H) / 0x8000) as i32;
-                self.pointer_to(self.pointer.0, y);
-            }
+            (EV_ABS, 0) => self.moved.0 = Some((value.min(0x7fff) * u64::from(W) / 0x8000) as i32),
+            (EV_ABS, 1) => self.moved.1 = Some((value.min(0x7fff) * u64::from(H) / 0x8000) as i32),
             _ => {}
         }
         Ok(0)
@@ -1304,6 +1501,8 @@ fn main() -> ! {
         told_focus: None,
         mods: 0,
         redraws: 0,
+        meter: Meter::default(),
+        moved: (None, None),
         events: 0,
         told: 0,
         khz: sys::tsc_khz().max(1),

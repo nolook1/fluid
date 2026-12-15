@@ -55,7 +55,12 @@ fn main() -> ExitCode {
     let release = args.iter().any(|a| a == "--release");
     let result = match args.first().map(String::as_str) {
         Some("build") => build(&Build::new(release, &[])).map(|_| ()),
-        Some("run") => run(release, args.iter().any(|a| a == "--window")),
+        Some("run") => {
+            // The desktop is for using: it runs optimised unless asked
+            // (`--debug`); a debug build draws about twice as slowly.
+            let window = args.iter().any(|a| a == "--window");
+            run(release || window && !args.iter().any(|a| a == "--debug"), window)
+        }
         Some("gdb") => gdb(release, args.iter().any(|a| a == "--check")),
         Some("test") => test(),
         Some("cells") => cells_test(),
@@ -921,6 +926,11 @@ fn desktop_test() -> Result {
         "@point 980 48",
         "@click",
         "@wait compositor: Notes is now 708x499",
+        // Drag it by its title bar, 48 moves out and back to where it
+        // was, as fast as QMP sends them: the compositor logs its frame
+        // times.
+        "@drag 300 135",
+        "@wait compositor: drag:",
         // Save it (Ctrl+S): the picker, drawn by the documents service,
         // suggests a name; Enter takes it. Notes gets that one file.
         "@hmp sendkey ctrl-s",
@@ -984,8 +994,29 @@ fn desktop_test() -> Result {
         "wakeups",
         "halt",
     ]);
+    // `@drag X Y`: press at (X, Y), move 24 steps of 10 pixels right and
+    // down, 24 back, and let go.
+    let script: Vec<String> = script
+        .into_iter()
+        .flat_map(|l| match l.strip_prefix("@drag ") {
+            Some(xy) => {
+                let mut v = xy.split(' ').map(|n| n.parse::<i32>().unwrap_or(0));
+                let (x, y) = (v.next().unwrap_or(0), v.next().unwrap_or(0));
+                let mut out = vec![format!("@point {x} {y}"), "@press".to_string()];
+                for k in (1..=24).chain((0..24).rev()) {
+                    out.push(format!("@point {} {}", x + 10 * k, y + 6 * k));
+                }
+                out.push("@release".to_string());
+                out
+            }
+            None => vec![l],
+        })
+        .collect();
     let script: Vec<&str> = script.iter().map(String::as_str).collect();
     let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if let Some(l) = out.lines().find(|l| l.contains("compositor: drag:")) {
+        println!("xtask: desktop test: {}", l.trim_start_matches(['|', ' ']));
+    }
     if code != QEMU_SUCCESS {
         return Err(format!("desktop test: exited with status {code}"));
     }

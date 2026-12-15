@@ -776,3 +776,20 @@ at any time; there is no page flip).
 `cargo xtask desktop` drags Notes' corner from 560x380 to 708x499,
 maximises it (1022x704), takes a screenshot, and puts it back.
 
+### Drawing cost
+
+A tablet report (x, y, SYN) moves the pointer once: the compositor acts
+on the SYN, not on each coordinate, and the input driver sends only the
+last position of each batch it takes from the device, so a pointer
+moved faster than the screen redraws skips positions instead of falling
+behind. A dragged window recomposes its new place and the strips it
+uncovered, not the box around both. In each band, only what no window
+frame above covers is drawn, and a window body nothing is drawn over
+(no shadow above it, not the pointer) is copied straight from the app's
+surface to the screen, once. Fills and copies are plain (not volatile)
+row operations.
+
+Measured by `cargo xtask desktop` (QEMU TCG, release build), dragging a
+708x499 Notes window 48 steps: 10.4 ms of composing per pointer move
+before (two frames per move), 2.4 ms after. `cargo xtask run --window`
+now builds optimised; a debug build composes about 1.8 times slower.
