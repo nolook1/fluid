@@ -1104,6 +1104,7 @@ fn cells_test() -> Result {
         "fb",
         "kvtest 150",
         "bench 10000",
+        "bench fs",
         "energy 10000",
         "energy 1",
         "trace cat readme.txt",
@@ -1137,6 +1138,11 @@ fn cells_test() -> Result {
             eprintln!("xtask: cells test: energy budgets: {big} | {small}")
         }
         _ => return Err(format!("cells test: energy budgets not accounted as expected: {spent:?}")),
+    }
+    // What frame handover could save on the file path (Phase 10).
+    match out.lines().find(|l| l.starts_with("bench fs: ") && l.contains(" cycles per read")) {
+        Some(l) => eprintln!("xtask: cells test: {} (QEMU TCG)", &l[10..]),
+        None => return Err("cells test: no `bench fs` result".into()),
     }
     let (native, local) = pinger(&out)?;
     eprintln!(

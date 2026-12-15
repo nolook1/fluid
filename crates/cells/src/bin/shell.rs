@@ -332,6 +332,45 @@ impl Shell {
         self.out(b"bench check: 6 values; the compiled bit counting agrees with the loops\n");
     }
 
+    /// What frame handover could save on the file path: cycles per read
+    /// of one block's worth through fs and the block driver, against the
+    /// one copy of it that fs makes (from the block driver's frame into
+    /// the client's).
+    fn bench_fs(&mut self) {
+        const ROUNDS: u64 = 200;
+        let len = FS_MAX_DATA;
+        let nl = self.name(b"bench.tmp");
+        self.fs_buf.bytes()[FS_DATA as usize..].fill(0x5a);
+        if self.fs.write(nl, len).is_err() {
+            return self.out(b"bench fs: could not write the file\n");
+        }
+        let t0 = rt::sys::rdtsc();
+        for _ in 0..ROUNDS {
+            if self.fs.read(nl) != Ok(len) {
+                return self.out(b"bench fs: a read failed\n");
+            }
+        }
+        let read = (rt::sys::rdtsc() - t0) / ROUNDS;
+        let mut copy = [0u8; 4096];
+        let t0 = rt::sys::rdtsc();
+        for _ in 0..ROUNDS {
+            let from = core::hint::black_box(&self.fs_buf.bytes()[FS_DATA as usize..]);
+            copy[..from.len()].copy_from_slice(from);
+            core::hint::black_box(&mut copy);
+        }
+        let copied = (rt::sys::rdtsc() - t0) / ROUNDS;
+        let _ = self.fs.remove(nl);
+        self.out(b"bench fs: ");
+        self.number(read);
+        self.out(b" cycles per read of 3840 bytes through fs and the block driver; the copy fs makes takes ");
+        self.number(copied);
+        self.out(b" (");
+        self.number(copied * 1000 / read.max(1) / 10);
+        self.out(b".");
+        self.number(copied * 1000 / read.max(1) % 10);
+        self.out(b"%)\n");
+    }
+
     fn bench(&mut self, n: u64) {
         let mut b = BenchClient::new(USES + 5);
         match (b.remote(n), b.local(n)) {
@@ -447,7 +486,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS], stress N, kvtest N, bench N|check|crash|crash-ping|outbox, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS], stress N, kvtest N, bench N|check|crash|crash-ping|outbox|fs, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -587,6 +626,7 @@ impl Shell {
                 });
             }
             b"bench" if rest == b"check" => self.check(),
+            b"bench" if rest == b"fs" => self.bench_fs(),
             b"bench" if rest == b"outbox" => {
                 // Each request bumps ping's counter, then crashes the
                 // pinger; the replay must not bump it again.
