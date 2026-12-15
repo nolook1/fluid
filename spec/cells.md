@@ -696,3 +696,40 @@ the first's, which then fails. The handles live in the documents cell's
 memory, so its restart forgets them (apps see `NOT_FOUND` and pick
 again). Init's capability table grew from 128 to 256 pages (1 MiB) for
 the slots of the larger app windows.
+
+## 13. The terminal and ush (stage D4)
+
+`terminal` is an app (`app=yes`) whose window runs `ush`, the user
+shell. `ush` is not the system shell: `shell` sits on the serial console
+and can reach every service, while `ush` runs inside the terminal cell
+and has exactly the terminal's declared authority:
+
+| Manifest | What it lets `ush` do |
+| --- | --- |
+| `documents=yes` | list, read, write, rename and remove the user's documents, through the documents service (§12) |
+| `sysinfo=yes` | `mem`: memory in use and cells running (`MEMINFO`) |
+
+It cannot reach the disk outside `home/`, devices, other cells, the
+network or the launcher, and it cannot start anything: the supervisor
+refuses an app manifest that asks for more (§11). There is no ambient
+authority to inherit, so there is no `sudo`.
+
+Commands: `help`, `ls`, `cd`, `pwd`, `cat`, `echo`, `mkdir`, `rm`,
+`mv`, `mem`, `uptime`, `history`, `clear`, `exit`. `cmd > doc` writes a
+command's output to a document (staged and committed whole), and
+`cmd >> doc` adds it at the end. Paths are relative to the current
+folder; `/` is the top of the documents and `..` goes up. Up and Down
+recall history, Page Up and Page Down and the wheel scroll back through
+256 lines, Ctrl+L clears and Ctrl+C drops the line.
+
+**Why in-process.** Commands run inside the terminal cell, so a crash in
+a command costs the terminal's window, and kernel undo restarts the
+cell; nothing else is affected. Running each command as its own cell
+(the Unix model, with capabilities passed explicitly, as in Fuchsia's
+component namespaces) needs the supervisor to start several instances of
+one cell and a byte-stream interface between them. That is deferred:
+none of today's commands needs more authority than the terminal has.
+
+`cargo xtask desktop` types `ls`, `echo hi from ush > Work/hi.txt`,
+`cat Work/hi.txt`, `mem` and `cat nope` into the terminal, checks each
+output, and checks `home/Work/hi.txt` on the disk image from the host.

@@ -763,12 +763,35 @@ fn undo_test() -> Result {
 /// Boots, starts the desktop, opens both apps from the launcher with the
 /// virtio tablet, types into Notes with the virtio keyboard, and reads
 /// the RAM in use and the idle wakeups.
+/// QEMU monitor key presses that type `text` (US layout; letters, digits,
+/// space and `> . / - _`).
+fn sendkeys(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| {
+            let key = match c {
+                'a'..='z' | '0'..='9' => c.to_string(),
+                'A'..='Z' => format!("shift-{}", c.to_ascii_lowercase()),
+                ' ' => "spc".into(),
+                '>' => "shift-dot".into(),
+                '.' => "dot".into(),
+                '/' => "slash".into(),
+                '-' => "minus".into(),
+                '_' => "shift-minus".into(),
+                _ => panic!("sendkeys: no key for {c:?}"),
+            };
+            format!("@hmp sendkey {key}")
+        })
+        .collect()
+}
+
 fn desktop_test() -> Result {
     eprintln!("xtask: desktop test: compositor, virtio keyboard and tablet, two apps started on demand");
     let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
     let image = root().join("target").join("desktop-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
-    let script = [
+    let mut script: Vec<String> = Vec::new();
+    let mut add = |lines: &[&str]| script.extend(lines.iter().map(|l| l.to_string()));
+    add(&[
         "desktop",
         "@wait compositor: desktop started",
         // Input, then load that makes the policy want to move the
@@ -894,9 +917,25 @@ fn desktop_test() -> Result {
         "@hmp sendkey ret",
         "@wait files: made folder",
         "@sleep 500",
+        // The terminal: ush lists the documents, writes one with `>`,
+        // reads it back, shows memory, and reports a missing document.
+        "@point 321 16",
+        "@click",
+        "@wait terminal: window open",
+        "@sleep 300",
+    ]);
+    for cmd in ["ls", "echo hi from ush > Work/hi.txt", "cat Work/hi.txt", "mem", "cat nope"] {
+        script.extend(sendkeys(cmd));
+        script.push("@hmp sendkey ret".into());
+        script.push(format!("@wait terminal: $ {cmd}"));
+        script.push("@sleep 300".into());
+    }
+    script.push("@shot desktop-terminal".into());
+    let mut add = |lines: &[&str]| script.extend(lines.iter().map(|l| l.to_string()));
+    add(&[
         // The hostile test app: every attempt is refused, and its window
         // says whose it is. Crashing it costs its window, nothing else.
-        "@point 319 16",
+        "@point 406 16",
         "@click",
         "@wait intruder: key injection",
         "@sleep 300",
@@ -911,7 +950,8 @@ fn desktop_test() -> Result {
         "@sleep 10000",
         "wakeups",
         "halt",
-    ];
+    ]);
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
     let (code, out) = shell_session(&esp, &image, &script, None, false)?;
     if code != QEMU_SUCCESS {
         return Err(format!("desktop test: exited with status {code}"));
@@ -922,6 +962,9 @@ fn desktop_test() -> Result {
         on_disk.iter().find(|(n, _)| n == "home/note.txt").ok_or("desktop test: home/note.txt not on the disk")?;
     if !saved.1.starts_with(b"Hello again\nWrapped text") {
         return Err(format!("desktop test: home/note.txt holds {:?}", String::from_utf8_lossy(&saved.1)));
+    }
+    if !on_disk.iter().any(|(n, d)| n == "home/Work/hi.txt" && d == b"hi from ush\n") {
+        return Err("desktop test: ush did not write home/Work/hi.txt".into());
     }
     if !on_disk.iter().any(|(n, _)| n == "home/Work/") {
         return Err("desktop test: the folder home/Work/ is not on the disk".into());
@@ -945,6 +988,10 @@ fn desktop_test() -> Result {
         "notes: saved note.txt",
         "files: window open, 1 items",
         "files: made folder Work/",
+        "terminal: Work/",
+        "terminal: hi from ush",
+        "terminal: memory: ",
+        "terminal: ush: cat: nope: no such document",
         "compositor: refused input from Intruder, which is not a driver",
         "compositor: window of Intruder titled \"Notes\" opened",
         "supervisor: deferred moving kv",

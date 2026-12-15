@@ -133,6 +133,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "terminal"
+path = "src/bin/terminal.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "intruder"
 path = "src/bin/intruder.rs"
 test = false
