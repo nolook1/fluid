@@ -918,13 +918,22 @@ fn desktop_test() -> Result {
         "@wait files: made folder",
         "@sleep 500",
         // The terminal: ush lists the documents, writes one with `>`,
+        // appends it to itself with `>>`, moves it onto itself (a no-op),
         // reads it back, shows memory, and reports a missing document.
         "@point 321 16",
         "@click",
         "@wait terminal: window open",
         "@sleep 300",
     ]);
-    for cmd in ["ls", "echo hi from ush > Work/hi.txt", "cat Work/hi.txt", "mem", "cat nope"] {
+    for cmd in [
+        "ls",
+        "echo hi from ush > Work/hi.txt",
+        "cat Work/hi.txt >> Work/hi.txt",
+        "mv Work/hi.txt Work",
+        "cat Work/hi.txt",
+        "mem",
+        "cat nope",
+    ] {
         script.extend(sendkeys(cmd));
         script.push("@hmp sendkey ret".into());
         script.push(format!("@wait terminal: $ {cmd}"));
@@ -963,7 +972,7 @@ fn desktop_test() -> Result {
     if !saved.1.starts_with(b"Hello again\nWrapped text") {
         return Err(format!("desktop test: home/note.txt holds {:?}", String::from_utf8_lossy(&saved.1)));
     }
-    if !on_disk.iter().any(|(n, d)| n == "home/Work/hi.txt" && d == b"hi from ush\n") {
+    if !on_disk.iter().any(|(n, d)| n == "home/Work/hi.txt" && d == b"hi from ush\nhi from ush\n") {
         return Err("desktop test: ush did not write home/Work/hi.txt".into());
     }
     if !on_disk.iter().any(|(n, _)| n == "home/Work/") {
