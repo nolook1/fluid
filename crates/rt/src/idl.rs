@@ -460,6 +460,10 @@ fn serve_irreversible(m: &Msg, dispatch: &mut impl FnMut(&Msg) -> Result<u64, u6
     outbox::begin(m.badge, rid);
     let r = dispatch(m);
     match r {
+        // The server lost the client's frame (it restarted between
+        // requests) and did nothing: the client attaches it again and
+        // retries with the same id, which must run, not get this answer.
+        Err(err::NOT_ATTACHED) => outbox::abandon(),
         Ok(v) => outbox::end(true, v),
         Err(e) => outbox::end(false, e),
     }

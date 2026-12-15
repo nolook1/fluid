@@ -87,27 +87,32 @@ impl Console for Uart {
         let s = self.shared.as_ref().ok_or(err::NOT_ATTACHED)?.0;
         let buf = Shared(s).bytes();
         let max = max.min(4096) as usize;
-        let mut n = 0;
-        loop {
-            match self.get() {
-                b'\r' | b'\n' => {
-                    put_all(b"\n");
-                    return Ok(n as u64);
-                }
-                0x08 | 0x7f => {
-                    if n > 0 {
-                        n -= 1;
-                        put_all(b"\x08 \x08");
+        // The keys a crashed attempt read are gone: a replay must not wait
+        // for another line as if nothing had been typed, so it answers
+        // `UNCERTAIN` (the shell prompts again).
+        rt::outbox::device(rt::outbox::Repeat::Never, || {
+            let mut n = 0;
+            loop {
+                match self.get() {
+                    b'\r' | b'\n' => {
+                        put_all(b"\n");
+                        return Ok(n as u64);
                     }
+                    0x08 | 0x7f => {
+                        if n > 0 {
+                            n -= 1;
+                            put_all(b"\x08 \x08");
+                        }
+                    }
+                    b @ 0x20..0x7f if n < max => {
+                        buf[n] = b;
+                        n += 1;
+                        put(b);
+                    }
+                    _ => {}
                 }
-                b @ 0x20..0x7f if n < max => {
-                    buf[n] = b;
-                    n += 1;
-                    put(b);
-                }
-                _ => {}
             }
-        }
+        })
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {

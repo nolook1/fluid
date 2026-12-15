@@ -160,6 +160,13 @@ pub(crate) fn end(ok: bool, value: u64) {
     REPLAYING.store(0, Relaxed);
 }
 
+/// The request was refused before it did anything (`NOT_ATTACHED`):
+/// nothing is recorded, so a retry with the same id runs it.
+pub(crate) fn abandon() {
+    RID.store(0, Relaxed);
+    REPLAYING.store(0, Relaxed);
+}
+
 /// Whether the request being served ran before and crashed (for tests).
 pub fn replaying() -> bool {
     REPLAYING.load(Relaxed) != 0
