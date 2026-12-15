@@ -66,6 +66,8 @@ struct Driver {
     stream: u32,
     /// DMA address of a client's attached frame.
     shared: Option<u64>,
+    /// Frames attached so far (each at its own I/O address).
+    attached: u64,
 }
 
 fn wr32(at: u64, v: u32) {
@@ -202,8 +204,12 @@ impl Audio for Driver {
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {
-        // The device reads the frame; this cell never maps it.
-        self.shared = Some(cell::dma_address(slot, virtio::IOVA_ATTACHED).map_err(|e| e as u64)?);
+        // The device reads the frame; this cell never maps it. Each
+        // attachment gets its own I/O address, as in the block driver, so
+        // a client can replace its frame.
+        let iova = virtio::IOVA_ATTACHED + self.attached * 4096;
+        self.shared = Some(cell::dma_address(slot, iova).map_err(|e| e as u64)?);
+        self.attached += 1;
         Ok(0)
     }
 }
@@ -218,7 +224,17 @@ fn start() -> Result<Driver, &'static str> {
         *d = virtio::dma_heap(FIRST_SAMPLES + k as u64)?;
     }
     dev.ready();
-    let mut drv = Driver { dev, control, tx, page: heap(CONTROL_PAGE), page_dma, samples_dma, stream: 0, shared: None };
+    let mut drv = Driver {
+        dev,
+        control,
+        tx,
+        page: heap(CONTROL_PAGE),
+        page_dma,
+        samples_dma,
+        stream: 0,
+        shared: None,
+        attached: 0,
+    };
     // The first output stream that takes 16-bit stereo at 48 kHz.
     let streams = virtio::read_config::<u32>(&drv.dev, 4).min(16);
     let size = 4 + PCM_INFO_SIZE as u32 * streams;
@@ -230,8 +246,13 @@ fn start() -> Result<Driver, &'static str> {
         // SAFETY: inside the control page, written by the device.
         let (formats, rates, dir, cmin, cmax) = unsafe {
             (
-                read_volatile(info(s, 8) as *const u64),
-                read_volatile(info(s, 16) as *const u64),
+                // Each bitmap as two 32-bit halves: the response starts
+                // after a 4-byte header, so the u64 fields are not
+                // 8-byte aligned.
+                u64::from(read_volatile(info(s, 8) as *const u32))
+                    | u64::from(read_volatile(info(s, 12) as *const u32)) << 32,
+                u64::from(read_volatile(info(s, 16) as *const u32))
+                    | u64::from(read_volatile(info(s, 20) as *const u32)) << 32,
                 read_volatile(info(s, 24) as *const u8),
                 read_volatile(info(s, 25) as *const u8),
                 read_volatile(info(s, 26) as *const u8),
