@@ -6,7 +6,7 @@
 //! placeholders are embedded and the supervisor has nothing to start.
 use std::{env, fs, path::PathBuf};
 
-const CELLS: [&str; 24] = [
+const CELLS: [&str; 23] = [
     "console",
     "virtio-blk",
     "virtio-net",
@@ -25,13 +25,14 @@ const CELLS: [&str; 24] = [
     "virtio-keyboard",
     "virtio-tablet",
     "notes",
-    "monitor",
     "audio",
     "documents",
     "files",
     "terminal",
     "intruder",
 ];
+/// App cells built with std and egui (`crates/apps`, `FLUID_APPS_DIR`).
+const APPS: [&str; 1] = ["monitor"];
 /// Cells also built to IR (`FLUID_IR_DIR`), for the sandbox rung.
 const IR_CELLS: [&str; 7] = ["console", "kv", "ping", "pinger", "shell", "ramdisk", "store"];
 
@@ -59,6 +60,36 @@ fn main() {
         let var = name.to_uppercase().replace('-', "_");
         println!("cargo:rustc-env=FLUID_CELL_{var}={}", path.display());
     }
+    println!("cargo:rerun-if-env-changed=FLUID_APPS_DIR");
+    let apps = env::var("FLUID_APPS_DIR").ok().map(PathBuf::from);
+    for name in APPS {
+        let path = match &apps {
+            Some(d) => {
+                let p = d.join(name);
+                println!("cargo:rerun-if-changed={}", p.display());
+                p
+            }
+            None => {
+                let p = out.join(format!("{name}.empty"));
+                fs::write(&p, []).unwrap();
+                p
+            }
+        };
+        let var = name.to_uppercase().replace('-', "_");
+        println!("cargo:rustc-env=FLUID_CELL_{var}={}", path.display());
+    }
+    // The system's fonts, laid out as `rt::fonts` says: each file from a
+    // page of its own. The supervisor maps these pages into `fonts=yes`
+    // cells.
+    let fonts = PathBuf::from(&dir).join("../../assets/fonts");
+    let mut blob = Vec::new();
+    for f in ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSansMono.ttf"] {
+        let p = fonts.join(f);
+        println!("cargo:rerun-if-changed={}", p.display());
+        blob.extend(fs::read(&p).unwrap());
+        blob.resize(blob.len().div_ceil(4096) * 4096, 0);
+    }
+    fs::write(out.join("system-fonts.bin"), blob).unwrap();
     // The IR builds, and which cells the supervisor places in the sandbox
     // (comma-separated names; empty: none).
     println!("cargo:rerun-if-env-changed=FLUID_IR_DIR");

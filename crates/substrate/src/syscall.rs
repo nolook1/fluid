@@ -298,6 +298,8 @@ fn thread_configure(t: u64, thread: u64, space: u64, cspace: u64, fault_ep: u64,
     };
     // SAFETY: `t` is the live, current thread.
     let own_prio = unsafe { object::get::<Tcb>(t).prio } as u64;
+    let fpu = prio & substrate_core::abi::THREAD_FPU != 0;
+    let prio = prio & 0xff;
     if prio > own_prio {
         return Err(Error::InsufficientRights);
     }
@@ -308,7 +310,7 @@ fn thread_configure(t: u64, thread: u64, space: u64, cspace: u64, fault_ep: u64,
     if !already_bound && a.untrusted_exec > 0 && a.bound_threads >= 1 {
         return Err(Error::WouldViolateIsolation);
     }
-    sched::configure(th.object, object::obj_ref(sp.object), object::obj_ref(cs.object), fep, fbadge, prio as u8);
+    sched::configure(th.object, object::obj_ref(sp.object), object::obj_ref(cs.object), fep, fbadge, prio as u8, fpu);
     Ok(())
 }
 
@@ -330,6 +332,7 @@ fn thread_start(t: u64, thread: u64, rip: u64, rsp: u64, arg: u64) -> Result<(),
         tcb.pkru = 0;
         tcb.is_fault = false;
     }
+    sched::fpu_reset(th.object);
     r.rip = rip;
     r.rsp = rsp;
     r.rdi = arg;

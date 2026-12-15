@@ -217,6 +217,10 @@ pub struct Tcb {
     /// message delivered later lands in the window too.
     pub window: (u64, u64, u64),
     pub windowed: u64,
+    /// May use the x87/SSE registers (`abi::THREAD_FPU`, 0.2.0), and
+    /// their saved values while it does not run (see `sched::fpu_switch`).
+    pub fpu: bool,
+    pub fpu_state: crate::arch::FpuState,
 }
 
 /// Slot reference of a thread's embedded IPC-buffer slot.

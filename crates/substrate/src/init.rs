@@ -120,7 +120,7 @@ pub fn create() {
     slot += 1;
 
     let none = object::ObjRef::NONE;
-    sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY);
+    sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY, false);
     // SAFETY: freshly created thread, not yet visible to anything else.
     let tcb = unsafe { object::get::<object::Tcb>(thread.object) };
     tcb.prio = INIT_PRIORITY;

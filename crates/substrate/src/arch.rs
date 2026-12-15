@@ -131,6 +131,69 @@ pub fn enable_pku() -> bool {
     on
 }
 
+/// The x87/SSE register file of one thread, as `fxsave` writes it.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct FpuState(pub [u8; 512]);
+
+impl FpuState {
+    /// The state after `fninit` with SSE exceptions masked: control word
+    /// 0x37f, MXCSR 0x1f80, every register zero.
+    pub const CLEAN: FpuState = {
+        let mut b = [0u8; 512];
+        b[0] = 0x7f;
+        b[1] = 0x03;
+        b[24] = 0x80;
+        b[25] = 0x1f;
+        FpuState(b)
+    };
+}
+
+/// Lets user mode use the x87 and SSE units (CR0.MP and NE, CR4.OSFXSR
+/// and OSXMMEXCPT, CR0.EM clear), with CR0.TS set: a thread not allowed
+/// to use them faults (#NM) on its first such instruction. The substrate
+/// itself is built without them and never touches the registers except
+/// to switch them (`sched`).
+pub fn enable_fpu() {
+    // SAFETY: SSE2 is architectural on x86-64; the substrate uses no
+    // floating point, and TS makes any user use trap until a thread with
+    // its own saved state runs.
+    unsafe {
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 = (cr0 & !(1 << 2)) | 1 << 1 | 1 << 3 | 1 << 5;
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        write_cr4(read_cr4() | 1 << 9 | 1 << 10);
+    }
+}
+
+/// Clears CR0.TS: user mode may use the x87/SSE registers.
+pub fn fpu_allow() {
+    // SAFETY: clts only changes whether FPU instructions trap.
+    unsafe { core::arch::asm!("clts", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Sets CR0.TS: the next x87/SSE instruction in user mode traps (#NM).
+pub fn fpu_forbid() {
+    // SAFETY: only sets TS; the registers stay as they are.
+    unsafe {
+        core::arch::asm!("mov {t}, cr0", "or {t}, 8", "mov cr0, {t}", t = out(reg) _, options(nostack, preserves_flags))
+    };
+}
+
+/// Saves the registers into `to` and loads them from `from`. TS must be
+/// clear.
+pub fn fpu_swap(to: Option<&mut FpuState>, from: &FpuState) {
+    // SAFETY: both areas are 512 bytes and 16-aligned (the type says so);
+    // TS is clear, so neither instruction traps.
+    unsafe {
+        if let Some(to) = to {
+            core::arch::asm!("fxsave64 [{}]", in(reg) to.0.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+        core::arch::asm!("fxrstor64 [{}]", in(reg) from.0.as_ptr(), options(nostack, preserves_flags));
+    }
+}
+
 pub fn pku() -> bool {
     PKU.load(core::sync::atomic::Ordering::Relaxed)
 }

@@ -144,11 +144,6 @@ path = "src/bin/intruder.rs"
 test = false
 bench = false
 
-[[bin]]
-name = "monitor"
-path = "src/bin/monitor.rs"
-test = false
-bench = false
 
 [lib]
 test = false

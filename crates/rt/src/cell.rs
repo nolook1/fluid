@@ -62,6 +62,12 @@ pub fn grow(pages: u64) -> bool {
     crate::sys::call(SUPERVISOR, GROW, [pages, 0, 0, 0]).is_ok_and(|m| m.words[0] == 0)
 }
 
+/// Asks for the arena (`arena=` in the manifest) to reach `pages` pages,
+/// mapped from [`ARENA_BASE`] (a [`GROW`] with `words[1]` = 1).
+pub fn grow_arena(pages: u64) -> bool {
+    crate::sys::call(SUPERVISOR, GROW, [pages, 1, 0, 0]).is_ok_and(|m| m.words[0] == 0)
+}
+
 /// Ends this cell: asks the supervisor to stop it, which never returns.
 pub fn exit() -> ! {
     let _ = crate::sys::call(SUPERVISOR, EXIT, [0; 4]);
@@ -147,6 +153,9 @@ pub const ATTACH_BASE: u64 = 0x0000_2000_0000_0000;
 /// space with `attach`, so it trusts the pager as an L4 task trusts its
 /// pager.
 pub const PAGED_BASE: u64 = 0x0000_4000_0000_0000;
+/// Where the arena (`arena=`) is mapped: memory a `std` app cell's
+/// allocator grows into ([`grow_arena`]).
+pub const ARENA_BASE: u64 = 0x0000_5000_0000_0000;
 /// A read-only copy of the PCI device's configuration space (`pci=`).
 pub const PCI_CONFIG: u64 = 0x0000_3000_0000_0000;
 /// Memory BAR `n` of the device is mapped (uncached) at

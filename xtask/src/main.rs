@@ -76,6 +76,7 @@ fn main() -> ExitCode {
         Some("bugreport") => bugreport_test(),
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
+        Some("apps") => apps_test(),
         Some("restart") => restart_test(),
         Some("audio") => audio_test(),
         Some("recovery") => recovery_test(),
@@ -196,6 +197,7 @@ fn build(b: &Build) -> Result<PathBuf> {
     let user_dir = b.target_dir.join("user");
     let user_out = user_dir.join(KERNEL_TARGET).join(b.profile());
     let ir_out = build_ir(b)?;
+    let apps_out = build_apps(b)?;
     let compiler = compiler_digest(b)?;
     for pkg in ["cells", "init"] {
         let mut cmd = cargo();
@@ -205,6 +207,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .arg(&user_dir)
             .env("FLUID_CELLS_DIR", &user_out)
             .env("FLUID_IR_DIR", &ir_out)
+            .env("FLUID_APPS_DIR", &apps_out)
             .env("FLUID_SANDBOX", b.sandbox)
             .env("FLUID_FUSE", b.fuse)
             .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
@@ -257,6 +260,89 @@ fn build(b: &Build) -> Result<PathBuf> {
     copy(&b.loader_efi(), &boot.join("BOOTX64.EFI"))?;
     copy(&b.kernel_elf(), &fluid.join("substrate.elf"))?;
     Ok(esp)
+}
+
+/// The JSON target of app cells built with std (`std-fluid/`).
+const APP_TARGET: &str = "fluid-app";
+
+/// fluid's std: the pinned toolchain's library sources with
+/// `std-fluid/std.patch` applied (the platform layer for app cells),
+/// under `target/std-fluid/<hash>/library`. Prepared once per patch and
+/// toolchain.
+fn std_sources(b: &Build) -> Result<PathBuf> {
+    let sysroot = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .current_dir(&b.workspace)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("rustc --print sysroot: {e}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
+    let src = sysroot.join("lib/rustlib/src/rust/library");
+    if !src.join("std").exists() {
+        return Err(format!("{} missing: the toolchain needs its rust-src component", src.display()));
+    }
+    let patch_file = b.workspace.join("std-fluid/std.patch");
+    let patch = read(&patch_file)?;
+    let mut key = patch.clone();
+    key.extend_from_slice(cargo_rustc_version(&b.workspace)?.as_bytes());
+    let dir = b.target_dir.join("std-fluid").join(&sha256::hex(&key)[..16]);
+    let lib = dir.join("library");
+    if dir.join("ready").exists() {
+        return Ok(lib);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cp = Command::new("cp");
+    cp.arg("-R").arg(&src).arg(&lib);
+    status(&mut cp, "copy the library sources")?;
+    let mut patch = Command::new("patch");
+    patch.args(["-p1", "--quiet", "--forward", "-d"]).arg(&lib).arg("-i").arg(&patch_file);
+    status(&mut patch, "apply std-fluid/std.patch")?;
+    fs::write(dir.join("ready"), b"").map_err(|e| e.to_string())?;
+    Ok(lib)
+}
+
+/// Builds the app cells (`crates/apps`): std for fluid from
+/// [`std_sources`], egui, and the apps, for `std-fluid/fluid-app.json`
+/// (x86-64 with SSE2; the substrate saves those registers for cells
+/// whose manifest says `fpu=yes`). Returns the directory holding them.
+fn build_apps(b: &Build) -> Result<PathBuf> {
+    let lib = std_sources(b)?;
+    let dir = b.target_dir.join("apps");
+    let mut cmd = cargo();
+    cmd.current_dir(&b.workspace)
+        .args(["build", "--package", "apps", "--bins"])
+        .args(["-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zjson-target-spec"])
+        .arg("--target")
+        .arg(b.workspace.join("std-fluid").join(format!("{APP_TARGET}.json")))
+        .arg("--target-dir")
+        .arg(&dir)
+        // Cargo's build-std reads the library from the sysroot unless
+        // told otherwise; this is how it builds fluid's std instead.
+        .env("__CARGO_TESTS_ONLY_SRC_ROOT", &lib)
+        // build-std is unstable; the toolchain stays the pinned stable one.
+        .env("RUSTC_BOOTSTRAP", "1");
+    cmd.args(package_features(b, "apps"));
+    let remap = [
+        format!("--remap-path-prefix={}=/fluid", b.workspace.display()),
+        format!("--remap-path-prefix={}=/rustc", lib.parent().unwrap_or(&lib).display()),
+        format!("--remap-path-prefix={}=/cargo", cargo_home().display()),
+    ];
+    let flags = ["-Cstrip=debuginfo".to_string()].into_iter().chain(remap).collect::<Vec<_>>();
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    // `profile.app` in Cargo.toml: optimised for size, one LTO unit.
+    let profile = if b.release { "app" } else { "debug" };
+    if b.release {
+        cmd.args(["--profile", "app"]);
+    }
+    status(&mut cmd, "build the app cells")?;
+    Ok(dir.join(APP_TARGET).join(profile))
+}
+
+/// Cargo's home (where crates.io sources are unpacked).
+fn cargo_home() -> PathBuf {
+    env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".cargo"))
 }
 
 /// Cells that are also built to IR for the sandbox rung.
@@ -1116,6 +1202,35 @@ fn desktop_test() -> Result {
         return Err("desktop test: the desktop uses 400 MiB or more".into());
     }
     eprintln!("xtask: desktop test passed");
+    Ok(())
+}
+
+/// 0.2.0: the egui apps. Opens each from the launcher, takes a
+/// screenshot, and reports what each costs (first frame, memory).
+fn apps_test() -> Result {
+    eprintln!("xtask: apps test: the egui apps, opened from the launcher");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("apps-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let script = [
+        "desktop",
+        "@wait compositor: desktop started",
+        "@point 175 16",
+        "@click",
+        "@wait monitor: window open",
+        "@sleep 500",
+        "@shot apps-monitor",
+        "mem",
+        "halt",
+    ];
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("apps test: exited with status {code}"));
+    }
+    for l in out.lines().filter(|l| l.contains("window open, first frame")) {
+        eprintln!("xtask: apps test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    eprintln!("xtask: apps test passed");
     Ok(())
 }
 

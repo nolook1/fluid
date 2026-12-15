@@ -437,6 +437,37 @@ static VOUCH_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 /// Capabilities a native cell gets besides its manifest's: the state it
 /// moves in with, and the placement board (for the policy cell).
+/// The system's fonts (`rt::fonts`), in pages of init's own image so
+/// that they can be mapped into cells without a copy.
+#[repr(C, align(4096))]
+struct FontPages([u8; rt::fonts::PAGES * 4096]);
+static FONTS: FontPages = FontPages(*include_bytes!(concat!(env!("OUT_DIR"), "/system-fonts.bin")));
+
+/// Where init's code and read-only data start, and their frame
+/// capabilities (`init_slots::IMAGE_FRAMES`): set once by `run`.
+static IMAGE: AtomicU64 = AtomicU64::new(0);
+static IMAGE_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Maps the system's fonts read-only at `rt::fonts::BASE` in `space`
+/// (`fonts=yes`): the frames of init's image that hold them, through
+/// read-only copies in slots of the cell's range.
+fn map_fonts(space: u64, s: &mut Slots) -> Result<(), &'static str> {
+    let e = |_| "out of slots for the fonts";
+    let first = ((&raw const FONTS) as u64 - IMAGE.load(Ordering::Relaxed)) / PAGE;
+    if first + rt::fonts::PAGES as u64 > IMAGE_PAGES.load(Ordering::Relaxed) {
+        return Err("the fonts are not in init's read-only image");
+    }
+    for i in 0..rt::fonts::PAGES as u64 {
+        let copy = s.take();
+        // A restart reuses the cell's slots; this copy outlives the cell's
+        // memory, so drop the last one first.
+        let _ = sys::delete(copy);
+        sys::derive(slots::IMAGE_FRAMES + first + i, slots::SELF_CAP_TABLE, copy, R, 0).map_err(e)?;
+        sys::map(space, copy, rt::fonts::BASE + i * PAGE, perm::READ).map_err(e)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Default)]
 struct Links {
     migrate: u64,
@@ -511,6 +542,9 @@ fn start(
             nw += 1;
         }
     }
+    if m.fonts {
+        map_fonts(space, s)?;
+    }
     ckpt.clear();
     if m.checkpoint {
         // The supervisor's own view of each writable page, and a shadow.
@@ -556,6 +590,7 @@ fn start(
     // the compositor is in the middle of reading its window (it checks
     // that a window's frames still exist before each read).
     let prio = if m.launcher { CELL_PRIORITY + 1 } else { CELL_PRIORITY };
+    let prio = if m.fpu { prio | rt::abi::THREAD_FPU } else { prio };
     sys::thread_configure(thread, space, table, fault, prio).map_err(|_| "thread configure")?;
     sys::set_ipc_buffer(thread, ipc_buffer).map_err(e)?;
     // Below the request note, which the thread's stack never reaches.
@@ -750,6 +785,9 @@ struct Cell {
     heap: u64,
     grow: u64,
     heap_now: u64,
+    /// `arena=` pages, and how many it has now (all lent by `GROW`).
+    arena: u64,
+    arena_now: u64,
 }
 
 /// A frame of the grow pool (see [`Supervisor::grow`]): its slot in
@@ -760,8 +798,9 @@ struct Lent {
     owner: usize,
 }
 
-/// Most frames the grow pool holds (16 MiB), lent or free.
-const POOL_MAX: usize = 4096;
+/// Most frames the grow pool holds (64 MiB), lent or free: window
+/// surfaces (`grow=`) and the arenas of `std` apps (`arena=`).
+const POOL_MAX: usize = 16384;
 
 /// The sandbox host.
 struct Host {
@@ -878,7 +917,9 @@ fn refusal(code: u64) -> &'static str {
     }
 }
 
-pub fn run(s: &mut Slots) -> ! {
+pub fn run(s: &mut Slots, boot: &crate::Boot) -> ! {
+    IMAGE.store(boot.code_base, Ordering::Relaxed);
+    IMAGE_PAGES.store(boot.text_pages + boot.ro_pages, Ordering::Relaxed);
     pci_report();
     let me = slots::SELF_CAP_TABLE;
     let fault_ep = s.take();
@@ -1053,6 +1094,8 @@ impl Supervisor {
                 heap: m.heap,
                 grow: m.grow,
                 heap_now: m.heap,
+                arena: m.arena,
+                arena_now: 0,
             };
             board().cells[i].rung = cell.rung;
             self.cells[i] = Some(cell);
@@ -1369,6 +1412,7 @@ impl Supervisor {
             lent.owner = 0;
         }
         cell.heap_now = cell.heap;
+        cell.arena_now = 0;
         let _ = sys::revoke(cell.mem);
         for slot in cell.first_slot..cell.end_slot {
             let _ = sys::delete(slot); // device frames and the fault badge copy
@@ -1382,16 +1426,18 @@ impl Supervisor {
     /// lazily and reuses: a substrate memory is a watermark, so frames
     /// given back cannot return to it, but they can be lent again (zeroed
     /// first, so nothing leaks from one cell to the next). The cell keeps
-    /// them until it stops; a heap never shrinks while it runs.
-    fn grow(&mut self, i: usize, pages: u64) -> Result<(), &'static str> {
+    /// them until it stops; a heap never shrinks while it runs. With
+    /// `arena` the same goes for the cell's arena (`arena=`), whose
+    /// frames are only mapped, not handed to the cell.
+    fn grow(&mut self, i: usize, pages: u64, arena: bool) -> Result<(), &'static str> {
         let me = slots::SELF_CAP_TABLE;
         let e = |_| "out of memory or slots";
         let Some(cell) = self.cells[i].as_mut() else { return Err("no such cell") };
-        if pages > cell.grow {
-            return Err("more than its grow= pages");
+        if pages > if arena { cell.arena } else { cell.grow } {
+            return Err("more than its grow= or arena= pages");
         }
         let (table, space) = (cell.first_slot, cell.first_slot + 1);
-        while cell.heap_now < pages {
+        while if arena { cell.arena_now } else { cell.heap_now } < pages {
             let k = match self.pool.iter().position(|l| l.owner == 0) {
                 Some(k) => {
                     let f = self.pool[k].slot;
@@ -1410,14 +1456,20 @@ impl Supervisor {
                 }
                 None => return Err("the grow pool is empty"),
             };
-            let (f, page) = (self.pool[k].slot, cell.heap_now);
-            sys::map(space, f, abi::heap(page), perm::READ | perm::WRITE).map_err(e)?;
-            if let Err(x) = sys::derive(f, table, abi::HEAP_FRAMES + page, R | W, 0) {
-                let _ = sys::unmap(f);
-                return Err(e(x));
+            let f = self.pool[k].slot;
+            if arena {
+                sys::map(space, f, abi::ARENA_BASE + cell.arena_now * PAGE, perm::READ | perm::WRITE).map_err(e)?;
+                cell.arena_now += 1;
+            } else {
+                let page = cell.heap_now;
+                sys::map(space, f, abi::heap(page), perm::READ | perm::WRITE).map_err(e)?;
+                if let Err(x) = sys::derive(f, table, abi::HEAP_FRAMES + page, R | W, 0) {
+                    let _ = sys::unmap(f);
+                    return Err(e(x));
+                }
+                cell.heap_now += 1;
             }
             self.pool[k].owner = i + 1;
-            cell.heap_now += 1;
         }
         Ok(())
     }
@@ -1603,8 +1655,8 @@ impl Supervisor {
                 println!("supervisor: refused {:#x} from {}", m.label, cell.name);
                 return Some(abi::REFUSED);
             }
-            abi::GROW if cell.grow > 0 && cell.rung == rung::ADDRESS_SPACE => {
-                let r = self.grow(i, m.words[0]);
+            abi::GROW if (cell.grow > 0 || cell.arena > 0) && cell.rung == rung::ADDRESS_SPACE => {
+                let r = self.grow(i, m.words[0], m.words[1] == 1);
                 return Some(if r.is_ok() { 0 } else { abi::REFUSED });
             }
             abi::GROW => {

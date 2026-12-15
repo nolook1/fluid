@@ -27,6 +27,8 @@ pub mod quarantine;
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).
 pub const HEAP_MAX: u64 = 768;
+/// Most pages a manifest's `arena=` may ask for (16 MiB).
+pub const ARENA_MAX: u64 = 4096;
 /// Most pages a manifest's `memory=` may ask for.
 pub const MAX_MEMORY: u64 = 512;
 /// Most extra slots a manifest's `slots=` may ask for: what a table of
@@ -89,6 +91,19 @@ pub struct Manifest<'a> {
     /// is lent from a pool only when asked for, and goes back when the
     /// cell stops. 0: the heap stays at `heap=`.
     pub grow: u64,
+    /// `fpu=yes`: its thread may use the x87/SSE registers, which the
+    /// substrate then saves and restores for it (0.2.0, for app cells
+    /// built with `std`). Other cells fault if they try.
+    pub fpu: bool,
+    /// `arena=N`: up to N pages at `rt::cell::ARENA_BASE` that the cell's
+    /// memory allocator grows into while it runs (0.2.0, for app cells
+    /// built with `std`): lent from the same pool as `grow=`, only when
+    /// asked for, and given back when the cell stops.
+    pub arena: u64,
+    /// `fonts=yes`: the system's fonts, mapped read-only at
+    /// `rt::fonts::BASE` (0.2.0, for app cells whose toolkit reads font
+    /// files: egui). Public data, shared by every cell that asks.
+    pub fonts: bool,
 }
 
 impl Manifest<'_> {
@@ -149,6 +164,9 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "sysinfo" => m.sysinfo = v == "yes",
             "documents" => m.documents = v == "yes",
             "grow" => m.grow = number(v)?,
+            "fpu" => m.fpu = v == "yes",
+            "arena" => m.arena = number(v)?,
+            "fonts" => m.fonts = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -157,6 +175,17 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     }
     if m.grow > HEAP_MAX || (m.grow != 0 && m.grow < m.heap) {
         return Err("grow= must lie between heap= and HEAP_MAX");
+    }
+    if m.arena > ARENA_MAX {
+        return Err("arena= may be at most ARENA_MAX pages");
+    }
+    if m.arena != 0 && m.checkpoint {
+        return Err("arena= and checkpoint=yes do not go together");
+    }
+    if m.fpu && m.checkpoint {
+        // Checkpoints cover memory and general registers, not the
+        // x87/SSE registers.
+        return Err("fpu=yes and checkpoint=yes do not go together");
     }
     if m.grow != 0 && m.checkpoint {
         // Checkpoints cover the pages a cell starts with, not lent ones.
@@ -278,12 +307,17 @@ pub const STACK_PAGES: u64 = 16;
 /// Pages of a cell's address-space object: [`SPACE_PAGES`] covers a heap
 /// of up to 512 pages; add a page table for each 512 heap pages beyond
 /// (`grow=` included), and for each 512 frames it may receive and map
-/// (`slots=`). The launcher (the compositor) maps each client's frames
+/// (`slots=`), and the tables of its `arena=`. The launcher (the compositor) maps each client's frames
 /// in a region of its own, so each of its 8 clients may start a table.
 pub fn space_pages(m: &Manifest) -> u64 {
     let heap = m.heap.max(m.grow).div_ceil(512).saturating_sub(1);
     let received = m.slots.div_ceil(512) + if m.launcher { 8 } else { 0 };
-    SPACE_PAGES + heap + received
+    // The arena is a region of its own: a directory-pointer table, a
+    // directory and a page table for each 512 pages.
+    let arena = if m.arena > 0 { 2 + m.arena.div_ceil(512) } else { 0 };
+    // So are the fonts (under 2 MiB: one page table).
+    let fonts = if m.fonts { 3 } else { 0 };
+    SPACE_PAGES + heap + received + arena + fonts
 }
 
 /// Pages a cell's grants may take besides what [`cell_pages`] counts

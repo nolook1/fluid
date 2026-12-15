@@ -15,6 +15,7 @@
 #![no_std]
 
 pub mod cell;
+pub mod fonts;
 pub mod idl;
 pub mod ipc;
 pub mod outbox;

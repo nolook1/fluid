@@ -59,7 +59,7 @@ extern "sysv64" fn _start(
         println!("ktest: all tests passed");
         sys::debug_exit(0);
     }
-    supervisor::run(&mut s)
+    supervisor::run(&mut s, &boot)
 }
 
 #[panic_handler]

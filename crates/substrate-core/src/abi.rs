@@ -197,6 +197,11 @@ impl Error {
     }
 }
 
+/// `THREAD_CONFIGURE`'s priority argument with this bit set: the thread
+/// may use the x87 and SSE registers, which the substrate saves and
+/// restores for it (0.2.0). Other threads fault (#NM) if they try.
+pub const THREAD_FPU: u64 = 1 << 8;
+
 /// Mapping permissions for `MAP` (subset of capability rights).
 pub mod perm {
     pub const READ: u64 = 1;
