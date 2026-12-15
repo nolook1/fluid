@@ -93,6 +93,10 @@ pub mod err {
     /// The request crashed its server on every try and is no longer sent
     /// (Phase 10, quarantine).
     pub const QUARANTINED: u64 = 0x108;
+    /// The server crashed while its device was carrying out the request,
+    /// which may or may not have taken effect, and the effect must not be
+    /// repeated (`rt::outbox::device` with `Repeat::Never`).
+    pub const UNCERTAIN: u64 = 0x109;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);

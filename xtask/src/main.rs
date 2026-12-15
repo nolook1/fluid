@@ -899,7 +899,73 @@ fn audio_test() -> Result {
     if (pitch - 440.0).abs() > 5.0 || frames < 20_000 {
         return Err(format!("audio test: expected about 24000 frames at 440 Hz, got {frames} at {pitch:.1} Hz"));
     }
+
+    // Device effects happen once (Phase 10): the sound cell crashes after
+    // playing a 523 Hz tone, before it replies, and the shell's replay
+    // finds the tone in the outbox; then it crashes halfway through a
+    // 659 Hz tone, and the replay answers that the tone may have been
+    // heard instead of playing it again.
+    eprintln!("xtask: audio test: crashes after and during a tone; each tone must be heard at most once");
+    let _ = fs::remove_file(&wav);
+    *AUDIODEV.lock().unwrap() =
+        Some(format!("wav,path={},out.frequency=48000,out.channels=2,out.format=s16", wav.display()));
+    let script = ["beep 523 300 crash-after", "beep 659 300 crash-during", "halt"];
+    let result = shell_session(&esp, &image, &script, None, true);
+    *AUDIODEV.lock().unwrap() = None;
+    let (code, out) = result?;
+    let clean = without_logs(&out);
+    for w in [
+        "beep: played 14400 frames of a 523 Hz tone",
+        "beep: the sound cell crashed after playing it and was restarted; not played again",
+        "beep: the sound cell crashed while playing and was restarted; part of the tone may have been heard",
+    ] {
+        if code != QEMU_SUCCESS || !clean.contains(w) {
+            return Err(format!("audio test: expected {w:?} in the output (status {code})"));
+        }
+    }
+    let data = fs::read(&wav).map_err(|e| format!("{}: {e}", wav.display()))?;
+    let left = wav_left(&data).ok_or("audio test: no WAV data")?;
+    // Frames of each tone, from the length of each half wave (48000 / f / 2
+    // samples: 45.9 at 523 Hz, 36.4 at 659 Hz).
+    let (mut f523, mut f659) = (0, 0);
+    let mut run = 0usize;
+    for i in 1..left.len() {
+        run += 1;
+        if left[i] == 0 || (left[i - 1] < 0) != (left[i] < 0) {
+            match run {
+                44..=47 => f523 += run,
+                35..=38 => f659 += run,
+                _ => {}
+            }
+            run = 0;
+        }
+    }
+    eprintln!(
+        "xtask: audio test: QEMU recorded {f523} frames at 523 Hz (one tone is 14400) and {f659} at 659 Hz (a crash \
+         cut it short; one tone is 14400)"
+    );
+    if !(13_000..=15_500).contains(&f523) {
+        return Err(format!("audio test: the 523 Hz tone was heard for {f523} frames, not once (14400)"));
+    }
+    if f659 == 0 || f659 > 14_400 {
+        return Err(format!("audio test: the interrupted 659 Hz tone was heard for {f659} frames"));
+    }
     Ok(())
+}
+
+/// The left channel of a 16-bit stereo WAV file.
+fn wav_left(wav: &[u8]) -> Option<Vec<i16>> {
+    let mut at = 12;
+    let data = loop {
+        let id = wav.get(at..at + 4)?;
+        let len = u32::from_le_bytes(wav.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+        if id == b"data" {
+            let end = if len == 0 { wav.len() } else { (at + 8 + len).min(wav.len()) };
+            break &wav[at + 8..end];
+        }
+        at += 8 + len;
+    };
+    Some(data.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])).collect())
 }
 
 /// The pitch of the non-silent part of a 16-bit stereo WAV file, from

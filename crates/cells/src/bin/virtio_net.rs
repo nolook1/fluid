@@ -19,7 +19,7 @@ use rt::sys;
 
 // Pages 0-2 receive queue, 3-5 transmit queue, 6-9 receive buffers
 // (two per page), 10 transmit buffer.
-rt::manifest!(b"name=virtio-net\nprovides=net\npci=1af4:1041\nheap=11\n");
+rt::manifest!(b"name=virtio-net\nprovides=net\noutbox=yes\npci=1af4:1041\nheap=11\n");
 rt::cell_main!(main);
 
 const F_MAC: u32 = 1 << 5;
@@ -57,16 +57,20 @@ impl Net for Driver {
         if !(14..=1514).contains(&len) {
             return Err(err::INVALID);
         }
-        let tx = heap(TX_PAGE) as *mut u8;
-        // SAFETY: the transmit page is this cell's heap page, mapped
-        // read-write; the device reads it only inside `run`.
-        unsafe {
-            core::ptr::write_bytes(tx, 0, HDR);
-            core::ptr::copy_nonoverlapping(c.as_ptr(), tx.add(HDR), len);
-        }
-        let chain = [Desc { addr: self.tx_dma, len: (HDR + len) as u32, flags: 0, next: 0 }];
-        self.tx.run(&chain, &self.dev).map_err(|_| err::IO)?;
-        Ok(len as u64)
+        // Networks already drop and duplicate frames, so a frame whose send
+        // was cut off by a crash is sent again.
+        rt::outbox::device(rt::outbox::Repeat::Safe, || {
+            let tx = heap(TX_PAGE) as *mut u8;
+            // SAFETY: the transmit page is this cell's heap page, mapped
+            // read-write; the device reads it only inside `run`.
+            unsafe {
+                core::ptr::write_bytes(tx, 0, HDR);
+                core::ptr::copy_nonoverlapping(c.as_ptr(), tx.add(HDR), len);
+            }
+            let chain = [Desc { addr: self.tx_dma, len: (HDR + len) as u32, flags: 0, next: 0 }];
+            self.tx.run(&chain, &self.dev).map_err(|_| err::IO)?;
+            Ok(len as u64)
+        })
     }
 
     fn recv(&mut self, ms: u64) -> Result<u64, u64> {

@@ -46,20 +46,28 @@ impl Shell {
 
     /// Plays a tone through the sound cell, starting it first (it starts
     /// on demand).
-    fn beep(&mut self, hz: u64, ms: u64) {
+    fn beep(&mut self, hz: u64, ms: u64, flags: u64) {
         let name = u64::from_le_bytes(*b"audio\0\0\0");
         match rt::sys::call(rt::cell::SUPERVISOR, rt::cell::LAUNCH, [name, 0, 0, 0]).map(|m| m.words[0]) {
             Ok(0 | 1) => {}
             _ => return self.out(b"beep: no sound device\n"),
         }
-        match AudioClient::new(USES + 8).tone(hz, ms, 8000) {
+        let replayed = rt::idl::replayed();
+        match AudioClient::new(USES + 8).tone(hz, ms, 8000 | flags) {
             Ok(frames) => {
                 self.out(b"beep: played ");
                 self.number(frames);
                 self.out(b" frames of a ");
                 self.number(hz);
                 self.out(b" Hz tone\n");
+                if rt::idl::replayed() > replayed {
+                    self.out(b"beep: the sound cell crashed after playing it and was restarted; not played again\n");
+                }
             }
+            Err(err::UNCERTAIN) => self.out(
+                b"beep: the sound cell crashed while playing and was restarted; part of the tone may have been heard, \
+                  so it was not played again\n",
+            ),
             Err(_) => self.out(b"beep: the sound cell failed\n"),
         }
     }
@@ -486,7 +494,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS], stress N, kvtest N, bench N|check|crash|crash-ping|outbox|fs, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS] [crash-after|crash-during], stress N, kvtest N, bench N|check|crash|crash-ping|outbox|fs, kv stats|crash, reclaim [ROUNDS], store bench|test N, trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -551,8 +559,14 @@ impl Shell {
                     0 => d,
                     n => s[..n].iter().fold(0u64, |a, c| a * 10 + u64::from(c - b'0')),
                 };
-                let (hz, ms) = split(rest);
-                self.beep(num(hz, 440).clamp(20, 20_000), num(ms, 500).clamp(1, 5000));
+                let (hz, rest) = split(rest);
+                let (ms, test) = split(rest);
+                let flags = match test {
+                    b"crash-after" => interfaces::audio::CRASH_AFTER,
+                    b"crash-during" => interfaces::audio::CRASH_DURING,
+                    _ => 0,
+                };
+                self.beep(num(hz, 440).clamp(20, 20_000), num(ms, 500).clamp(1, 5000), flags);
             }
             b"mem" => {
                 let _ = rt::sys::call(rt::cell::SUPERVISOR, rt::cell::MEMINFO, [4, 0, 0, 0]);
