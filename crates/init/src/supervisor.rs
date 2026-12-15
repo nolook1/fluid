@@ -764,6 +764,13 @@ struct Supervisor {
     moving: Option<Move>,
     s: Slots,
     tsc_khz: u64,
+    /// The thread that moves native-code cache entries to and from the
+    /// file system, and the buffer it has while it works.
+    disk: Option<crate::diskcache::DiskCache>,
+    disk_buf: alloc::vec::Vec<u8>,
+    disk_started: u64,
+    /// The sandbox host waits for the cache to load: its cells.
+    pending_host: Option<[bool; sb::MAX_INSTANCES as usize]>,
 }
 
 /// Work for the mover thread: the endpoint and the frame to send.
@@ -830,6 +837,10 @@ pub fn run(s: &mut Slots) -> ! {
         moving: None,
         s: Slots(s.0),
         tsc_khz: sys::tsc_khz().max(1),
+        disk: None,
+        disk_buf: alloc::vec::Vec::new(),
+        disk_started: 0,
+        pending_host: None,
     };
     sup.boot();
     sup.serve()
@@ -910,7 +921,20 @@ impl Supervisor {
             }
         }
         let mut in_sandbox = [false; MAX_CELLS];
-        if self.members.len > 0 && !CELLS[self.host_index].1.is_empty() {
+        // With a TPM-backed key, cache entries on disk can be trusted once
+        // checked, so the host waits until the file system (started
+        // below, on its own rung) has handed them over. `fs` must not be
+        // one of the host's cells, nor anything under it.
+        let fs_native = CELLS.iter().position(|c| c.0 == "fs").is_some_and(|i| {
+            manifests[i].is_some() && !self.members.get().iter().zip(&active).any(|(m, &a)| a && m.id as usize == i + 1)
+        });
+        let host_wanted = self.members.len > 0 && !CELLS[self.host_index].1.is_empty();
+        if host_wanted && fs_native && crate::codecache::persistent(&mut self.s) {
+            for (k, m) in self.members.get().iter().enumerate() {
+                in_sandbox[m.id as usize - 1] = active[k];
+            }
+            self.pending_host = Some(active);
+        } else if host_wanted {
             match self.start_host(&active) {
                 Ok(()) => {
                     for (k, m) in self.members.get().iter().enumerate() {
@@ -976,9 +1000,12 @@ impl Supervisor {
         if !fixed && let Err(why) = self.spawn_mover() {
             println!("supervisor: no mover thread ({why}); cells stay where they are");
         }
+        if self.pending_host.is_some() {
+            self.load_cache();
+        }
         self.changed();
         let native = self.cells.iter().flatten().filter(|c| c.rung == rung::ADDRESS_SPACE && c.thread != 0).count();
-        if self.host.is_none() {
+        if self.host.is_none() && self.pending_host.is_none() {
             println!("supervisor: {native} cells running, each in its own address space");
             return;
         }
@@ -1063,6 +1090,97 @@ impl Supervisor {
 
     /// Starts (or restarts) the sandbox host with every member, running
     /// those marked `active`.
+    /// Starts the cache thread and has it read the cache's files; the
+    /// sandbox host starts when it reports (`on_disk`), or now if the
+    /// thread cannot start.
+    fn load_cache(&mut self) {
+        let fs = self.services.iter().flatten().find(|x| x.name == "fs").map(|x| x.endpoint);
+        let r = fs.ok_or("no file system").and_then(|ep| crate::diskcache::spawn(ep, self.fault_ep, &mut self.s));
+        match r {
+            Ok(mut d) => {
+                // Room for every entry (each is 150-250 KiB), taken back
+                // once they are loaded.
+                self.disk_buf = alloc::vec![0; 2 << 20];
+                d.start(crate::diskcache::LOAD, &mut self.disk_buf);
+                self.disk = Some(d);
+                self.disk_started = sys::rdtsc();
+            }
+            Err(why) => {
+                println!("codecache: no disk cache ({why})");
+                self.start_pending_host();
+            }
+        }
+    }
+
+    /// The cache thread's report.
+    fn on_disk(&mut self, m: &sys::Msg) {
+        let Some(d) = self.disk.as_mut() else { return };
+        d.busy = false;
+        let buf = core::mem::take(&mut self.disk_buf);
+        let (bytes, files) = (m.words[0] as usize, m.words[1]);
+        if m.label == crate::diskcache::LOAD {
+            let n = crate::codecache::load(&buf[..bytes.min(buf.len())], &mut self.s);
+            let ms = (sys::rdtsc() - self.disk_started) / self.tsc_khz;
+            println!(
+                "codecache: read {files} files ({} KiB) from the file system in {ms} ms; {n} entries to check before use",
+                bytes / 1024
+            );
+            drop(buf);
+            self.start_pending_host();
+        } else {
+            println!("codecache: stored {files} {} in the file system", if files == 1 { "entry" } else { "entries" });
+        }
+    }
+
+    /// Hands the cache thread the entries the file system lacks.
+    fn store_cache(&mut self) {
+        let Some(d) = self.disk.as_mut().filter(|d| !d.busy) else { return };
+        let records = crate::codecache::unstored(&mut self.s);
+        if !records.is_empty() {
+            self.disk_buf = records;
+            d.start(crate::diskcache::STORE, &mut self.disk_buf);
+        }
+    }
+
+    /// Starts the host that waited for the cache; if it cannot start, its
+    /// cells start on their own rung instead.
+    fn start_pending_host(&mut self) {
+        let Some(active) = self.pending_host.take() else { return };
+        match self.start_host(&active) {
+            Ok(()) => {
+                for (k, m) in self.members.get().iter().enumerate() {
+                    if active[k] {
+                        println!("supervisor: started cell {} (badge {}) in the sandbox", m.name, m.id);
+                    }
+                }
+                self.store_cache();
+            }
+            Err(why) => {
+                println!("supervisor: sandbox not started ({why}); its cells run in their own address spaces");
+                let ids: alloc::vec::Vec<usize> = self
+                    .members
+                    .get()
+                    .iter()
+                    .zip(&active)
+                    .filter(|(_, a)| **a)
+                    .map(|(m, _)| m.id as usize - 1)
+                    .collect();
+                self.members.len = 0;
+                for i in ids {
+                    if let Some(c) = self.cells[i].as_mut() {
+                        c.rung = rung::ADDRESS_SPACE;
+                        c.k = None;
+                        board().cells[i].rung = rung::ADDRESS_SPACE;
+                        if let Err(why) = self.start_native(i, 0) {
+                            println!("supervisor: cell {} not started: {why}", CELLS[i].0);
+                        }
+                    }
+                }
+                self.changed();
+            }
+        }
+    }
+
     fn start_host(&mut self, active: &[bool]) -> Result<(), &'static str> {
         let id = self.host_index as u64 + 1;
         let (image, mem, first_slot) = match &self.host {
@@ -1245,6 +1363,10 @@ impl Supervisor {
                 None => ipc::recv(self.fault_ep, &[]),
             };
             let Ok(m) = next else { continue };
+            if m.badge == crate::diskcache::REPORT_BADGE {
+                self.on_disk(&m);
+                continue;
+            }
             // Faults of an IR cell's thread carry its instance above the
             // sandbox's id (`rt::sandbox::fault_badge`).
             let index = ((m.badge & 0xff) as usize).wrapping_sub(1);
@@ -1447,6 +1569,7 @@ impl Supervisor {
         if let Err(why) = self.start_host(&active) {
             println!("supervisor: sandbox could not be restarted: {why}");
         }
+        self.store_cache();
         None
     }
 

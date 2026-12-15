@@ -8,7 +8,7 @@
 //! | 0 | superblock: magic `FLUIDFS0`, block count |
 //! | 1 | allocation bitmap (one bit per block, so at most 32768 blocks = 128 MiB) |
 //! | 2 | directory: 64 entries of 64 bytes |
-//! | 3.. | file data, one contiguous extent of at most 16 blocks per file |
+//! | 3.. | file data, one contiguous extent of at most 256 blocks (1 MiB) per file |
 //!
 //! Directory entry: name (48 bytes, length-prefixed: byte 0 is the
 //! length, so names are at most 47 bytes), size (u32), first block (u32),
@@ -21,6 +21,12 @@
 //! can leak blocks but cannot leave a directory entry pointing at
 //! half-written data. (Kernel undo in Phase 3 restarts the cell; this
 //! ordering is what makes the `Replayable` marking on writes honest.)
+//!
+//! Files larger than one request can carry are written in stages, with
+//! the same ordering: [`Fs::stage`] takes a free extent (in memory only),
+//! [`Fs::put`] fills it, and [`Fs::commit`] marks it used and points the
+//! directory entry at it. Nothing reaches the disk's metadata before the
+//! commit, so an unfinished staged write leaves no trace.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -31,7 +37,7 @@ pub const MAX_BLOCKS: u64 = (BLOCK * 8) as u64;
 pub const ENTRIES: usize = 64;
 pub const ENTRY: usize = 64;
 pub const NAME_MAX: usize = 47;
-pub const EXTENT_MAX: u32 = 16;
+pub const EXTENT_MAX: u32 = 256;
 pub const MAX_FILE: usize = EXTENT_MAX as usize * BLOCK;
 const BITMAP: u64 = 1;
 const DIR: u64 = 2;
@@ -96,6 +102,8 @@ pub struct Fs<D: Disk> {
     blocks: u64,
     bitmap: Block,
     dir: Block,
+    /// A staged write: its extent, which only the in-memory bitmap marks.
+    staged: Option<Entry>,
 }
 
 /// One directory entry, decoded.
@@ -117,7 +125,7 @@ impl<D: Disk> Fs<D> {
         if !(DATA + 1..=MAX_BLOCKS).contains(&blocks) || blocks > disk.blocks() {
             return Err(Error::NotFormatted);
         }
-        let mut fs = Fs { disk, blocks, bitmap: [0; BLOCK], dir: [0; BLOCK] };
+        let mut fs = Fs { disk, blocks, bitmap: [0; BLOCK], dir: [0; BLOCK], staged: None };
         fs.disk.read(BITMAP, &mut fs.bitmap)?;
         fs.disk.read(DIR, &mut fs.dir)?;
         Ok(fs)
@@ -174,6 +182,107 @@ impl<D: Disk> Fs<D> {
         Ok(size)
     }
 
+    /// Reads up to `out.len()` bytes of a file from `offset`; returns how
+    /// many (0 at or past the end).
+    pub fn read_at(&mut self, name: &[u8], offset: usize, out: &mut [u8]) -> Result<usize, Error> {
+        let e = self.entry(self.find(name).ok_or(Error::NotFound)?);
+        let size = e.size as usize;
+        if e.count > EXTENT_MAX
+            || size > e.count as usize * BLOCK
+            || u64::from(e.first) + u64::from(e.count) > self.blocks
+        {
+            return Err(Error::TooBig);
+        }
+        let n = size.saturating_sub(offset).min(out.len());
+        let mut b = [0u8; BLOCK];
+        let mut done = 0;
+        while done < n {
+            let at = offset + done;
+            self.disk.read(u64::from(e.first) + (at / BLOCK) as u64, &mut b)?;
+            let k = (BLOCK - at % BLOCK).min(n - done);
+            out[done..done + k].copy_from_slice(&b[at % BLOCK..at % BLOCK + k]);
+            done += k;
+        }
+        Ok(n)
+    }
+
+    /// Starts a staged write of a `size`-byte file, dropping any earlier
+    /// unfinished one.
+    pub fn stage(&mut self, size: usize) -> Result<(), Error> {
+        self.unstage();
+        if size > MAX_FILE {
+            return Err(Error::TooBig);
+        }
+        let count = size.div_ceil(BLOCK).max(1) as u64;
+        let first = self.find_extent(count).ok_or(Error::NoSpace)?;
+        self.mark(first, count, true);
+        self.staged = Some(Entry { size: size as u32, first: first as u32, count: count as u32 });
+        Ok(())
+    }
+
+    /// Drops an unfinished staged write.
+    pub fn unstage(&mut self) {
+        if let Some(e) = self.staged.take() {
+            self.mark(u64::from(e.first), u64::from(e.count), false);
+        }
+    }
+
+    /// Writes `data` at `offset` into the staged file.
+    pub fn put(&mut self, offset: usize, data: &[u8]) -> Result<(), Error> {
+        let e = self.staged.ok_or(Error::NotFound)?;
+        if offset.checked_add(data.len()).is_none_or(|end| end > e.size as usize) {
+            return Err(Error::TooBig);
+        }
+        let mut b = [0u8; BLOCK];
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done;
+            let block = u64::from(e.first) + (at / BLOCK) as u64;
+            let k = (BLOCK - at % BLOCK).min(data.len() - done);
+            if k < BLOCK {
+                self.disk.read(block, &mut b)?;
+            }
+            b[at % BLOCK..at % BLOCK + k].copy_from_slice(&data[done..done + k]);
+            self.disk.write(block, &b)?;
+            done += k;
+        }
+        Ok(())
+    }
+
+    /// Makes the staged file `name`, replacing any file of that name.
+    pub fn commit(&mut self, name: &[u8]) -> Result<(), Error> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(Error::BadName);
+        }
+        let e = self.staged.ok_or(Error::NotFound)?;
+        let old = self.find(name);
+        let index = match old {
+            Some(i) => i,
+            None => (0..ENTRIES).find(|&i| !self.in_use(i)).ok_or(Error::NoSpace)?,
+        };
+        self.staged = None;
+        self.disk.write(BITMAP, &self.bitmap)?;
+        self.link(index, name, e, old)
+    }
+
+    /// Points directory entry `index` at `e`, then frees the old extent.
+    fn link(&mut self, index: usize, name: &[u8], e: Entry, old: Option<usize>) -> Result<(), Error> {
+        let previous = old.map(|i| self.entry(i));
+        let d = &mut self.dir[index * ENTRY..(index + 1) * ENTRY];
+        d.fill(0);
+        d[0] = name.len() as u8;
+        d[1..1 + name.len()].copy_from_slice(name);
+        put_u32(d, 48, e.size);
+        put_u32(d, 52, e.first);
+        put_u32(d, 56, e.count);
+        put_u32(d, 60, 1);
+        self.disk.write(DIR, &self.dir)?;
+        if let Some(p) = previous {
+            self.release(p)?;
+        }
+        Ok(())
+    }
+
     fn used(&self, b: u64) -> bool {
         self.bitmap[(b / 8) as usize] & (1 << (b % 8)) != 0
     }
@@ -227,30 +336,29 @@ impl<D: Disk> Fs<D> {
             self.disk.write(first + k as u64, &b)?;
         }
         self.mark(first, count, true);
-        self.disk.write(BITMAP, &self.bitmap)?;
-        let previous = old.map(|i| self.entry(i));
-        let e = &mut self.dir[index * ENTRY..(index + 1) * ENTRY];
-        e.fill(0);
-        e[0] = name.len() as u8;
-        e[1..1 + name.len()].copy_from_slice(name);
-        put_u32(e, 48, data.len() as u32);
-        put_u32(e, 52, first as u32);
-        put_u32(e, 56, count as u32);
-        put_u32(e, 60, 1);
-        self.disk.write(DIR, &self.dir)?;
-        if let Some(p) = previous {
-            self.release(p)?;
-        }
-        Ok(())
+        self.write_bitmap()?;
+        self.link(index, name, Entry { size: data.len() as u32, first: first as u32, count: count as u32 }, old)
     }
 
     fn release(&mut self, e: Entry) -> Result<(), Error> {
         let (first, count) = (u64::from(e.first), u64::from(e.count));
         if first >= DATA && first + count <= self.blocks {
             self.mark(first, count, false);
-            self.disk.write(BITMAP, &self.bitmap)?;
+            self.write_bitmap()?;
         }
         Ok(())
+    }
+
+    /// Writes the bitmap, without a staged write's blocks: those are used
+    /// on disk only once the write is committed.
+    fn write_bitmap(&mut self) -> Result<(), Error> {
+        let mut b = self.bitmap;
+        if let Some(e) = self.staged {
+            for k in u64::from(e.first)..u64::from(e.first) + u64::from(e.count) {
+                b[(k / 8) as usize] &= !(1u8 << (k % 8));
+            }
+        }
+        self.disk.write(BITMAP, &b)
     }
 
     pub fn remove(&mut self, name: &[u8]) -> Result<(), Error> {
@@ -326,6 +434,51 @@ mod tests {
         assert_eq!(fs.list(1), None);
         let used = (0..64).filter(|&b| fs.used(b)).count();
         assert_eq!(used, 3 + 1, "metadata plus one block for a.txt; replaced and removed blocks freed");
+    }
+
+    #[test]
+    fn staged_writes_and_reads_at_offsets() {
+        let mut r = ram(400);
+        format(&mut &mut r).unwrap();
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 4096) as u8).collect();
+        {
+            let mut fs = Fs::mount(&mut r).unwrap();
+            fs.write(b"keep", b"kept").unwrap();
+            fs.stage(big.len()).unwrap();
+            // Odd-sized pieces, as a request carries them.
+            for (k, piece) in big.chunks(3840).enumerate() {
+                fs.put(k * 3840, piece).unwrap();
+            }
+            assert_eq!(fs.put(big.len() - 1, b"xy"), Err(Error::TooBig));
+            // Another file written meanwhile does not take the staged
+            // blocks, and does not mark them used on disk.
+            fs.write(b"other", &[9; 5000]).unwrap();
+            assert_eq!(fs.read_at(b"big", 0, &mut [0; 8]), Err(Error::NotFound));
+            fs.commit(b"big").unwrap();
+            assert_eq!(fs.put(0, b"x"), Err(Error::NotFound), "nothing staged after a commit");
+        }
+        let mut fs = Fs::mount(&mut r).unwrap();
+        let mut out = vec![0u8; big.len()];
+        let mut at = 0;
+        loop {
+            let n = fs.read_at(b"big", at, &mut out[at..(at + 3840).min(big.len())]).unwrap();
+            if n == 0 {
+                break;
+            }
+            at += n;
+        }
+        assert_eq!(at, big.len());
+        assert!(out == big);
+        assert_eq!(fs.read_at(b"big", big.len() + 5, &mut [0; 8]), Ok(0));
+        let mut five = [0u8; 5000];
+        assert_eq!(fs.read(b"other", &mut five), Ok(5000));
+        // An unfinished staged write leaves nothing behind.
+        let used = (0..400).filter(|&b| fs.used(b)).count();
+        fs.stage(100_000).unwrap();
+        fs.put(0, &[1; 100]).unwrap();
+        let fs = Fs::mount(&mut r).unwrap();
+        assert_eq!((0..400).filter(|&b| fs.used(b)).count(), used);
+        assert_eq!(fs.list(3), None);
     }
 
     #[test]

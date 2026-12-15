@@ -175,6 +175,18 @@ rt::interface! {
         3 Replayable fn write(name_len, len);
         /// Removes the file.
         4 Replayable fn remove(name_len);
+        /// Starts writing a file of `size` bytes (up to 1 MiB) in pieces,
+        /// dropping any unfinished one.
+        5 Replayable fn stage(size);
+        /// Writes `len` bytes from the data area at `offset` of the file
+        /// being written.
+        6 Replayable fn put(offset, len);
+        /// Finishes the file being written as the named file, replacing
+        /// any file of that name.
+        7 Replayable fn commit(name_len);
+        /// Reads up to [`FS_MAX_DATA`] bytes from `offset` into the data
+        /// area; returns how many (0 past the end).
+        8 Idempotent fn read_at(name_len, offset);
     }
 }
 

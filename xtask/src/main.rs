@@ -1667,61 +1667,101 @@ impl Drop for Swtpm {
 fn cache_test() -> Result {
     eprintln!("xtask: native-code cache test: the sandbox host crashes and its cells come back from the cache");
     let image = root().join("target").join("cache-test.img");
-    let script = ["store test 20", "keytest crash", "store test 20", "halt"];
-    let session = |features: &[&str], tpm: bool| -> Result<String> {
+    let crash: &[&str] = &["store test 20", "keytest crash", "store test 20", "halt"];
+    let session = |features: &[&str], tpm: bool, script: &[&str], fresh: bool| -> Result<String> {
         let mut b = Build::new(true, features);
         b.policy = false;
         b.sandbox = "console,shell,store,ramdisk";
         let esp = build(&b)?;
-        disk::create(&image, &[("readme.txt", WELCOME)])?;
+        if fresh {
+            disk::create(&image, &[("readme.txt", WELCOME)])?;
+        }
         let swtpm = if tpm { Swtpm::start()? } else { None };
         if tpm && swtpm.is_none() {
             eprintln!("xtask: swtpm is not installed; skipping the TPM half of the cache test");
             return Ok(String::new());
         }
-        let run = shell_session(&esp, &image, &script, None, true);
+        let run = shell_session(&esp, &image, script, None, true);
         drop(swtpm);
         let (code, out) = run?;
         if code != QEMU_SUCCESS {
             return Err(format!("cache test: status {code}"));
         }
+        Ok(out)
+    };
+    let crashed = |out: &str| {
         if out.matches("store: 20 keys put and read back; all correct").count() != 2
             || !out.contains("supervisor: cell sandbox crashed")
         {
-            return Err("cache test: the store did not work before and after the sandbox restart".into());
+            return Err("cache test: the store did not work before and after the sandbox restart".to_string());
         }
-        Ok(out)
+        Ok(())
     };
-    let base = ["qemu-exit", "init/planted-bug", "cells/planted-bug"];
-    let out = session(&base, true)?;
-    if !out.is_empty() {
-        let _ = fs::write(root().join("target").join("cache-tpm.log"), &out);
-        let loaded = out.matches("loaded from the cache, signature checked (TPM key)").count();
-        if !out.contains("tpm: TPM 2.0 found") || loaded != 4 {
-            return Err(format!("cache test: with a TPM, {loaded} of 4 cells came from the cache"));
-        }
-        let ms: Vec<&str> = out
-            .lines()
+    let setup_ms = |out: &str| -> Vec<String> {
+        out.lines()
             .filter_map(|l| l.split("cells set up in ").nth(1))
             .filter_map(|l| l.split(' ').next())
-            .collect();
+            .map(str::to_string)
+            .collect()
+    };
+    let base = ["qemu-exit", "init/planted-bug", "cells/planted-bug"];
+    // With a TPM: the first boot compiles and stores the entries in the
+    // file system, and they come back from memory after the host crashes.
+    let script = [&["@wait codecache: stored"][..], crash].concat();
+    let out = session(&base, true, &script, true)?;
+    if !out.is_empty() {
+        crashed(&out)?;
+        let _ = fs::write(root().join("target").join("cache-tpm.log"), &out);
+        let loaded = out.matches("loaded from the cache, signature checked (TPM key)").count();
+        let stored = out.contains("codecache: stored 4 entries in the file system");
+        if !out.contains("tpm: TPM 2.0 found") || loaded != 4 || !stored {
+            return Err(format!("cache test: with a TPM, {loaded} of 4 cells came from the cache (stored: {stored})"));
+        }
+        let ms = setup_ms(&out);
         eprintln!(
-            "xtask: with a TPM (swtpm): 4 of 4 cells reloaded from the cache, signatures checked by the TPM; \
-             sandbox set up in {} ms at boot (compiling), {} ms after the crash (from the cache; QEMU TCG)",
-            ms.first().unwrap_or(&"?"),
-            ms.get(1).unwrap_or(&"?")
+            "xtask: with a TPM (swtpm): 4 entries stored on disk; 4 of 4 cells reloaded from the cache after the \
+             crash, signatures checked by the TPM; sandbox set up in {} ms at boot (compiling), {} ms after the \
+             crash (from the cache; QEMU TCG)",
+            ms.first().map_or("?", |s| s.as_str()),
+            ms.get(1).map_or("?", |s| s.as_str())
+        );
+        // The next boot, from the same disk and TPM, with one byte of
+        // one stored entry's code flipped: the other three come from the
+        // disk, the flipped one is refused and compiled again.
+        let mut img = fs::read(&image).map_err(|e| e.to_string())?;
+        let at = img.windows(8).position(|w| w == b"FLCODE01").ok_or("cache test: no entry on the disk")?;
+        img[at + 4096] ^= 0x01;
+        fs::write(&image, &img).map_err(|e| e.to_string())?;
+        let out = session(&base, true, &["store test 20", "halt"], false)?;
+        let _ = fs::write(root().join("target").join("cache-disk.log"), &out);
+        let from_disk = out.matches("loaded from the cache on disk, signature checked (TPM key)").count();
+        if !out.contains("codecache: read 4 files") || from_disk != 3 || !out.contains("failed its signature check") {
+            return Err(format!("cache test: on the second boot, {from_disk} of 3 untampered entries came from disk"));
+        }
+        if !out.contains("store: 20 keys put and read back; all correct") {
+            return Err("cache test: the store did not work on the second boot".into());
+        }
+        let read_ms = out.split("from the file system in ").nth(1).and_then(|l| l.split(' ').next()).unwrap_or("?");
+        eprintln!(
+            "xtask: second boot: 3 of 4 entries loaded from disk ({read_ms} ms to read them), the tampered one \
+             refused and compiled again; sandbox set up in {} ms (QEMU TCG)",
+            setup_ms(&out).first().map_or("?", |s| s.as_str())
         );
     }
-    let out = session(&[&base[..], &["init/tamper-cache"]].concat(), false)?;
+    let out = session(&[&base[..], &["init/tamper-cache"]].concat(), false, crash, true)?;
+    crashed(&out)?;
     let _ = fs::write(root().join("target").join("cache-fallback.log"), &out);
     let loaded = out.matches("loaded from the cache, signature checked (fallback key").count();
     if !out.contains("not TPM-backed") || loaded != 3 || !out.contains("store's cache entry failed its signature check")
     {
         return Err(format!("cache test: without a TPM, {loaded} of 3 untampered cells came from the cache"));
     }
+    if out.contains("codecache: stored") {
+        return Err("cache test: entries signed with the fallback key were stored on disk".into());
+    }
     eprintln!(
-        "xtask: cache test passed: without a TPM (fallback key, labelled), 3 cells reloaded and the tampered \
-         entry refused and compiled again"
+        "xtask: cache test passed: without a TPM (fallback key, labelled), nothing stored on disk; 3 cells reloaded \
+         and the tampered entry refused and compiled again"
     );
     Ok(())
 }
