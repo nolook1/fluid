@@ -473,6 +473,18 @@ fn compile_padded(m: &Module, links: &[Link], opts: &Options, pads: &[u32]) -> (
     let canon = canonical(m);
     let mut a = Asm { b: Vec::new(), fixups: Vec::new(), pads: pads.to_vec(), points: Vec::new() };
     let exit = trampoline(&mut a);
+    // Trap stubs: eax = code, then the trampoline's exit path. Before the
+    // functions, so that every jump to them is backwards: a forward
+    // displacement of 0x50f00 to 0x50fff holds `0f 05` (`syscall`), and
+    // in code over 331 KiB every trap jump in a 256-byte span would have
+    // one, more than padding can move away. A backward one of under 1 MiB
+    // has 0xf0 or more in its third byte, which no forbidden sequence fits.
+    let mut traps = [0usize; 8];
+    for (c, t) in traps.iter_mut().enumerate().skip(1) {
+        *t = a.b.len();
+        a.mov_imm(RAX, c as u64);
+        a.jmp(Target::Exit);
+    }
     let mut funcs = Vec::new();
     let mut sigs = Vec::new();
     for (i, imp) in m.imports.iter().enumerate() {
@@ -497,13 +509,6 @@ fn compile_padded(m: &Module, links: &[Link], opts: &Options, pads: &[u32]) -> (
         function(&mut a, m, &canon, f, opts);
     }
     a.pad_point();
-    // Trap stubs: eax = code, then the trampoline's exit path.
-    let mut traps = [0usize; 8];
-    for (c, t) in traps.iter_mut().enumerate().skip(1) {
-        *t = a.b.len();
-        a.mov_imm(RAX, c as u64);
-        a.jmp(Target::Exit);
-    }
     let fixups = core::mem::take(&mut a.fixups);
     for (at, t) in fixups {
         let to = match t {
