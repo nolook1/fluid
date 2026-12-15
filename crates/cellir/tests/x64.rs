@@ -644,3 +644,33 @@ fn optimiser_small_copies_keep_semantics() {
     }
     assert_eq!(cases, 13 * 7 * 2);
 }
+
+/// Code over 331 KiB: every forward jump from a 256-byte span to trap
+/// stubs at the end would have a displacement of 0x50fxx, which holds
+/// `0f 05` (`syscall`), more than padding can move away. The stubs come
+/// first, so every trap jump is backwards.
+#[test]
+fn large_code_holds_no_forbidden_sequence() {
+    use cellir::x64::{Options, compile_with};
+    let f = Func {
+        sig: 0,
+        locals: vec![Ty::I32, Ty::I64],
+        blocks: vec![Block {
+            insts: (0..3000u32)
+                .map(|i| Inst::Load { dst: 1, addr: 0, offset: i * 8, width: Width::W64, signed: false })
+                .collect(),
+            term: Term::Return(None),
+        }],
+    };
+    let m = Module {
+        sigs: vec![Sig { params: vec![Ty::I32], result: None }],
+        funcs: vec![f; 12],
+        mem_min: 1,
+        mem_max: 1,
+        ..Default::default()
+    };
+    validate(&m).unwrap();
+    let c = compile_with(&m, &[], &Options::UNOPTIMISED);
+    assert!(c.code.len() > 0x51000, "{} bytes", c.code.len());
+    assert_eq!(sandbox_core::scan(&c.code), None);
+}
