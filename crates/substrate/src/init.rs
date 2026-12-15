@@ -49,10 +49,6 @@ pub fn create() {
     put(t, init_slots::SELF_THREAD, thread);
     put(t, init_slots::SELF_SPACE, space);
     put(t, init_slots::SELF_CAP_TABLE, table);
-    // Untyped memory: the longest free run, less a reserve (a Memory
-    // object is one contiguous block).
-    let init_pages = mm::frames::largest_run().saturating_sub(SUBSTRATE_RESERVE_PAGES);
-    put(t, init_slots::MEMORY, alloc(ObjType::Memory, init_pages));
     put(t, init_slots::IO_PORTS, Cap { extra: 0x1_0000, ..Cap::new(ObjType::IoPorts, 0, Rights::ALL) });
     put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
     put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 46, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
@@ -122,6 +118,13 @@ pub fn create() {
     let buf = object::read_cap(r).unwrap();
     assert!(crate::syscall::copy_cap(r, buf, object::ipc_buffer_slot(thread.object)));
     slot += 1;
+
+    // Untyped memory: the longest free run, less a reserve (a Memory
+    // object is one contiguous block). Taken after the image's frames
+    // (single pages, from anywhere): taken before, it left the image only
+    // the reserve and the smaller runs, which a 0.2.0 image outgrew.
+    let init_pages = mm::frames::largest_run().saturating_sub(SUBSTRATE_RESERVE_PAGES);
+    put(t, init_slots::MEMORY, alloc(ObjType::Memory, init_pages));
 
     let none = object::ObjRef::NONE;
     sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY, false);

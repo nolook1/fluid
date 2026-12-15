@@ -1220,8 +1220,22 @@ fn apps_test() -> Result {
     let script = [
         "desktop",
         "@wait compositor: desktop started",
+        // Settings first: the apps opened after it follow its theme.
+        "@point 403 16",
+        "@click",
+        "@wait settings: window open",
+        "@sleep 300",
+        "@point 172 164",
+        "@click",
+        "@wait prefs: settings set system theme=dark",
+        "@sleep 500",
+        "@shot apps-settings",
+        "@point 217 106",
+        "@click",
+        "@wait prefs: settings set settings page=About",
         "@point 100 16",
         "@click",
+        "@wait notes: appearance dark",
         "@wait notes: window open",
         "@hmp sendkey shift-h",
         "@hmp sendkey i",
@@ -1258,6 +1272,16 @@ fn apps_test() -> Result {
     }
     for l in out.lines().filter(|l| l.contains("window open, first frame")) {
         eprintln!("xtask: apps test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    // The theme Settings chose is in the system's settings store, outside
+    // the user's documents.
+    let on_disk = disk::files(&image)?;
+    if !on_disk.iter().any(|(n, d)| n == "settings/system" && d == b"theme=dark\n") {
+        return Err("apps test: settings/system does not hold theme=dark".into());
+    }
+    // And the page it showed last in its own store.
+    if !on_disk.iter().any(|(n, d)| n == "settings/settings" && d == b"page=About\n") {
+        return Err("apps test: settings/settings does not hold page=About".into());
     }
     eprintln!("xtask: apps test passed");
     Ok(())
