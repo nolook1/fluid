@@ -23,7 +23,7 @@ The manifest is `key=value` lines:
 | `ports` | `first+count`: an I/O port range |
 | `irq` | `isa:N`: a legacy interrupt line; `msi`: a message-signalled interrupt (MSI-X entry 0 of its PCI device, Phase 10) |
 | `pci` | `vendor:device` (hex): a PCI function to drive; `vendor:device#n` for the n-th such function |
-| `heap` | pages of zeroed, physically contiguous memory (at most 64) |
+| `heap` | pages of zeroed, physically contiguous memory (at most 256; at most 64 for an IR cell in the sandbox) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 | `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
 | `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
@@ -33,6 +33,9 @@ The manifest is `key=value` lines:
 | `launcher` | `yes`: may ask the supervisor to start `start=demand` cells (§10) |
 | `notify` | `yes`: gets a notification in slot 12 without an interrupt, to sleep on (§10) |
 | `slots` | `N`: extra capability slots for frames it is handed (at most 1024; the compositor, §10) |
+| `app` | `yes`: an app, held to the app rules (§11): a window and app-facing services, nothing else |
+| `sysinfo` | `yes`: an app that may ask the supervisor for `MEMINFO` (a permission it declares, §11) |
+| `documents` | `yes`: an app that may manage all the user's documents, not only those the user picks for it (the Files app, §12) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -572,3 +575,124 @@ be restarted. The compositor is trusted with what every window shows,
 and there is no trusted path for prompts yet (Phase 11). Surfaces are
 shared frames that the app keeps writing while the compositor reads
 them (no handover yet), so a fast app can tear its own window.
+
+**Since stage D1 (2026-12-15).** The display is 800x600 until `desktop`
+and 1024x768 after it. The compositor draws all window chrome itself:
+a title bar with minimise and close buttons, a soft shadow, and a top
+bar with the launcher and a button per window (click to raise, click
+the focused one to minimise). Events gained key codes and modifiers
+(`KEY`: character and evdev code), pointer motion (`MOTION`, coalesced),
+the wheel (`WHEEL`), keyboard focus (`FOCUS`) and `LEAVE`; Alt+Tab
+raises the bottom window. `close()` takes a window down; an app then
+sends `EXIT` to the supervisor, which stops it and takes its memory
+back (`supervisor: notes exited`), and the launcher can start it again.
+The compositor reuses the slots of closed windows
+(`rt::idl::receive_next_into`), so the old limit of about 500 surface
+pages over its lifetime is gone. A surface may be up to 256 pages
+(1 MiB, for example 640x400).
+
+Text is anti-aliased: `crates/fontgen` reads DejaVu Sans, Sans Bold and
+Sans Mono (`assets/fonts`) on the build machine and rasterises them into
+8-bit coverage atlases (13 px, and 20 px for large text), which
+`cells::font` embeds. No font parser runs inside fluid. The toolkit
+(`cells::ui`) has a theme (light and dark), rounded rectangles, text
+fitting with an ellipsis, buttons with hover and pressed states, a
+one-line text field, a wrapping multi-line editor with a caret and
+scrolling, a scrolling list and a toggle; it still allocates nothing.
+
+## 11. Apps (stage D2)
+
+An app is a cell whose manifest says `app=yes`. It starts with a window
+and nothing else: `supervisor_core::may_load_app` refuses, at boot, an
+app manifest that asks for hardware (`ports`, `irq`, `pci`), objects of
+its own (`memory`, `pager`, `placement`, `slots`), `launcher`, an
+endpoint (`provides`) or any service outside `APP_SERVICES` (`display`,
+and from D3 `files` and `settings`). The rule is a pure function over
+facts, unit-tested and checked by Kani for every input
+(`apps_have_no_ambient_authority`).
+
+| Supervisor call | Who may make it |
+| --- | --- |
+| `MEMINFO` | any cell that is not an app; an app only with `sysinfo=yes` |
+| `CELLINFO` (who is badge N: kind, name) | the launcher (the compositor), and from D3 a service apps use (the documents service): never an app |
+| `APPS` (the k-th app to offer) | the launcher only |
+| `LAUNCH` | the launcher only; anyone else gets 2 (refused) |
+| `EXIT` | a `start=demand` cell on the address-space rung |
+
+A refused call is answered with `REFUSED` (`u64::MAX`) instead of being
+left without a reply.
+
+**Whose window is it.** The compositor leads every title bar with the
+name the supervisor has for the cell behind it (`CELLINFO`), and shows
+the title the app asked for only after it, in grey. An app titled
+"Notes" that is not Notes shows as "Intruder — Notes".
+
+**Input comes from drivers.** `Compositor::input` is accepted only from
+cells that drive a device (by `CELLINFO`); anyone else gets `DENIED`, so
+an app cannot type into or click on other windows. Raw drawing (`Compositor::fill`) is refused to apps, and to every
+cell once the desktop is on, so an app draws only inside its window.
+Buttons act only when the press started on them, so dragging onto
+Clear, Delete or the picker's Save does nothing.
+
+**An app that crashes costs its own window.** The supervisor restarts
+it, which revokes its memory and with it the frames the compositor was
+reading. The compositor runs one priority above every other cell, so on
+one processor no app can run, crash and lose its memory while the
+compositor is reading its window; before reading a window it checks
+that its frames still exist, and drops the window if they do not. With
+more than one processor this needs a stronger guarantee (a substrate
+call that reads a frame or fails, or a handover of frames).
+
+**The launcher** lists the apps the supervisor offers (`APPS`: every
+`app=yes`, `start=demand` cell), not a list built into the compositor.
+`intruder`, a hostile test app, is offered only in builds with init's
+`test-apps`; `cargo xtask desktop` launches it and checks that its
+`MEMINFO`, `CELLINFO`, `LAUNCH` and key injection are refused, that its
+window is labelled with its real name, and that crashing it leaves the
+rest of the desktop as it was.
+
+## 12. Documents and the file picker (stage D3)
+
+An app gets the user's files the way it gets the screen: through a
+service, never the disk. The `documents` cell keeps the user's documents
+under `home/` in the file system (`fs`, which no app may use) and
+provides `files` (`interfaces::Files`), an app-facing service.
+
+**The user picks, the app gets one handle.** `pick(OPEN | SAVE)` shows
+a picker window drawn by the documents service itself, not by the app:
+its title bar reads "Documents (system)" with a blue stripe, which the
+compositor draws for any window of a cell that is not an app, so an app
+cannot draw a convincing fake. The picker is modal for the calling app
+(its call waits). What the user chooses becomes a handle kept on the
+service's side, keyed by the app's badge; the substrate's replies carry
+no capabilities, so this is a grant table, as in Capsicum's
+`cap_rights` with a powerbox or xdg-desktop-portal's document portal.
+Another app that guesses the number gets `NOT_FOUND`. A picked-to-open
+handle reads; a picked-to-save handle also writes, through `stage`,
+`put` and `commit`, so a save lands whole or not at all.
+
+**Managing all documents is a declared permission.** `list`, `open` (by
+path), `remove` and `rename` are for an app with `documents=yes` (the
+Files app). The documents service asks the supervisor who an attaching
+app is (`CELLINFO`, kind bit `DOCUMENTS`), so an app cannot claim it.
+Folders are empty entries whose names end in `/` (the file system is
+flat: 64 entries, names up to 47 bytes, so a path holds 42).
+
+| Op | Who | What |
+| --- | --- | --- |
+| `pick(mode, name_len)` | any app | the picker; a handle and its path, or `NOT_FOUND` if cancelled |
+| `size`, `read` | the handle's app | reading a granted file |
+| `stage`, `put`, `commit` | the handle's app, write handles | replacing it, all at once |
+| `close` | the handle's app | giving the handle back |
+| `list`, `open`, `remove`, `rename` | `documents=yes` apps | managing documents |
+
+`cargo xtask desktop` saves from Notes through the picker (Ctrl+S, then
+Enter), has the Files app list the file and make a folder, checks both
+on the disk image from the host, and has the hostile test app guess 32
+handles, list the documents and open one by name: all refused.
+
+**Limits.** One save is staged at a time; a second app's `stage` cancels
+the first's, which then fails. The handles live in the documents cell's
+memory, so its restart forgets them (apps see `NOT_FOUND` and pick
+again). Init's capability table grew from 128 to 256 pages (1 MiB) for
+the slots of the larger app windows.

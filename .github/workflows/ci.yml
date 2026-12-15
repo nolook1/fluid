@@ -14,7 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install QEMU, OVMF, GDB and swtpm
+        # The runner image's Microsoft package source is not needed and
+        # sometimes answers 403, which fails `apt-get update`: drop it.
         run: |
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdb swtpm
       - name: Install the pinned Rust toolchain

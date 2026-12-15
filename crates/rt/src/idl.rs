@@ -97,9 +97,24 @@ pub mod err {
     /// which may or may not have taken effect, and the effect must not be
     /// repeated (`rt::outbox::device` with `Repeat::Never`).
     pub const UNCERTAIN: u64 = 0x109;
+    /// The caller may not make this request (an app asking for what only
+    /// a driver or the system may do).
+    pub const DENIED: u64 = 0x10a;
 }
 
 static BADGE: AtomicU64 = AtomicU64::new(0);
+/// Where the next received capability lands, if a server chose (0: the
+/// slot after the last one).
+static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// For a server's `attach`: the next capability it receives lands in
+/// `slot`, an empty slot it picked, instead of the slot after this one.
+/// A server that frees the frames of clients that went away (the
+/// compositor) reuses their slots this way, so its table does not run
+/// out over a long session.
+pub fn receive_next_into(slot: u64) {
+    NEXT_SLOT.store(slot, Ordering::Relaxed);
+}
 /// Requests this cell re-sent after a server restart.
 static REPLAYED: AtomicU64 = AtomicU64::new(0);
 
@@ -345,7 +360,10 @@ pub fn serve(
         let result = if m.label == ATTACH {
             if m.caps == 1 {
                 let r = attach(slot.get());
-                slot.set(slot.get() + 1);
+                // The server may have picked a free slot for the next one
+                // (a slot it emptied); otherwise the next slot up.
+                let next = NEXT_SLOT.swap(0, Ordering::Relaxed);
+                slot.set(if next != 0 { next } else { slot.get() + 1 });
                 // The next capability lands in the next slot. Set it now,
                 // not only at the next receive: a direct call (sandbox
                 // rung) delivers into the slot the IPC buffer names

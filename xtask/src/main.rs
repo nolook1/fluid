@@ -16,8 +16,9 @@
 //!   reproduces on another from its report tuple
 //! * `cache`              Phase 9: the native-code cache, signed by a TPM
 //!   (swtpm) and by the fallback key, with a tampered entry
-//! * `desktop`            Phase 10: the desktop through its launcher and
-//!   input devices, RAM in use and idle wakeups
+//! * `desktop`            Phase 10 and stages D1-D2: the desktop through its
+//!   launcher and input devices, closing and reopening an app, the hostile
+//!   test app's attempts refused, RAM in use and idle wakeups
 //! * `repro`              build twice from different directories and check
 //!   the artifacts are bit-for-bit identical
 //! * `size`               count substrate code against its budget (spec §11)
@@ -620,7 +621,7 @@ fn shell_session(
         // A line `@wait TEXT` sends nothing: the session goes on once TEXT
         // has appeared in the output (again, after the previous `@wait`).
         // `@hmp COMMAND` gives QEMU's monitor a command (keys), `@point X
-        // Y` moves the tablet to that pixel of an 800x600 screen and
+        // Y` moves the tablet to that pixel of the desktop's 1024x768 screen and
         // `@click` presses its left button (both through QMP, since the
         // human monitor only moves relative mice), `@shot NAME` saves a
         // screenshot as target/NAME.ppm, and `@sleep MS` pauses.
@@ -635,7 +636,7 @@ fn shell_session(
             sent += 1;
         } else if let Some(xy) = line.strip_prefix("@point ") {
             let mut v = xy.split(' ').map(|n| n.parse::<u32>().unwrap_or(0));
-            let (x, y) = (v.next().unwrap_or(0) * 0x8000 / 800, v.next().unwrap_or(0) * 0x8000 / 600);
+            let (x, y) = (v.next().unwrap_or(0) * 0x8000 / 1024, v.next().unwrap_or(0) * 0x8000 / 768);
             input_events(
                 &qmp,
                 &format!(
@@ -764,7 +765,7 @@ fn undo_test() -> Result {
 /// the RAM in use and the idle wakeups.
 fn desktop_test() -> Result {
     eprintln!("xtask: desktop test: compositor, virtio keyboard and tablet, two apps started on demand");
-    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
     let image = root().join("target").join("desktop-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
     let script = [
@@ -775,7 +776,7 @@ fn desktop_test() -> Result {
         "@point 600 500",
         "@click",
         "kvtest 300",
-        "@point 160 15",
+        "@point 100 16",
         "@click",
         "@wait notes: window open",
         "@hmp sendkey shift-h",
@@ -788,13 +789,120 @@ fn desktop_test() -> Result {
         "@hmp sendkey d",
         "@hmp sendkey ret",
         "@wait notes: line \"Hi fluid\"",
-        "@point 260 15",
+        "@point 175 16",
         "@click",
         "@wait monitor: RAM in use",
         // Once the input has settled, the same load does move it.
         "@sleep 700",
         "kvtest 300",
         "@wait supervisor: moved kv to the sandbox rung",
+        // Close Notes with its close button: the app exits and gives its
+        // memory back; the launcher starts it again.
+        "@point 623 75",
+        "@click",
+        "@wait supervisor: notes exited",
+        "@point 100 16",
+        "@click",
+        "@wait notes: window open",
+        "@hmp sendkey shift-h",
+        "@hmp sendkey e",
+        "@hmp sendkey l",
+        "@hmp sendkey l",
+        "@hmp sendkey o",
+        "@hmp sendkey spc",
+        "@hmp sendkey a",
+        "@hmp sendkey g",
+        "@hmp sendkey a",
+        "@hmp sendkey i",
+        "@hmp sendkey n",
+        "@hmp sendkey ret",
+        "@hmp sendkey shift-w",
+        "@hmp sendkey r",
+        "@hmp sendkey a",
+        "@hmp sendkey p",
+        "@hmp sendkey p",
+        "@hmp sendkey e",
+        "@hmp sendkey d",
+        "@hmp sendkey spc",
+        "@hmp sendkey t",
+        "@hmp sendkey e",
+        "@hmp sendkey x",
+        "@hmp sendkey t",
+        "@hmp sendkey spc",
+        "@hmp sendkey i",
+        "@hmp sendkey n",
+        "@hmp sendkey spc",
+        "@hmp sendkey t",
+        "@hmp sendkey h",
+        "@hmp sendkey e",
+        "@hmp sendkey spc",
+        "@hmp sendkey n",
+        "@hmp sendkey e",
+        "@hmp sendkey w",
+        "@hmp sendkey spc",
+        "@hmp sendkey t",
+        "@hmp sendkey o",
+        "@hmp sendkey o",
+        "@hmp sendkey l",
+        "@hmp sendkey k",
+        "@hmp sendkey i",
+        "@hmp sendkey t",
+        "@hmp sendkey comma",
+        "@hmp sendkey spc",
+        "@hmp sendkey w",
+        "@hmp sendkey i",
+        "@hmp sendkey t",
+        "@hmp sendkey h",
+        "@hmp sendkey spc",
+        "@hmp sendkey a",
+        "@hmp sendkey n",
+        "@hmp sendkey t",
+        "@hmp sendkey i",
+        "@hmp sendkey minus",
+        "@hmp sendkey a",
+        "@hmp sendkey l",
+        "@hmp sendkey i",
+        "@hmp sendkey a",
+        "@hmp sendkey s",
+        "@hmp sendkey e",
+        "@hmp sendkey d",
+        "@hmp sendkey spc",
+        "@hmp sendkey f",
+        "@hmp sendkey o",
+        "@hmp sendkey n",
+        "@hmp sendkey t",
+        "@hmp sendkey s",
+        "@hmp sendkey dot",
+        "@wait notes: line \"Hello again\"",
+        // Save it (Ctrl+S): the picker, drawn by the documents service,
+        // suggests a name; Enter takes it. Notes gets that one file.
+        "@hmp sendkey ctrl-s",
+        "@wait documents: picker open",
+        "@sleep 300",
+        "@hmp sendkey ret",
+        "@wait notes: saved",
+        // The Files app sees it, and makes a folder.
+        "@point 248 16",
+        "@click",
+        "@wait files: window open",
+        "@point 344 234",
+        "@click",
+        "@hmp sendkey shift-w",
+        "@hmp sendkey o",
+        "@hmp sendkey r",
+        "@hmp sendkey k",
+        "@hmp sendkey ret",
+        "@wait files: made folder",
+        "@sleep 500",
+        // The hostile test app: every attempt is refused, and its window
+        // says whose it is. Crashing it costs its window, nothing else.
+        "@point 319 16",
+        "@click",
+        "@wait intruder: key injection",
+        "@sleep 300",
+        "@hmp sendkey x",
+        "@wait supervisor: cell intruder crashed",
+        "@wait intruder: key injection",
         "@sleep 500",
         "@shot desktop-test",
         "mem",
@@ -808,17 +916,46 @@ fn desktop_test() -> Result {
     if code != QEMU_SUCCESS {
         return Err(format!("desktop test: exited with status {code}"));
     }
+    // What Notes saved is on the disk, in the user's documents, whole.
+    let on_disk = disk::files(&image)?;
+    let saved =
+        on_disk.iter().find(|(n, _)| n == "home/note.txt").ok_or("desktop test: home/note.txt not on the disk")?;
+    if !saved.1.starts_with(b"Hello again\nWrapped text") {
+        return Err(format!("desktop test: home/note.txt holds {:?}", String::from_utf8_lossy(&saved.1)));
+    }
+    if !on_disk.iter().any(|(n, _)| n == "home/Work/") {
+        return Err("desktop test: the folder home/Work/ is not on the disk".into());
+    }
     for w in [
         "virtio-keyboard: ",
         "virtio-tablet: ",
         "started cell notes",
         "started cell monitor",
+        "compositor: window of Notes closed",
+        "supervisor: notes exited",
+        "intruder: system information: refused",
+        "intruder: who is cell 1: refused",
+        "intruder: launch notes: refused",
+        "intruder: key injection: refused",
+        "intruder: raw drawing: refused",
+        "intruder: guess file handles: refused",
+        "intruder: list documents: refused",
+        "intruder: open a document by name: refused",
+        "documents: the user gave Notes note.txt for writing",
+        "notes: saved note.txt",
+        "files: window open, 1 items",
+        "files: made folder Work/",
+        "compositor: refused input from Intruder, which is not a driver",
+        "compositor: window of Intruder titled \"Notes\" opened",
         "supervisor: deferred moving kv",
         "supervisor: moved kv to the sandbox rung",
     ] {
         if !out.contains(w) {
             return Err(format!("desktop test: expected {w:?} in the output"));
         }
+    }
+    if out.contains("ALLOWED") {
+        return Err("desktop test: the hostile app was allowed something (see ALLOWED above)".into());
     }
     let readings: Vec<(u64, u64, u64)> = out
         .lines()
@@ -1181,7 +1318,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 15 cells running",
+            "supervisor: 16 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -1640,7 +1777,11 @@ fn bugreport_test() -> Result {
     }
     // The request crashed ping once and on each of three replays, then
     // was quarantined instead of crashing it again (Phase 10).
-    if !out.contains("crashed its server 9 times in a row; quarantined") || !out.contains("failed on 0 on every try") {
+    // Supervisor lines can cut into these on the shared console.
+    let clean = without_logs(&out);
+    if !clean.contains("crashed its server 9 times in a row; quarantined")
+        || !clean.contains("failed on 0 on every try")
+    {
         return Err("bug-report test: the crashing request was not quarantined".into());
     }
     eprintln!("xtask: machine A (qemu64) reported: {a:?}; the request was replayed 8 times, then quarantined");
@@ -2100,6 +2241,8 @@ fn test() -> Result {
             "--package",
             "fluidfs",
             "--package",
+            "fontgen",
+            "--package",
             "cellir",
             "--package",
             "sandbox-core",
@@ -2245,6 +2388,7 @@ fn ci() -> Result {
         ("substrate", Some(KERNEL_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), "ktest"),
         ("fluidfs", None, ""),
+        ("fontgen", None, ""),
         ("cellir", None, ""),
         ("rt", Some(KERNEL_TARGET), ""),
         ("interfaces", Some(KERNEL_TARGET), ""),

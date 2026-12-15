@@ -22,6 +22,43 @@ pub const LAUNCH: u64 = 0x1a0c;
 /// To the supervisor: memory use (`words[0]`: 0 RAM in use, 1 total RAM,
 /// 2 cells running).
 pub const MEMINFO: u64 = 0x3e3f;
+/// To the supervisor, from the launcher (the compositor) or a server of
+/// an app-facing service: what the cell with badge `words[0]` is. `words[1]` 0: its kind ([`cellinfo`] bits);
+/// 1 and 2: bytes 0..8 and 8..16 of its name. [`REFUSED`] for anyone
+/// else.
+pub const CELLINFO: u64 = 0xce11;
+/// To the supervisor, from the launcher: the name (8 bytes) of the
+/// `words[0]`th app it can start, or [`REFUSED`] past the last.
+pub const APPS: u64 = 0xa995;
+/// The supervisor's answer to a call the caller may not make.
+pub const REFUSED: u64 = u64::MAX;
+
+/// Kinds of cell, from [`CELLINFO`].
+pub mod cellinfo {
+    /// An app (`app=yes`).
+    pub const APP: u64 = 1;
+    /// A device driver (it has a PCI device, ports or an interrupt).
+    pub const DRIVER: u64 = 2;
+    /// Running now.
+    pub const RUNNING: u64 = 4;
+    /// An app that may manage all of the user's documents
+    /// (`documents=yes`).
+    pub const DOCUMENTS: u64 = 8;
+}
+
+/// To the supervisor, from a `start=demand` cell: it is done (an app whose
+/// window was closed). The supervisor stops it and takes its memory back;
+/// a launcher can start it again.
+pub const EXIT: u64 = 0xe417;
+
+/// Ends this cell: asks the supervisor to stop it, which never returns.
+pub fn exit() -> ! {
+    let _ = crate::sys::call(SUPERVISOR, EXIT, [0; 4]);
+    // Not a `start=demand` cell, or the supervisor refused: sleep forever.
+    loop {
+        let _ = crate::sys::wait(IRQ_NOTE);
+    }
+}
 /// Present only in cells whose manifest says `checkpoint=yes`: the server
 /// loop calls [`COMMIT`] on it after each request, before replying. The
 /// supervisor then makes the cell's current memory and registers its
@@ -67,8 +104,10 @@ pub const FIRST_FREE: u64 = 24;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
-/// Most heap pages a manifest may ask for.
-pub const HEAP_MAX: u64 = 64;
+/// Most heap pages a manifest may ask for (1 MiB: an app's window
+/// surface lives here). IR cells in the sandbox may have at most
+/// [`crate::sandbox::IR_HEAP_MAX`].
+pub const HEAP_MAX: u64 = 256;
 
 /// Where the heap pages are mapped.
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;

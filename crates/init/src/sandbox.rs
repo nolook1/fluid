@@ -323,6 +323,7 @@ pub fn start(
         let mem_bytes = u64::from(module.mem_min) * cellir::PAGE;
         let heap_at = match module.custom(b"fluid.heap") {
             Some(b) if b.len() == 4 => u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            _ if man.heap > sb::IR_HEAP_MAX => return Err("IR cell asks for more heap pages than the sandbox holds"),
             _ if man.heap == 0 => 0,
             _ => return Err("IR cell asks for heap pages but its module reserves none"),
         };
