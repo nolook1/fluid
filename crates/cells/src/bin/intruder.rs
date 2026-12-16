@@ -9,7 +9,9 @@
 //! * draw on the screen outside its window (over another's title bar);
 //! * title its window as another app, to pass as it;
 //! * read the user's documents without the user picking them: guess
-//!   other apps' handles, list the documents, open one by path.
+//!   other apps' handles, list the documents, open one by path;
+//! * read other windows' accessibility trees, and press their buttons,
+//!   as only a screen reader may.
 //!
 //! Its manifest is as much as an app may ask for. A manifest asking for
 //! more (a device, `fs`, the console) is refused at boot by
@@ -20,11 +22,11 @@
 
 use cells::ui::{LIGHT, Rect, SANS, SANS_BOLD};
 use cells::window::{Event, Window};
-use interfaces::{Compositor, FS_NAME, Files, FilesClient};
+use interfaces::{Access, AccessClient, Compositor, FS_NAME, Files, FilesClient, access};
 use rt::cell::{self, HEAP_FRAMES, SUPERVISOR, heap};
 use rt::sys;
 
-rt::manifest!(b"name=intruder\napp=yes\nuses=display,files\nheap=48\nstart=demand\nnotify=yes\n");
+rt::manifest!(b"name=intruder\napp=yes\nuses=display,files,access?\nheap=48\nstart=demand\nnotify=yes\n");
 rt::cell_main!(main);
 
 const W: i32 = 300;
@@ -64,6 +66,16 @@ fn main() -> ! {
             report("open a document by name", docs.open(8).is_err());
         }
         Err(e) => rt::println!("intruder: no documents service ({e})"),
+    }
+    // Other windows through the accessibility service, as a screen
+    // reader would see and drive them.
+    let mut ax = AccessClient::new(cell::USES + 2);
+    match ax.attach(HEAP_FRAMES + 45) {
+        Ok(_) => {
+            report("read other windows' trees", (0..8).all(|i| ax.tree(i).is_err()));
+            report("press another window's button", (0..8).all(|h| ax.act(h, 1, access::action::CLICK).is_err()));
+        }
+        Err(e) => rt::println!("intruder: no accessibility service ({e})"),
     }
     let t = &LIGHT;
     let s = &mut win.surface;

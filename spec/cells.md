@@ -36,6 +36,13 @@ The manifest is `key=value` lines:
 | `app` | `yes`: an app, held to the app rules (§11): a window and app-facing services, nothing else |
 | `sysinfo` | `yes`: an app that may ask the supervisor for `MEMINFO` (a permission it declares, §11) |
 | `documents` | `yes`: an app that may manage all the user's documents, not only those the user picks for it (the Files app, §12) |
+| `grow` | `N`: the heap may grow to N pages while the cell runs, for a larger window (§13) |
+| `fpu` | `yes`: its thread may use x87/SSE, saved by the substrate (`THREAD_FPU`; std app cells, §14) |
+| `arena` | `N`: up to N pages at `ARENA_BASE`, lent on demand for its allocator and stack (at most 4096; std app cells, §14) |
+| `fonts` | `yes`: the system's fonts mapped read-only at `rt::fonts::BASE` (§14) |
+| `title` | the launcher's name for an app, 1 to 16 bytes; its name, capitalised, if none (§14) |
+| `assistive` | `yes`: an assistive cell (a screen reader), which reads and drives every cell's accessibility tree; never an app (§14) |
+| `syssettings` | `yes`: an app that may change the system's settings, not only its own (the Settings app, §14) |
 
 A manifest cannot declare its own trust: that comes from how the cell was
 built (§6).
@@ -801,3 +808,76 @@ Measured by `cargo xtask desktop` (QEMU TCG, release build), dragging a
 708x499 Notes window 48 steps: 10.4 ms of composing per pointer move
 before (two frames per move), 2.4 ms after. `cargo xtask run --window`
 now builds optimised; a debug build composes about 1.8 times slower.
+
+## 14. The app platform (0.2.0)
+
+Apps are built with Rust's `std` and egui (`crates/apps`); system cells
+are not. egui, AccessKit and their dependencies (59 crates, from
+`cargo tree`) are the project's first third-party code, and they run
+only in app cells, which have no authority beyond their window and the
+app-facing services their manifest names (§11).
+
+### std for app cells
+
+`std-fluid/std.patch` adds a `target_os = "fluid"` platform layer to the
+pinned toolchain's `std` sources; `cargo xtask build` copies the sources,
+applies the patch and builds `std` for the `fluid-app` target
+(`std-fluid/fluid-app.json`: x86-64 with SSE, unlike the soft-float
+system cells) with `-Zbuild-std`. The layer calls seven functions the
+app runtime provides: `__fluid_alloc`, `__fluid_dealloc`,
+`__fluid_realloc` (the arena allocator), `__fluid_write` (the log),
+`__fluid_monotonic_ns` (the TSC), `__fluid_random` (not for secrets) and
+`__fluid_exit`. Threads, files, the network and `SystemTime` are
+unsupported: egui needs none of them.
+
+An app's memory: heap pages 0, 1 and 2 are the frames it shares with the
+documents, accessibility and settings services; the window's surface
+starts at page 3 and grows with `grow=` (§13). Its stack (256 KiB) and
+allocator live in its arena (`arena=`), pages the supervisor lends from
+the same pool as `grow=` when the allocator asks (`GROW` with
+`words[1] = 1`) and takes back when the app stops. The system's fonts
+(DejaVu Sans, Sans Bold, Sans Mono) are mapped read-only from init's
+image into every `fonts=yes` cell, so apps share one copy.
+
+egui runs only when an event or an accessibility action arrives, or
+when it asks for a frame at once (at most three in a row without
+input). Animations and the caret blink are off: there is no timer
+service to wake an app later.
+
+### Accessibility
+
+The `access` cell serves `Access`. A cell publishes its tree (nodes in
+depth-first order with role, flags, depth, bounds, label and value;
+`interfaces::access`) in its frame, and takes actions (click, focus,
+set value) from it. egui apps publish egui's AccessKit tree after each
+frame in which it changed, and turn actions into AccessKit action
+requests; the file picker, drawn with the in-house toolkit, publishes
+its own tree. Only a cell whose manifest says `assistive=yes` (never an
+app) may read trees (`tree`) or act (`act`); the supervisor tells the
+service by a new `CELLINFO` bit (`ASSISTIVE`, 16). Clients attach their
+notification, which wakes an app for an action and a screen reader for
+a changed tree.
+
+`cargo xtask access` runs a test-only screen reader (`reader`, started
+only in builds with init's `test-apps`): when Notes shows "reader test",
+it saves the text through the picker (presses Save, types a name into
+the picker's field, presses its Save), clears the note, opens the file
+again by choosing it in the picker's list, and checks the text is back,
+without the pointer or the keyboard.
+
+### Settings
+
+The `prefs` cell serves `Settings`: small `key=value` stores kept as
+files `settings/<cell name>` (each app's own, by its badge) and
+`settings/system` (appearance, which any app reads and only a
+`syssettings=yes` app may change; `CELLINFO` bit `SYSSETTINGS`, 32).
+The stores are outside the user's documents (`home/`), so the documents
+service never shows them. The Settings app sets the theme and text
+size; apps read them when they start.
+
+### Launcher
+
+The launcher's buttons come from the manifests of `app=yes`,
+`start=demand` cells, in image order, labelled with their `title=`.
+`APPS` (`words[1]`: 0 the name, 1 and 2 the title) gives the launcher
+both.

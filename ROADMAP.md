@@ -33,11 +33,9 @@ Fixes to kernel undo and recovery in what 0.1.0 already has. No new features. Ho
 - [6] Bug reports for a trap of a cell's own thread include the request, and a panic is reported with its message.
 - [7] Fault-injection tests for each fix, added to CI.
 
-## Next
+### 0.2.0: App platform (Dec 15, 2026)
 
-### 0.2.0: App platform
-
-Apps move to egui. The apps from 0.1.0 are ported, and Settings joins them.
+Apps move to egui. The apps from 0.1.0 are ported, and Settings joins them. How it was built and measured is in [`docs/build-log-0.2.0.md`](docs/build-log-0.2.0.md).
 
 - [8] A `std` port for app cells (allocation, time, threads as far as egui needs them), or a patched toolkit if the port proves too large.
 - [9] egui in app cells, with the event-driven repaint the idle target needs.
@@ -47,6 +45,8 @@ Apps move to egui. The apps from 0.1.0 are ported, and Settings joins them.
 - [13] Launcher entries: apps registered by manifest instead of hard-coded buttons.
 - [14] Measure what egui costs per app (code size, RAM, start time) against the 0.1.0 apps.
 - [15] Update the README: egui and AccessKit are the first third-party crates, confined to app cells.
+
+## Next
 
 ### 0.3.0: Desktop workflow
 

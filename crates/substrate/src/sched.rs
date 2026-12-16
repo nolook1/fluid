@@ -9,6 +9,7 @@
 //! control block, the request is handled, and leaving loads the registers
 //! of whichever thread should run next (or the idle loop).
 
+use crate::arch::FpuState;
 use crate::cpu::{self, Frame};
 use crate::object::{self, AddressSpace, ObjRef, Tcb, ThreadState};
 use crate::sync::SpinLock;
@@ -221,6 +222,7 @@ pub fn exit_to(frame: &mut Frame, from_idle: bool) {
         frame.cs = cpu::USER_CS as u64;
         frame.ss = cpu::USER_DS as u64;
         frame.rflags = (frame.rflags & 0xcd5) | 0x202;
+        fpu_switch(t);
         let root = crate::vspace::root_of(space);
         if crate::arch::read_cr3() != root {
             // SAFETY: every address space shares the kernel half, so the
@@ -249,9 +251,11 @@ pub fn run() -> ! {
 // ------------------------------------------------------------ lifetime
 
 /// Binds a thread to its address space and capability table.
-pub fn configure(t: u64, space: ObjRef, cspace: ObjRef, fault_ep: ObjRef, fault_badge: u64, prio: u8) {
+pub fn configure(t: u64, space: ObjRef, cspace: ObjRef, fault_ep: ObjRef, fault_badge: u64, prio: u8, fpu: bool) {
     unbind_space(t);
+    fpu_reset(t);
     let th = tcb(t);
+    th.fpu = fpu;
     th.space = space;
     th.cspace = cspace;
     th.fault_ep = fault_ep;
@@ -272,6 +276,7 @@ fn unbind_space(t: u64) {
 }
 
 pub fn destroy_thread(t: u64) {
+    fpu_reset(t);
     crate::ipc::cancel(t);
     crate::ipc::abandon_reply(t);
     block(t, ThreadState::Inactive);
@@ -279,5 +284,48 @@ pub fn destroy_thread(t: u64) {
     // Unlink the embedded IPC-buffer capability from the derivation tree.
     if let Ok(c) = substrate_core::cap::delete(&mut object::Slots, object::ipc_buffer_slot(t)) {
         object::cap_removed(c);
+    }
+}
+
+// ------------------------------------------------------------ x87 / SSE
+
+/// The thread whose values are in the x87/SSE registers, or 0 when they
+/// hold [`FpuState::CLEAN`]. CR0.TS is clear exactly when this is not 0.
+static FPU_LOADED: SpinLock<u64> = SpinLock::new(0);
+
+/// Before `t` runs: a thread with `fpu` gets its own registers back
+/// (saving the previous owner's), and any other thread runs with clean
+/// registers and TS set, so it can neither use nor (even speculatively,
+/// as in LazyFP) read another thread's values. Eager, not lazy: the
+/// cost is a save and a load when the owner changes, nothing when the
+/// same thread keeps running.
+fn fpu_switch(t: u64) {
+    let mut loaded = FPU_LOADED.lock();
+    if *loaded == t || *loaded == 0 && !tcb(t).fpu {
+        return;
+    }
+    let to = if *loaded != 0 { Some(&mut tcb(*loaded).fpu_state) } else { None };
+    if to.is_none() {
+        crate::arch::fpu_allow();
+    }
+    if tcb(t).fpu {
+        crate::arch::fpu_swap(to, &tcb(t).fpu_state);
+        *loaded = t;
+    } else if to.is_some() {
+        crate::arch::fpu_swap(to, &FpuState::CLEAN);
+        crate::arch::fpu_forbid();
+        *loaded = 0;
+    }
+}
+
+/// Gives `t` fresh x87/SSE state (a new start, a new configuration, or
+/// its end); if its values are in the registers, they are cleared.
+pub fn fpu_reset(t: u64) {
+    tcb(t).fpu_state = FpuState::CLEAN;
+    let mut loaded = FPU_LOADED.lock();
+    if *loaded == t {
+        crate::arch::fpu_swap(None, &FpuState::CLEAN);
+        crate::arch::fpu_forbid();
+        *loaded = 0;
     }
 }

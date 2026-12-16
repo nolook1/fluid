@@ -27,6 +27,8 @@ pub mod quarantine;
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).
 pub const HEAP_MAX: u64 = 768;
+/// Most pages a manifest's `arena=` may ask for (16 MiB).
+pub const ARENA_MAX: u64 = 4096;
 /// Most pages a manifest's `memory=` may ask for.
 pub const MAX_MEMORY: u64 = 512;
 /// Most extra slots a manifest's `slots=` may ask for: what a table of
@@ -89,6 +91,30 @@ pub struct Manifest<'a> {
     /// is lent from a pool only when asked for, and goes back when the
     /// cell stops. 0: the heap stays at `heap=`.
     pub grow: u64,
+    /// `fpu=yes`: its thread may use the x87/SSE registers, which the
+    /// substrate then saves and restores for it (0.2.0, for app cells
+    /// built with `std`). Other cells fault if they try.
+    pub fpu: bool,
+    /// `arena=N`: up to N pages at `rt::cell::ARENA_BASE` that the cell's
+    /// memory allocator grows into while it runs (0.2.0, for app cells
+    /// built with `std`): lent from the same pool as `grow=`, only when
+    /// asked for, and given back when the cell stops.
+    pub arena: u64,
+    /// `fonts=yes`: the system's fonts, mapped read-only at
+    /// `rt::fonts::BASE` (0.2.0, for app cells whose toolkit reads font
+    /// files: egui). Public data, shared by every cell that asks.
+    pub fonts: bool,
+    /// `assistive=yes`: an assistive cell (a screen reader), which the
+    /// accessibility service lets read every cell's tree and act on it.
+    /// Never an app: that is authority over every window.
+    pub assistive: bool,
+    /// `title=`: what the launcher calls an app (up to 16 bytes); its
+    /// name, capitalised, if none.
+    pub title: Option<&'a str>,
+    /// `syssettings=yes`: an app the settings service lets change the
+    /// system's settings (the Settings app), not only its own. A
+    /// permission the app declares, shown to the user.
+    pub syssettings: bool,
 }
 
 impl Manifest<'_> {
@@ -149,6 +175,13 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
             "sysinfo" => m.sysinfo = v == "yes",
             "documents" => m.documents = v == "yes",
             "grow" => m.grow = number(v)?,
+            "fpu" => m.fpu = v == "yes",
+            "arena" => m.arena = number(v)?,
+            "fonts" => m.fonts = v == "yes",
+            "assistive" => m.assistive = v == "yes",
+            "title" if v.is_empty() || v.len() > 16 => return Err("title= takes 1 to 16 bytes"),
+            "title" => m.title = Some(v),
+            "syssettings" => m.syssettings = v == "yes",
             _ => return Err("unknown manifest key"),
         }
     }
@@ -157,6 +190,17 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     }
     if m.grow > HEAP_MAX || (m.grow != 0 && m.grow < m.heap) {
         return Err("grow= must lie between heap= and HEAP_MAX");
+    }
+    if m.arena > ARENA_MAX {
+        return Err("arena= may be at most ARENA_MAX pages");
+    }
+    if m.arena != 0 && m.checkpoint {
+        return Err("arena= and checkpoint=yes do not go together");
+    }
+    if m.fpu && m.checkpoint {
+        // Checkpoints cover memory and general registers, not the
+        // x87/SSE registers.
+        return Err("fpu=yes and checkpoint=yes do not go together");
     }
     if m.grow != 0 && m.checkpoint {
         // Checkpoints cover the pages a cell starts with, not lent ones.
@@ -176,10 +220,11 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
     Ok(m)
 }
 
-/// The services an app may use: its window, and (from stage D3) files
-/// the user picks for it and its settings. Each one hands out authority
-/// per app, by the badge on the app's messages, never all of it.
-pub const APP_SERVICES: [&str; 3] = ["display", "files", "settings"];
+/// The services an app may use: its window, (from stage D3) files the
+/// user picks for it and its settings, and (0.2.0) the accessibility
+/// service, to show its own tree. Each one hands out authority per app,
+/// by the badge on the app's messages, never all of it.
+pub const APP_SERVICES: [&str; 4] = ["display", "files", "settings", "access"];
 
 /// What an app's manifest asks for, reduced to facts (strings are matched
 /// in [`AppFacts::new`], so the rule itself is checked by Kani without
@@ -191,7 +236,8 @@ pub struct AppFacts {
     pub hardware: bool,
     /// Untyped memory, a pager, the placement board, extra slots.
     pub objects: bool,
-    /// It may start other cells.
+    /// It may start other cells, or (`assistive=yes`) read and drive
+    /// every cell's accessibility tree.
     pub launcher: bool,
     /// It serves an endpoint of its own.
     pub provides: bool,
@@ -205,7 +251,7 @@ impl AppFacts {
             app: m.app,
             hardware: m.ports.is_some() || m.irq.is_some() || m.pci.is_some(),
             objects: m.memory > 0 || m.pager.is_some() || m.placement || m.slots > 0,
-            launcher: m.launcher,
+            launcher: m.launcher || m.assistive,
             provides: m.provides.is_some(),
             app_services_only: m
                 .uses
@@ -227,7 +273,7 @@ pub fn may_load_app(f: &AppFacts) -> Result<(), &'static str> {
     } else if f.hardware {
         Err("an app may not drive hardware")
     } else if f.objects || f.launcher {
-        Err("an app may not have memory, a pager, slots, the board or launch cells")
+        Err("an app may not have memory, a pager, slots, the board, launch cells or be assistive")
     } else if f.provides {
         Err("an app may not serve an endpoint")
     } else if !f.app_services_only {
@@ -278,12 +324,17 @@ pub const STACK_PAGES: u64 = 16;
 /// Pages of a cell's address-space object: [`SPACE_PAGES`] covers a heap
 /// of up to 512 pages; add a page table for each 512 heap pages beyond
 /// (`grow=` included), and for each 512 frames it may receive and map
-/// (`slots=`). The launcher (the compositor) maps each client's frames
+/// (`slots=`), and the tables of its `arena=`. The launcher (the compositor) maps each client's frames
 /// in a region of its own, so each of its 8 clients may start a table.
 pub fn space_pages(m: &Manifest) -> u64 {
     let heap = m.heap.max(m.grow).div_ceil(512).saturating_sub(1);
     let received = m.slots.div_ceil(512) + if m.launcher { 8 } else { 0 };
-    SPACE_PAGES + heap + received
+    // The arena is a region of its own: a directory-pointer table, a
+    // directory and a page table for each 512 pages.
+    let arena = if m.arena > 0 { 2 + m.arena.div_ceil(512) } else { 0 };
+    // So are the fonts (under 2 MiB: one page table).
+    let fonts = if m.fonts { 3 } else { 0 };
+    SPACE_PAGES + heap + received + arena + fonts
 }
 
 /// Pages a cell's grants may take besides what [`cell_pages`] counts
@@ -438,11 +489,17 @@ mod tests {
             "name=x\napp=yes\nplacement=yes\n",
             "name=x\napp=yes\npager=pager\n",
             "name=x\napp=yes\nprovides=files\n",
+            "name=x\napp=yes\nassistive=yes\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be refused");
         }
         // Not an app: the same manifest is fine.
         assert!(parse("name=x\nuses=fs\n").is_ok());
+        assert!(parse("name=reader\nuses=access\nassistive=yes\n").unwrap().assistive);
+        assert_eq!(parse("name=x\ntitle=System Monitor\n").unwrap().title, Some("System Monitor"));
+        assert!(parse("name=x\ntitle=A title much too long\n").is_err());
+        // Apps may show their own accessibility tree.
+        assert!(parse("name=x\napp=yes\nuses=display,access?\n").is_ok());
     }
 
     #[test]

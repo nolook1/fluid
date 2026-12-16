@@ -1,0 +1,48 @@
+[package]
+name = "apps"
+description = "App cells built with std and egui (0.2.0): the std runtime, the egui platform (input, a software renderer, accessibility), and the apps themselves."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "monitor"
+path = "src/bin/monitor.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "notes"
+path = "src/bin/notes.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "src/bin/files.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "terminal"
+path = "src/bin/terminal.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "settings"
+path = "src/bin/settings.rs"
+test = false
+bench = false
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+rt = { path = "../rt" }
+interfaces = { path = "../interfaces" }
+cells = { path = "../cells" }
+# The project's first third-party crates, confined to app cells.
+egui = { version = "0.38.1", default-features = false }

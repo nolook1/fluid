@@ -277,6 +277,9 @@ struct Desktop {
     used: [u64; SLOT_COUNT / 64],
     /// The launcher's apps, from the supervisor when the desktop starts.
     apps: [Name; MAX_APPS],
+    /// What the launcher calls them (their manifests' `title=`, or their
+    /// names).
+    titles: [Name; MAX_APPS],
     napps: usize,
     /// What the supervisor said about cells that called: badge, kind.
     known: [(u64, u64, Name); MAX_KNOWN],
@@ -423,7 +426,7 @@ impl Desktop {
     /// The launcher's buttons.
     fn launcher_buttons(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
         let mut x = 76;
-        self.apps[..self.napps].iter().enumerate().map(move |(k, a)| {
+        self.titles[..self.napps].iter().enumerate().map(move |(k, a)| {
             let w = SANS.width(a.as_str()) as i32 + 24;
             let r = Rect::new(x, 4, w, BAR_H - 8);
             x += w + 6;
@@ -764,7 +767,7 @@ impl Desktop {
         for (k, b) in self.launcher_buttons() {
             let fill = if self.hover == Hover::Launch(k) { BAR_HOVER } else { BAR_BUTTON };
             s.round(b, 6, fill);
-            s.text_center(&SANS, b, self.apps[k].as_str(), BAR_TEXT);
+            s.text_center(&SANS, b, self.titles[k].as_str(), BAR_TEXT);
         }
         let x0 = self.tasks_x();
         s.fill(Rect::new(x0 - 12, 8, 1, BAR_H - 16), BAR_HOVER);
@@ -1312,7 +1315,14 @@ impl Compositor for Desktop {
                 let r = sys::call(cell::SUPERVISOR, cell::APPS, [self.napps as u64, 0, 0, 0]);
                 match r.map(|m| m.words[0]) {
                     Ok(w) if w != cell::REFUSED => {
+                        let part = |p| sys::call(cell::SUPERVISOR, cell::APPS, [self.napps as u64, p, 0, 0]);
+                        let t = (part(1).map_or(0, |m| m.words[0]), part(2).map_or(0, |m| m.words[0]));
                         self.apps[self.napps] = Name::from_words(w, 0);
+                        self.titles[self.napps] = if t.0 == 0 || t.0 == cell::REFUSED {
+                            self.apps[self.napps]
+                        } else {
+                            Name::from_words(t.0, t.1)
+                        };
                         self.napps += 1;
                     }
                     _ => break,
@@ -1508,6 +1518,7 @@ fn main() -> ! {
         khz: sys::tsc_khz().max(1),
         used: [0; SLOT_COUNT / 64],
         apps: [Name::default(); MAX_APPS],
+        titles: [Name::default(); MAX_APPS],
         napps: 0,
         known: [(0, 0, Name::default()); MAX_KNOWN],
     };

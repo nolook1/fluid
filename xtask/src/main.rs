@@ -27,6 +27,8 @@
 //! * `size`               count substrate code against its budget (spec §11)
 //! * `verify`             run the Kani model checks in `substrate-core`,
 //!   `sandbox-core`, `supervisor-core` and `ecs`
+//! * `access`             a test-only screen reader saves and opens a file
+//!   in Notes through the picker, by the accessibility service alone
 //! * `ci`                 everything CI runs: fmt, clippy, size, test, gdb
 //!   check, repro (Kani runs as a separate CI job)
 //!
@@ -49,7 +51,7 @@ const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 /// QEMU exit statuses produced by the substrate's `qemu::exit`.
 const QEMU_SUCCESS: i32 = 33;
 const QEMU_FAILURE: i32 = 35;
-const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -76,6 +78,8 @@ fn main() -> ExitCode {
         Some("bugreport") => bugreport_test(),
         Some("cache") => cache_test(),
         Some("desktop") => desktop_test(),
+        Some("apps") => apps_test(),
+        Some("access") => access_test(),
         Some("restart") => restart_test(),
         Some("audio") => audio_test(),
         Some("recovery") => recovery_test(),
@@ -196,6 +200,7 @@ fn build(b: &Build) -> Result<PathBuf> {
     let user_dir = b.target_dir.join("user");
     let user_out = user_dir.join(KERNEL_TARGET).join(b.profile());
     let ir_out = build_ir(b)?;
+    let apps_out = build_apps(b)?;
     let compiler = compiler_digest(b)?;
     for pkg in ["cells", "init"] {
         let mut cmd = cargo();
@@ -205,6 +210,7 @@ fn build(b: &Build) -> Result<PathBuf> {
             .arg(&user_dir)
             .env("FLUID_CELLS_DIR", &user_out)
             .env("FLUID_IR_DIR", &ir_out)
+            .env("FLUID_APPS_DIR", &apps_out)
             .env("FLUID_SANDBOX", b.sandbox)
             .env("FLUID_FUSE", b.fuse)
             .env("FLUID_PLACEMENT", if b.policy { "policy" } else { "fixed" })
@@ -257,6 +263,110 @@ fn build(b: &Build) -> Result<PathBuf> {
     copy(&b.loader_efi(), &boot.join("BOOTX64.EFI"))?;
     copy(&b.kernel_elf(), &fluid.join("substrate.elf"))?;
     Ok(esp)
+}
+
+/// The JSON target of app cells built with std (`std-fluid/`).
+const APP_TARGET: &str = "fluid-app";
+
+/// fluid's std: the pinned toolchain's library sources with
+/// `std-fluid/std.patch` applied (the platform layer for app cells),
+/// under `$CARGO_HOME/fluid-std/<hash>/library`. Prepared once per patch and
+/// toolchain.
+fn std_sources(b: &Build) -> Result<PathBuf> {
+    let sysroot = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .current_dir(&b.workspace)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("rustc --print sysroot: {e}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
+    let src = sysroot.join("lib/rustlib/src/rust/library");
+    if !src.join("std").exists() {
+        return Err(format!("{} missing: the toolchain needs its rust-src component", src.display()));
+    }
+    let patch_file = b.workspace.join("std-fluid/std.patch");
+    let patch = read(&patch_file)?;
+    let mut key = patch.clone();
+    key.extend_from_slice(cargo_rustc_version(&b.workspace)?.as_bytes());
+    // In cargo's home, not the workspace: cargo hashes the absolute path
+    // of std's sources into every crate it builds, so one place for every
+    // checkout keeps the app binaries the same wherever the workspace is.
+    let dir = cargo_home().join("fluid-std").join(&sha256::hex(&key)[..16]);
+    let lib = dir.join("library");
+    if dir.join("ready").exists() {
+        return Ok(lib);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cp = Command::new("cp");
+    cp.arg("-R").arg(&src).arg(&lib);
+    status(&mut cp, "copy the library sources")?;
+    let mut patch = Command::new("patch");
+    patch.args(["-p1", "--quiet", "--forward", "-d"]).arg(&lib).arg("-i").arg(&patch_file);
+    status(&mut patch, "apply std-fluid/std.patch")?;
+    fs::write(dir.join("ready"), b"").map_err(|e| e.to_string())?;
+    Ok(lib)
+}
+
+/// Builds the app cells (`crates/apps`): std for fluid from
+/// [`std_sources`], egui, and the apps, for `std-fluid/fluid-app.json`
+/// (x86-64 with SSE2; the substrate saves those registers for cells
+/// whose manifest says `fpu=yes`). Returns the directory holding them.
+fn build_apps(b: &Build) -> Result<PathBuf> {
+    let dir = b.target_dir.join("apps");
+    let mut cmd = apps_cargo(b, "build")?;
+    // `profile.app` in Cargo.toml: optimised for size, one LTO unit.
+    let profile = if b.release { "app" } else { "debug" };
+    if b.release {
+        cmd.args(["--profile", "app"]);
+    }
+    status(&mut cmd, "build the app cells")?;
+    Ok(dir.join(APP_TARGET).join(profile))
+}
+
+/// `cargo SUB` for the app cells, with fluid's std (`build` or `clippy`).
+fn apps_cargo(b: &Build, sub: &str) -> Result<Command> {
+    let lib = std_sources(b)?;
+    let dir = b.target_dir.join("apps");
+    let mut cmd = cargo();
+    cmd.current_dir(&b.workspace)
+        .args([sub, "--package", "apps", "--bins"])
+        .args(["-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zjson-target-spec"])
+        // By name, found through RUST_TARGET_PATH: given as a path, the
+        // target's absolute path goes into every crate's hash, and the
+        // binaries depend on where the workspace is.
+        .args(["--target", APP_TARGET])
+        .env("RUST_TARGET_PATH", b.workspace.join("std-fluid"))
+        .arg("--target-dir")
+        .arg(&dir)
+        // Cargo's build-std reads the library from the sysroot unless
+        // told otherwise; this is how it builds fluid's std instead.
+        .env("__CARGO_TESTS_ONLY_SRC_ROOT", &lib)
+        // build-std is unstable; the toolchain stays the pinned stable one.
+        .env("RUSTC_BOOTSTRAP", "1");
+    cmd.args(package_features(b, "apps"));
+    // std's sources sit under the target directory, which cargo names
+    // relative to the workspace when it is inside it: remap that form too,
+    // or the binaries depend on where the target directory is.
+    // std's sources first: they are inside cargo's home, and the last
+    // matching prefix wins.
+    let std_dir = lib.parent().unwrap_or(&lib);
+    let remap = [
+        format!("--remap-path-prefix={}=/fluid", b.workspace.display()),
+        format!("--remap-path-prefix={}=/cargo", cargo_home().display()),
+        format!("--remap-path-prefix={}=/rustc", std_dir.display()),
+    ];
+    // A target found by name in RUST_TARGET_PATH is unstable for rustc.
+    let flags =
+        ["-Cstrip=debuginfo".to_string(), "-Zunstable-options".into()].into_iter().chain(remap).collect::<Vec<_>>();
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    Ok(cmd)
+}
+
+/// Cargo's home (where crates.io sources are unpacked).
+fn cargo_home() -> PathBuf {
+    env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".cargo"))
 }
 
 /// Cells that are also built to IR for the sandbox rung.
@@ -945,8 +1055,8 @@ fn desktop_test() -> Result {
         // The Files app sees it, and makes a folder.
         "@point 248 16",
         "@click",
-        "@wait files: window open",
-        "@point 344 234",
+        "@wait files: window open, first frame",
+        "@point 317 226",
         "@click",
         "@hmp sendkey shift-w",
         "@hmp sendkey o",
@@ -1052,6 +1162,8 @@ fn desktop_test() -> Result {
         "intruder: guess file handles: refused",
         "intruder: list documents: refused",
         "intruder: open a document by name: refused",
+        "intruder: read other windows' trees: refused",
+        "intruder: press another window's button: refused",
         "documents: the user gave Notes note.txt for writing",
         "notes: saved note.txt",
         "files: window open, 1 items",
@@ -1116,6 +1228,137 @@ fn desktop_test() -> Result {
         return Err("desktop test: the desktop uses 400 MiB or more".into());
     }
     eprintln!("xtask: desktop test passed");
+    Ok(())
+}
+
+/// 0.2.0: the egui apps. Opens each from the launcher, takes a
+/// screenshot, and reports what each costs (first frame, memory).
+fn apps_test() -> Result {
+    eprintln!("xtask: apps test: the egui apps, opened from the launcher");
+    let esp = build(&Build::new(true, &["qemu-exit"]))?;
+    let image = root().join("target").join("apps-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let script = [
+        "desktop",
+        "@wait compositor: desktop started",
+        // Settings first: the apps opened after it follow its theme.
+        "@point 403 16",
+        "@click",
+        "@wait settings: window open",
+        "@sleep 300",
+        "@point 172 164",
+        "@click",
+        "@wait prefs: settings set system theme=dark",
+        "@sleep 500",
+        "@shot apps-settings",
+        "@point 217 106",
+        "@click",
+        "@wait prefs: settings set settings page=About",
+        "@point 100 16",
+        "@click",
+        "@wait notes: appearance dark",
+        "@wait notes: window open",
+        "@hmp sendkey shift-h",
+        "@hmp sendkey i",
+        "@hmp sendkey ret",
+        "@wait notes: line \"Hi\"",
+        "@sleep 500",
+        "@shot apps-notes",
+        "@point 175 16",
+        "@click",
+        "@wait monitor: window open",
+        "@sleep 500",
+        "@shot apps-monitor",
+        "@point 248 16",
+        "@click",
+        "@wait files: window open, first",
+        "@sleep 500",
+        "@shot apps-files",
+        "@point 321 16",
+        "@click",
+        "@wait terminal: window open",
+        "@sleep 300",
+        "@hmp sendkey l",
+        "@hmp sendkey s",
+        "@hmp sendkey ret",
+        "@wait terminal: $ ls",
+        "@sleep 500",
+        "@shot apps-terminal",
+        "mem",
+        "halt",
+    ];
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("apps test: exited with status {code}"));
+    }
+    for l in out.lines().filter(|l| l.contains("window open, first frame")) {
+        eprintln!("xtask: apps test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    // The theme Settings chose is in the system's settings store, outside
+    // the user's documents.
+    let on_disk = disk::files(&image)?;
+    if !on_disk.iter().any(|(n, d)| n == "settings/system" && d == b"theme=dark\n") {
+        return Err("apps test: settings/system does not hold theme=dark".into());
+    }
+    // And the page it showed last in its own store.
+    if !on_disk.iter().any(|(n, d)| n == "settings/settings" && d == b"page=About\n") {
+        return Err("apps test: settings/settings does not hold page=About".into());
+    }
+    eprintln!("xtask: apps test passed");
+    Ok(())
+}
+
+/// A screen reader (the test-only `reader` cell) saves what the user
+/// typed in Notes through the file picker, and opens it again, by the
+/// accessibility service alone: it reads Notes' tree (from egui's
+/// AccessKit output) and the picker's (drawn in-house), and presses,
+/// types and chooses there without the pointer or the keyboard.
+fn access_test() -> Result {
+    eprintln!("xtask: access test: a screen reader saves and opens a file through the picker");
+    let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
+    let image = root().join("target").join("access-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let mut script =
+        vec!["desktop", "@wait compositor: desktop started", "@point 100 16", "@click", "@wait notes: window open"];
+    // Typed by the user; the reader acts once it sees the words.
+    for k in ["r", "e", "a", "d", "e", "r", "spc", "t", "e", "s", "t"] {
+        script.push(match k {
+            "spc" => "@hmp sendkey spc",
+            k => Box::leak(format!("@hmp sendkey {k}").into_boxed_str()),
+        });
+    }
+    script.extend(["@wait reader: done", "@sleep 300", "@shot access-notes", "halt"]);
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("access test: exited with status {code}"));
+    }
+    for want in [
+        "access: reader is assistive",
+        "reader: listening",
+        "reader: press button \"Save\" in notes",
+        "reader: documents shows \"Save a document from Notes\"",
+        "reader: type into text field \"Name\" in documents",
+        "reader: press button \"Save\" in documents",
+        "documents: the user gave Notes reader.txt for writing",
+        "notes: saved reader.txt (11 bytes)",
+        "reader: press button \"Clear\" in notes",
+        "reader: press list item \"reader.txt\" in documents",
+        "documents: the user gave Notes reader.txt for reading",
+        "notes: opened reader.txt (11 bytes)",
+        "reader: done: Notes shows the saved text again",
+    ] {
+        if !out.contains(want) {
+            return Err(format!("access test: no {want:?} in the log"));
+        }
+    }
+    let on_disk = disk::files(&image)?;
+    if !on_disk.iter().any(|(n, d)| n == "home/reader.txt" && d == b"reader test") {
+        return Err("access test: home/reader.txt does not hold \"reader test\"".into());
+    }
+    for l in out.lines().filter(|l| l.contains("reader: ")) {
+        eprintln!("xtask: access test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    eprintln!("xtask: access test passed");
     Ok(())
 }
 
@@ -1567,7 +1810,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 16 cells running",
+            "supervisor: 18 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
@@ -2520,6 +2763,8 @@ fn test() -> Result {
             "supervisor-core",
             "--package",
             "ecs",
+            "--package",
+            "interfaces",
         ]),
         "host tests",
     )?;
@@ -2559,6 +2804,8 @@ fn test() -> Result {
     bugreport_test()?;
     cache_test()?;
     desktop_test()?;
+    apps_test()?;
+    access_test()?;
     restart_test()?;
     audio_test()?;
     recovery_test()?;
@@ -2612,6 +2859,17 @@ fn repro() -> Result {
             sha256::hex(&dx),
             if same { "identical" } else { "DIFFERS" }
         );
+    }
+    if !ok {
+        // Which app cell differs, if any (they are built apart from the
+        // rest, with fluid's std).
+        let apps = |b: &Build| b.target_dir.join("apps").join(APP_TARGET).join("app");
+        for name in ["notes", "monitor", "files", "terminal", "settings"] {
+            let same = read(&apps(&a).join(name))? == read(&apps(&b).join(name))?;
+            eprintln!("xtask: app {name}: {}", if same { "identical" } else { "DIFFERS" });
+        }
+        eprintln!("xtask: the second build is kept in {} to compare", copy_dir.display());
+        return Err("builds are not reproducible".into());
     }
     let _ = fs::remove_dir_all(&copy_dir);
     if ok { Ok(()) } else { Err("builds are not reproducible".into()) }
@@ -2678,6 +2936,10 @@ fn ci() -> Result {
         cmd.args(["--", "-D", "warnings"]);
         status(&mut cmd, &format!("clippy {pkg}"))?;
     }
+    // The app cells build with fluid's std, for their own target.
+    let mut cmd = apps_cargo(&Build::new(false, &[]), "clippy")?;
+    cmd.args(["--", "-D", "warnings"]);
+    status(&mut cmd, "clippy apps")?;
     size()?;
     test()?;
     gdb(false, true)?;

@@ -18,9 +18,10 @@ const INIT_ELF: &[u8] = include_bytes!(env!("FLUID_INIT_PATH"));
 const SUBSTRATE_RESERVE_PAGES: u64 = 1024; // 4 MiB
 const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts
-/// (about 13,100 slots; the D3 desktop, with every app open, takes about
-/// 6,800). 1 MiB.
-const INIT_TABLE_PAGES: u64 = 256;
+/// (about 26,200 slots; the 0.2.0 desktop, with its egui apps open, took
+/// more than the 13,100 of 256 pages: a slot per page of each app's image
+/// and arena). 2 MiB.
+const INIT_TABLE_PAGES: u64 = 512;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 
@@ -48,10 +49,6 @@ pub fn create() {
     put(t, init_slots::SELF_THREAD, thread);
     put(t, init_slots::SELF_SPACE, space);
     put(t, init_slots::SELF_CAP_TABLE, table);
-    // Untyped memory: the longest free run, less a reserve (a Memory
-    // object is one contiguous block).
-    let init_pages = mm::frames::largest_run().saturating_sub(SUBSTRATE_RESERVE_PAGES);
-    put(t, init_slots::MEMORY, alloc(ObjType::Memory, init_pages));
     put(t, init_slots::IO_PORTS, Cap { extra: 0x1_0000, ..Cap::new(ObjType::IoPorts, 0, Rights::ALL) });
     put(t, init_slots::INTERRUPT_CONTROL, Cap::new(ObjType::InterruptControl, 0, Rights::ALL));
     put(t, init_slots::DEVICE_MEMORY, Cap { extra: 1 << 46, ..Cap::new(ObjType::DeviceMemory, 0, Rights::ALL) });
@@ -78,13 +75,16 @@ pub fn create() {
         let mut v = start;
         while v < end {
             let mut f = alloc(ObjType::Frame, 1);
-            // Copy the part of the segment that overlaps this page.
-            for (i, b) in data.iter().enumerate() {
-                let addr = seg.vaddr + i as u64;
-                if addr >= v && addr < v + PAGE_SIZE {
-                    // SAFETY: fresh frame, offset < 4096.
-                    unsafe { object::ptr::<u8>(f.object + (addr - v)).write(*b) };
-                }
+            // Copy the part of the segment that overlaps this page (only
+            // that part: walking the whole segment for every page made
+            // booting quadratic in the image's size).
+            let (lo, hi) = (v.max(seg.vaddr), (v + PAGE_SIZE).min(seg.vaddr + data.len() as u64));
+            if lo < hi {
+                let src = &data[(lo - seg.vaddr) as usize..(hi - seg.vaddr) as usize];
+                // SAFETY: fresh frame; `lo - v + src.len()` <= 4096.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), object::ptr::<u8>(f.object + (lo - v)), src.len())
+                };
             }
             f.rights =
                 if seg.writable() { Rights::READ.union(Rights::WRITE) } else { Rights::READ.union(Rights::EXECUTE) };
@@ -119,8 +119,15 @@ pub fn create() {
     assert!(crate::syscall::copy_cap(r, buf, object::ipc_buffer_slot(thread.object)));
     slot += 1;
 
+    // Untyped memory: the longest free run, less a reserve (a Memory
+    // object is one contiguous block). Taken after the image's frames
+    // (single pages, from anywhere): taken before, it left the image only
+    // the reserve and the smaller runs, which a 0.2.0 image outgrew.
+    let init_pages = mm::frames::largest_run().saturating_sub(SUBSTRATE_RESERVE_PAGES);
+    put(t, init_slots::MEMORY, alloc(ObjType::Memory, init_pages));
+
     let none = object::ObjRef::NONE;
-    sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY);
+    sched::configure(thread.object, object::obj_ref(space.object), object::obj_ref(t), none, 0, INIT_PRIORITY, false);
     // SAFETY: freshly created thread, not yet visible to anything else.
     let tcb = unsafe { object::get::<object::Tcb>(thread.object) };
     tcb.prio = INIT_PRIORITY;

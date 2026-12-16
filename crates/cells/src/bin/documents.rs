@@ -14,6 +14,11 @@
 //! The picker is trusted UI: it is drawn here, not by the app, and the
 //! compositor marks it as a system window under this cell's own name.
 //! While it is open, other requests wait (it is modal for now).
+//!
+//! The picker is drawn with the in-house toolkit, not egui (system UI
+//! stays out of third-party code), and shows its own accessibility tree
+//! to the accessibility service: a screen reader can read the list and
+//! the name field, and choose, type and press as the user would (0.2.0).
 
 #![no_std]
 #![no_main]
@@ -21,22 +26,26 @@
 use cells::Shared;
 use cells::ui::{self, Button, LIGHT, List, Rect, SANS, SANS_BOLD, TextField};
 use cells::window::{Event, Window};
-use interfaces::{FS_DATA, FS_MAX_DATA, FS_NAME, Files, Fs, FsClient, files, serve_files};
-use rt::cell::{self, HEAP_FRAMES, SUPERVISOR, heap};
+use interfaces::access::{self as ax, Node, Writer, action, flag, role};
+use interfaces::{Access, AccessClient, FS_DATA, FS_MAX_DATA, FS_NAME, Files, Fs, FsClient, files, serve_files};
+use rt::cell::{self, HEAP_FRAMES, IRQ_NOTE, SUPERVISOR, heap};
 use rt::idl::err;
 use rt::sys;
 
-rt::manifest!(b"name=documents\nprovides=files\nuses=fs,display\nheap=180\nnotify=yes\n");
+rt::manifest!(b"name=documents\nprovides=files\nuses=fs,display,access?\nheap=181\nnotify=yes\n");
 rt::cell_main!(main);
 
 /// Endpoints, in `uses=` order.
 const FS: u64 = cell::USES;
 const DISPLAY: u64 = cell::USES + 1;
+const ACCESS: u64 = cell::USES + 2;
 /// The picker's window; the heap page after its surface is the frame
 /// shared with the file system.
 const W: i32 = 480;
 const H: i32 = 380;
 const FS_PAGE: u64 = 179;
+/// The frame shared with the accessibility service.
+const ACCESS_PAGE: u64 = 180;
 const _: () = assert!((W * H * 4) as u64 <= FS_PAGE * 4096);
 
 const PREFIX: &[u8] = b"home/";
@@ -91,6 +100,8 @@ struct Grant {
 
 struct Client {
     badge: u64,
+    /// Where its frame was received, and where it is mapped.
+    slot: u64,
     frame: Shared,
     /// Who it is, from the supervisor: its name, and whether it may
     /// manage all documents.
@@ -114,6 +125,8 @@ struct Service {
     staging: Option<(u64, u64)>,
     entries: [Entry; MAX_ENTRIES],
     nentries: usize,
+    /// The accessibility service, if there is one.
+    access: Option<AccessClient>,
 }
 
 impl Service {
@@ -240,6 +253,27 @@ enum Outcome {
     Cancelled,
 }
 
+/// What woke the picker: the user, or a screen reader acting for them.
+enum Input {
+    Window(Event),
+    /// An action from the accessibility service: kind and node (any
+    /// value stays in the shared frame's action area).
+    Access(u64, u64),
+}
+
+/// Node ids of the picker's tree.
+mod id {
+    pub const WINDOW: u64 = 1;
+    pub const PLACE: u64 = 2;
+    pub const UP: u64 = 3;
+    pub const LIST: u64 = 4;
+    pub const NAME: u64 = 5;
+    pub const CANCEL: u64 = 6;
+    pub const OK: u64 = 7;
+    /// List rows: `ROW + row`.
+    pub const ROW: u64 = 100;
+}
+
 impl Picker<'_> {
     fn ok(&self) -> Button {
         if self.save { SAVE } else { OPEN }
@@ -306,6 +340,95 @@ impl Picker<'_> {
         CANCEL.draw(s, t, CANCEL.hit(px, py), false);
         ok.draw(s, t, ok.hit(px, py), false);
         self.win.present_all();
+        self.publish();
+    }
+
+    /// Shows the accessibility service what is on the screen.
+    fn publish(&mut self) {
+        let Some(mut a) = self.svc.access else { return };
+        let frame = Shared(heap(ACCESS_PAGE)).bytes();
+        let mut w = Writer::new(&mut frame[..]);
+        let app = core::str::from_utf8(&self.app).unwrap_or("?").trim_end_matches('\0');
+        let mut title = [0u8; 64];
+        let head: &[u8] = if self.save { b"Save a document from " } else { b"Open a document in " };
+        let n = (head.len() + app.len()).min(64);
+        title[..head.len()].copy_from_slice(head);
+        title[head.len()..n].copy_from_slice(&app.as_bytes()[..n - head.len()]);
+        fn node(id: u64, role: u8, depth: u8, r: Rect, label: &str) -> Node<'_> {
+            Node { id, role, depth, bounds: [r.x as i16, r.y as i16, r.w as i16, r.h as i16], label, ..Node::default() }
+        }
+        let all = Rect::new(0, 0, W, H);
+        w.push(&node(id::WINDOW, role::WINDOW, 0, all, core::str::from_utf8(&title[..n]).unwrap_or("")));
+        let place = if self.dir.n > 0 { self.dir.as_str().trim_end_matches('/') } else { "Documents" };
+        w.push(&Node { value: place, ..node(id::PLACE, role::LABEL, 1, Rect::new(12, 34, W - 24, 20), "Folder") });
+        if self.dir.n > 0 {
+            w.push(&node(id::UP, role::BUTTON, 1, UP.r, "Up"));
+        }
+        w.push(&node(id::LIST, role::LIST, 1, LIST, "Documents"));
+        let mut size = [0u8; 20];
+        for row in 0..self.list.count {
+            let e = self.entry(row);
+            let name = &e.path.as_str()[self.dir.n..];
+            let folder = name.ends_with('/');
+            let y = LIST.y + (row as i32 - self.list.top as i32) * self.list.row_h;
+            let value = if folder { "folder" } else { ui::fmt_u64(u64::from(e.size), &mut size) };
+            w.push(&Node {
+                value,
+                flags: if self.list.selected == Some(row) { flag::SELECTED } else { 0 },
+                ..node(id::ROW + row as u64, role::LIST_ITEM, 2, Rect::new(LIST.x, y, LIST.w, self.list.row_h), name)
+            });
+        }
+        if self.save {
+            w.push(&Node {
+                value: self.name.text.as_str(),
+                flags: flag::FOCUSED,
+                ..node(id::NAME, role::TEXT_INPUT, 1, NAME, "Name")
+            });
+        }
+        w.push(&node(id::CANCEL, role::BUTTON, 1, CANCEL.r, "Cancel"));
+        w.push(&node(id::OK, role::BUTTON, 1, self.ok().r, self.ok().label));
+        let _ = a.publish(w.len() as u64);
+    }
+
+    /// The next input: a window event, or an action a screen reader asks
+    /// for, sleeping until there is one. Both wake the same notification.
+    fn next(&mut self) -> Input {
+        loop {
+            if let Some(e) = self.win.poll() {
+                return Input::Window(e);
+            }
+            if let Some(a) = self.svc.access.as_mut()
+                && let Ok(kind) = a.action()
+            {
+                let (node, _) = ax::get_action(Shared(heap(ACCESS_PAGE)).bytes());
+                return Input::Access(kind, node);
+            }
+            let _ = sys::wait(IRQ_NOTE);
+        }
+    }
+
+    /// Does what a screen reader asked, as the user would.
+    fn act(&mut self, kind: u64, node: u64) -> Option<Outcome> {
+        match (kind, node) {
+            (action::CLICK, id::CANCEL) => Some(Outcome::Cancelled),
+            (action::CLICK, id::OK) => self.activate(),
+            (action::CLICK, id::UP) if self.dir.n > 0 => {
+                self.up();
+                None
+            }
+            (action::CLICK, n) if n >= id::ROW && ((n - id::ROW) as usize) < self.list.count => {
+                let row = (n - id::ROW) as usize;
+                self.list.selected = Some(row);
+                self.select_into_name();
+                // Choosing a folder opens it, as a double click does.
+                if self.entry(row).path.is_folder() { self.activate() } else { None }
+            }
+            (action::SET_VALUE, id::NAME) if self.save => {
+                self.name.text.set(ax::get_action(Shared(heap(ACCESS_PAGE)).bytes()).1);
+                None
+            }
+            _ => None,
+        }
     }
 
     /// The path to answer with, if the current choice is one.
@@ -352,7 +475,16 @@ impl Picker<'_> {
         self.reload();
         self.draw();
         loop {
-            let e = self.win.wait();
+            let e = match self.next() {
+                Input::Window(e) => e,
+                Input::Access(kind, node) => {
+                    if let Some(o) = self.act(kind, node) {
+                        return o;
+                    }
+                    self.draw();
+                    continue;
+                }
+            };
             let done = match e {
                 Event::Close => Some(Outcome::Cancelled),
                 Event::Key { code: ui::key::ESC, .. } => Some(Outcome::Cancelled),
@@ -463,6 +595,9 @@ impl Files for Service {
         };
         let outcome = p.run();
         p.win.close();
+        if let Some(a) = self.access.as_mut() {
+            let _ = a.publish(0);
+        }
         let appname = core::str::from_utf8(&app).unwrap_or("?").trim_end_matches('\0');
         match outcome {
             Outcome::Cancelled => {
@@ -647,11 +782,25 @@ impl Files for Service {
         name[8..].copy_from_slice(&ask(2).to_le_bytes());
         name[0] = name[0].to_ascii_uppercase();
         let documents = kind != cell::REFUSED && kind & cell::cellinfo::DOCUMENTS != 0;
-        let c = Client { badge, frame, name, documents };
+        let c = Client { badge, slot, frame, name, documents };
+        // Its own entry (a restarted app), else a free one, else one whose
+        // app stopped (its frame is gone), else the first. The frame it
+        // replaces is given back, and the next one goes to the lowest slot
+        // no client holds, so repeated app launches do not run out of
+        // slots (0.2.0).
         let i = (self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.badge == badge)))
             .or_else(|| self.clients.iter().position(Option::is_none))
+            .or_else(|| self.clients.iter().position(|c| c.as_ref().is_some_and(|c| sys::identify(c.slot).is_err())))
             .unwrap_or(0);
+        if let Some(old) = self.clients[i].take().filter(|c| c.slot != slot) {
+            let _ = sys::unmap(old.slot);
+            let _ = sys::delete(old.slot);
+        }
         self.clients[i] = Some(c);
+        let held = |s: u64| self.clients.iter().flatten().any(|c| c.slot == s);
+        if let Some(s) = (cell::FIRST_FREE..HEAP_FRAMES).find(|&s| !held(s)) {
+            rt::idl::receive_next_into(s);
+        }
         Ok(0)
     }
 }
@@ -667,7 +816,13 @@ fn main() -> ! {
         staging: None,
         entries: [Entry { path: Path::EMPTY, size: 0 }; MAX_ENTRIES],
         nentries: 0,
+        access: None,
     };
+    // The notification first, the frame last (see the access service).
+    let mut access = AccessClient::new(ACCESS);
+    if access.attach(IRQ_NOTE).and_then(|_| access.attach(HEAP_FRAMES + ACCESS_PAGE)).is_ok() {
+        svc.access = Some(access);
+    }
     svc.scan();
     serve_files(&mut svc, cell::SERVE, cell::FIRST_FREE)
 }

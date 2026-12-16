@@ -119,6 +119,13 @@ impl Window {
         Self::open_with(USES, 1, w, h, true, title)
     }
 
+    /// As [`Window::open_resizable`], with the surface from heap page
+    /// `base` (the pages before it are the app's own, for frames it
+    /// shares with services).
+    pub fn open_resizable_at(base: u64, w: u32, h: u32, title: &[u8]) -> Result<Window, u64> {
+        Self::open_with(USES, base, w, h, true, title)
+    }
+
     fn open_with(slot: u64, base: u64, w: u32, h: u32, resizable: bool, title: &[u8]) -> Result<Window, u64> {
         let mut c = CompositorClient::new(slot);
         let pages = pages_for(w, h);

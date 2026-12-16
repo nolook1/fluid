@@ -7,13 +7,20 @@ design overview lives in the project's design doc; the interfaces the code
 implements live in [`spec/`](spec/).
 
 All code here is original. No code is copied or ported from other operating
-systems or tutorials, and there are no third-party crates. The one
-third-party input is font data: the DejaVu fonts in `assets/fonts`, read
-by our own code at build time.
+systems or tutorials. Since 0.2.0 the apps are the one exception to "no
+third-party crates": they are built with egui and AccessKit (59 crates in
+all, from `cargo tree -p apps`), which run only inside app cells, outside
+the trusted base. An app cell has no authority beyond its window and the
+app-facing services its manifest names, so a bug in that code costs only
+that app. The substrate, supervisor, drivers, compiler, system services
+and system UI (compositor, file picker) have no third-party crates. The
+other third-party input is font data: the DejaVu fonts in `assets/fonts`,
+rasterised by our own code at build time for system UI and shared
+read-only with the apps, whose egui parses them.
 
 ## Status
 
-The current release is **0.1.1**: everything described below, with the recovery fixes of [`docs/build-log-0.1.1.md`](docs/build-log-0.1.1.md) (quarantine across clients, per-cell recovery from sandbox host faults, a timeout on the native-code cache load, a bounded outbox, fuller bug reports). Planned work, by version, is in [`ROADMAP.md`](ROADMAP.md), and the design in [`docs/design-overview.md`](docs/design-overview.md). The phases named below are how 0.1.0 was built; [`docs/build-log-0.1.0.md`](docs/build-log-0.1.0.md) has the details and measurements.
+The current release is **0.2.0**, the app platform: apps are built with Rust's `std` (a fluid port, `std-fluid/`) and egui; Notes, Files, Monitor and Terminal are ported to it and Settings joins them; an accessibility service lets a screen reader read and drive both egui apps (through AccessKit) and the file picker; launcher entries come from app manifests. What it costs per app (about 2.5 MB of code and 3–4 MB of RAM each, against 60–130 KB and 0.6–1.4 MB for the 0.1.0 apps) and how it was built are in [`docs/build-log-0.2.0.md`](docs/build-log-0.2.0.md). 0.1.1 brought the recovery fixes of [`docs/build-log-0.1.1.md`](docs/build-log-0.1.1.md) (quarantine across clients, per-cell recovery from sandbox host faults, a timeout on the native-code cache load, a bounded outbox, fuller bug reports). Planned work, by version, is in [`ROADMAP.md`](ROADMAP.md), and the design in [`docs/design-overview.md`](docs/design-overview.md). The phases named below are how 0.1.0 was built; [`docs/build-log-0.1.0.md`](docs/build-log-0.1.0.md) has the details and measurements.
 
 **Phase 0 (foundations): done.** UEFI boot in QEMU through our own loader,
 serial console, panic handler, GDB, reproducible builds, CI.
@@ -159,8 +166,9 @@ declared authority (the documents and memory figures), with `ls`, `cat`,
 can be resized and maximised; an app takes memory for a larger window
 only when it grows (the supervisor lends pages and takes them back when
 the app stops), and the compositor draws each frame off-screen in bands,
-so dragging no longer shows half-drawn windows. Next: settings (D5). See
-`spec/cells.md` §10–13.
+so dragging no longer shows half-drawn windows. D5 (0.2.0): a Settings
+app, a settings service with per-app storage, and apps on egui with an
+accessibility service. See `spec/cells.md` §10–14.
 
 | Path | What |
 | --- | --- |
@@ -171,13 +179,15 @@ so dragging no longer shows half-drawn windows. Next: settings (D5). See
 | `crates/sandbox-core` | the sandbox host's rules (allowed system calls, slot windows, pointer checks) as pure functions; host-tested and model-checked with Kani |
 | `crates/ecs` | the policy layer's entity-component system: packed columns, a conflict-free batch plan (model-checked with Kani), digests and deterministic replay; no allocation |
 | `crates/rt` | user-mode runtime: system calls, messages, the cell ABI, `interface!`, the sandbox layout; an IR mode for cells built to IR |
-| `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping, Bench, Pager and Pressure interfaces |
+| `crates/interfaces` | Console, Block, Fs, Net, Display, Kv, Ping, Bench, Pager, Pressure, Files, Access (with its tree format) and Settings interfaces |
 | `crates/fontgen` | reads TrueType fonts and rasterises them into coverage atlases, on the build machine (host-tested) |
 | `assets/fonts` | DejaVu Sans, Sans Bold and Sans Mono 2.37 (Bitstream Vera licence), font data only |
 | `crates/fluidfs` | FLUIDFS0, the file-system format (host-tested; also used by xtask's mkfs) |
 | `crates/cellir` | the cell IR: format, validator, reference interpreter, optimiser, checked register allocator, x86-64 compiler, SHA-256 (spec/ir.md) |
 | `codegen` | the rustc backend that builds cells into cell IR (pinned nightly) |
-| `crates/cells` | the cells: console, virtio-blk, virtio-net, compositor, virtio-keyboard, virtio-tablet, notes, monitor, kv, fs, ping, pinger, shell, the sandbox host, the placement policy, the pager and a memory-pressure workload |
+| `crates/cells` | the system cells (`no_std`, no third-party crates): console, virtio-blk, virtio-net, compositor, virtio-keyboard, virtio-tablet, audio, kv, fs, documents (with the file picker), access, prefs (settings), ping, pinger, shell, the sandbox host, the placement policy, the pager, a memory-pressure workload, and the test-only intruder and reader |
+| `crates/apps` | the app cells, built with `std` and egui (0.2.0): Notes, Monitor, Files, Terminal, Settings, and their platform layer (allocator, software renderer, input, AccessKit adapter) |
+| `std-fluid` | the patch that adds fluid to the pinned toolchain's `std`, and the `fluid-app` target |
 | `crates/init` | the first user process: the supervisor (loading, restart, checkpoints, compiling IR cells for the sandbox, the native-code cache and its TPM key), and the user-mode test suite in test builds |
 | `xtask` | build / run / test / debug / verify tool; no third-party crates |
 | `spec/boot-protocol.md` | loader → substrate contract |
@@ -193,6 +203,7 @@ so dragging no longer shows half-drawn windows. Next: settings (D5). See
 - `qemu-system-x86_64` (8.2 or later, with `intel-iommu`) and OVMF (`apt install qemu-system-x86 ovmf`)
   on Linux; on macOS, QEMU from MacPorts (`sudo port install qemu`) or Homebrew (`brew install qemu`), whose
   bundled EDK2 firmware is found automatically (or set `OVMF_CODE` and `OVMF_VARS`)
+- `patch`, to apply `std-fluid/std.patch` to the toolchain's `std` sources (the `rust-src` component, pinned in `rust-toolchain.toml`)
 - `gdb` for debugging
 - optional: Kani for `cargo xtask verify`
 - optional: `swtpm` (`apt install swtpm`) for the TPM half of `cargo xtask cache`; without it that half is skipped
@@ -210,6 +221,8 @@ cargo xtask bugreport     # Phase 9: a bug captured on one QEMU CPU model reprod
 cargo xtask cache         # Phase 9: the TPM-signed native-code cache (uses swtpm if installed); 0.1.1: load timeout
 cargo xtask recovery      # 0.1.1: quarantine across clients, bug reports, outbox overflow, sandbox host faults
 cargo xtask desktop       # Phase 10: the desktop, launcher, input, RAM in use and idle wakeups
+cargo xtask apps          # 0.2.0: each egui app and Settings, first-frame times, settings on disk
+cargo xtask access        # 0.2.0: a test screen reader saves and opens a file through the picker
 cargo xtask gdb           # boot paused, attach GDB, stop at substrate::kmain
 cargo xtask repro         # build from two directories, check byte-identical output
 cargo xtask size          # substrate line count against the 10,000-line budget

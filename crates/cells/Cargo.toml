@@ -115,26 +115,8 @@ test = false
 bench = false
 
 [[bin]]
-name = "notes"
-path = "src/bin/notes.rs"
-test = false
-bench = false
-
-[[bin]]
 name = "documents"
 path = "src/bin/documents.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "files"
-path = "src/bin/files.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "terminal"
-path = "src/bin/terminal.rs"
 test = false
 bench = false
 
@@ -145,10 +127,23 @@ test = false
 bench = false
 
 [[bin]]
-name = "monitor"
-path = "src/bin/monitor.rs"
+name = "access"
+path = "src/bin/access.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "prefs"
+path = "src/bin/prefs.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "reader"
+path = "src/bin/reader.rs"
+test = false
+bench = false
+
 
 [lib]
 test = false

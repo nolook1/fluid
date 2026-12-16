@@ -27,8 +27,11 @@ pub const MEMINFO: u64 = 0x3e3f;
 /// 1 and 2: bytes 0..8 and 8..16 of its name. [`REFUSED`] for anyone
 /// else.
 pub const CELLINFO: u64 = 0xce11;
-/// To the supervisor, from the launcher: the name (8 bytes) of the
-/// `words[0]`th app it can start, or [`REFUSED`] past the last.
+/// To the supervisor, from the launcher: the `words[0]`th app it can
+/// start (from the manifests of `app=yes`, `start=demand` cells), or
+/// [`REFUSED`] past the last. `words[1]` 0: its name (8 bytes, for
+/// [`LAUNCH`]); 1 and 2: bytes 0..8 and 8..16 of its `title=` (0 if it
+/// has none).
 pub const APPS: u64 = 0xa995;
 /// The supervisor's answer to a call the caller may not make.
 pub const REFUSED: u64 = u64::MAX;
@@ -44,6 +47,11 @@ pub mod cellinfo {
     /// An app that may manage all of the user's documents
     /// (`documents=yes`).
     pub const DOCUMENTS: u64 = 8;
+    /// An assistive cell, such as a screen reader (`assistive=yes`).
+    pub const ASSISTIVE: u64 = 16;
+    /// An app that may change the system's settings
+    /// (`syssettings=yes`: the Settings app).
+    pub const SYSSETTINGS: u64 = 32;
 }
 
 /// To the supervisor, from a `start=demand` cell: it is done (an app whose
@@ -60,6 +68,12 @@ pub const GROW: u64 = 0x960e;
 /// Asks for the heap to reach `pages` pages (see [`GROW`]).
 pub fn grow(pages: u64) -> bool {
     crate::sys::call(SUPERVISOR, GROW, [pages, 0, 0, 0]).is_ok_and(|m| m.words[0] == 0)
+}
+
+/// Asks for the arena (`arena=` in the manifest) to reach `pages` pages,
+/// mapped from [`ARENA_BASE`] (a [`GROW`] with `words[1]` = 1).
+pub fn grow_arena(pages: u64) -> bool {
+    crate::sys::call(SUPERVISOR, GROW, [pages, 1, 0, 0]).is_ok_and(|m| m.words[0] == 0)
 }
 
 /// Ends this cell: asks the supervisor to stop it, which never returns.
@@ -147,6 +161,9 @@ pub const ATTACH_BASE: u64 = 0x0000_2000_0000_0000;
 /// space with `attach`, so it trusts the pager as an L4 task trusts its
 /// pager.
 pub const PAGED_BASE: u64 = 0x0000_4000_0000_0000;
+/// Where the arena (`arena=`) is mapped: memory a `std` app cell's
+/// allocator grows into ([`grow_arena`]).
+pub const ARENA_BASE: u64 = 0x0000_5000_0000_0000;
 /// A read-only copy of the PCI device's configuration space (`pci=`).
 pub const PCI_CONFIG: u64 = 0x0000_3000_0000_0000;
 /// Memory BAR `n` of the device is mapped (uncached) at
@@ -216,6 +233,12 @@ pub fn set_manifest(m: &'static [u8]) {
     // SAFETY: written once, by the cell's entry point, before any other
     // code of the cell runs.
     unsafe { (&raw mut MANIFEST).write(m) };
+}
+
+/// The cell's manifest (empty before `main`).
+pub fn manifest() -> &'static [u8] {
+    // SAFETY: only written before `main`.
+    unsafe { (&raw const MANIFEST).read() }
 }
 
 /// The cell's name, from its manifest (empty before `main`).
