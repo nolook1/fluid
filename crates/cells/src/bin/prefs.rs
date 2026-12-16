@@ -30,6 +30,8 @@ const _: () = assert!(st::STORE_MAX as u64 <= FS_MAX_DATA);
 
 struct Client {
     badge: u64,
+    /// Where its frame was received, and where it is mapped.
+    slot: u64,
     frame: Shared,
     name: [u8; 16],
     system: bool,
@@ -138,6 +140,23 @@ impl Settings for Service {
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {
+        let r = self.take(slot);
+        if r.is_err() {
+            let _ = sys::unmap(slot);
+            let _ = sys::delete(slot);
+        }
+        // The next frame goes to the lowest slot no client holds, so
+        // repeated app launches do not run out of slots.
+        let held = |s: u64| self.clients.iter().flatten().any(|c| c.slot == s);
+        if let Some(s) = (cell::FIRST_FREE..HEAP_FRAMES).find(|&s| !held(s)) {
+            rt::idl::receive_next_into(s);
+        }
+        r
+    }
+}
+
+impl Service {
+    fn take(&mut self, slot: u64) -> Result<u64, u64> {
         let badge = rt::idl::badge();
         let ask =
             |part| sys::call(SUPERVISOR, cell::CELLINFO, [badge, part, 0, 0]).map_or(cell::REFUSED, |m| m.words[0]);
@@ -150,10 +169,17 @@ impl Settings for Service {
         name[..8].copy_from_slice(&ask(1).to_le_bytes());
         name[8..].copy_from_slice(&ask(2).to_le_bytes());
         let system = kind & cell::cellinfo::SYSSETTINGS != 0;
+        // Its own entry (a restarted cell), else a free one, else one
+        // whose cell stopped (its frame is gone).
         let i = (self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.badge == badge)))
             .or_else(|| self.clients.iter().position(Option::is_none))
-            .unwrap_or(0);
-        self.clients[i] = Some(Client { badge, frame, name, system });
+            .or_else(|| self.clients.iter().position(|c| c.as_ref().is_some_and(|c| sys::identify(c.slot).is_err())))
+            .ok_or(err::NO_SPACE)?;
+        if let Some(old) = self.clients[i].take().filter(|c| c.slot != slot) {
+            let _ = sys::unmap(old.slot);
+            let _ = sys::delete(old.slot);
+        }
+        self.clients[i] = Some(Client { badge, slot, frame, name, system });
         Ok(0)
     }
 }

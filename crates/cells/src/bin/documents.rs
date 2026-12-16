@@ -100,6 +100,8 @@ struct Grant {
 
 struct Client {
     badge: u64,
+    /// Where its frame was received, and where it is mapped.
+    slot: u64,
     frame: Shared,
     /// Who it is, from the supervisor: its name, and whether it may
     /// manage all documents.
@@ -780,11 +782,25 @@ impl Files for Service {
         name[8..].copy_from_slice(&ask(2).to_le_bytes());
         name[0] = name[0].to_ascii_uppercase();
         let documents = kind != cell::REFUSED && kind & cell::cellinfo::DOCUMENTS != 0;
-        let c = Client { badge, frame, name, documents };
+        let c = Client { badge, slot, frame, name, documents };
+        // Its own entry (a restarted app), else a free one, else one whose
+        // app stopped (its frame is gone), else the first. The frame it
+        // replaces is given back, and the next one goes to the lowest slot
+        // no client holds, so repeated app launches do not run out of
+        // slots (0.2.0).
         let i = (self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.badge == badge)))
             .or_else(|| self.clients.iter().position(Option::is_none))
+            .or_else(|| self.clients.iter().position(|c| c.as_ref().is_some_and(|c| sys::identify(c.slot).is_err())))
             .unwrap_or(0);
+        if let Some(old) = self.clients[i].take().filter(|c| c.slot != slot) {
+            let _ = sys::unmap(old.slot);
+            let _ = sys::delete(old.slot);
+        }
         self.clients[i] = Some(c);
+        let held = |s: u64| self.clients.iter().flatten().any(|c| c.slot == s);
+        if let Some(s) = (cell::FIRST_FREE..HEAP_FRAMES).find(|&s| !held(s)) {
+            rt::idl::receive_next_into(s);
+        }
         Ok(0)
     }
 }

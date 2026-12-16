@@ -73,7 +73,9 @@ fn resolve(cwd: &str, arg: &str, folder: bool) -> Option<String> {
 
 /// The folder `p` is in.
 fn parent(p: &str) -> &str {
-    let b = &p[..p.len().saturating_sub(1)];
+    // Without its own trailing `/` (a folder's), never cutting a
+    // character in two (`café`).
+    let b = p.strip_suffix('/').unwrap_or(p);
     &p[..b.rfind('/').map_or(0, |i| i + 1)]
 }
 
@@ -400,9 +402,35 @@ impl Term {
             };
             self.input = self.recall.map_or(String::new(), |k| self.history[k].clone());
         }
-        if take(ui, Modifiers::NONE, Key::Enter) {
-            self.enter();
+        self.lines_typed(ui);
+    }
+
+    /// Typing that ends lines, taken here in the order it came: one frame
+    /// can hold several keys (the platform gathers every waiting event),
+    /// and a character typed just before Enter belongs to that command,
+    /// not the next. What comes after the last Enter is left to the input
+    /// line, which also handles moving the caret.
+    fn lines_typed(&mut self, ui: &mut egui::Ui) {
+        let events = ui.input(|i| i.events.clone());
+        let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. });
+        let Some(last) = events.iter().rposition(enter) else { return };
+        for e in &events[..=last] {
+            match e {
+                egui::Event::Text(t) => self.input.push_str(t),
+                egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                    self.input.pop();
+                }
+                e if enter(e) => self.enter(),
+                _ => {}
+            }
         }
+        ui.input_mut(|i| {
+            let mut k = 0;
+            i.events.retain(|_| {
+                k += 1;
+                k > last + 1
+            });
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, ctl: &mut Control) {

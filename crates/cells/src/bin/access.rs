@@ -27,7 +27,7 @@ use cells::Shared;
 use interfaces::access::{self, TREE_MAX};
 use interfaces::{Access, serve_access};
 use rt::abi::kind;
-use rt::cell::{self, SUPERVISOR, heap};
+use rt::cell::{self, HEAP_FRAMES, SUPERVISOR, heap};
 use rt::idl::err;
 use rt::sys;
 
@@ -60,9 +60,36 @@ struct Client {
 
 struct Service {
     clients: [Option<Client>; MAX_CLIENTS],
+    /// Slots holding received capabilities, bit `k` for slot
+    /// `FIRST_FREE + k`: freed when a client goes or attaches again, and
+    /// reused, so repeated app launches do not run out of slots.
+    used: u64,
 }
 
+/// Slots for received capabilities: from the first free one up to the
+/// heap frames. Each client holds at most two (frame and notification).
+const SLOTS: u64 = HEAP_FRAMES - cell::FIRST_FREE;
+const _: () = assert!(SLOTS as usize >= 2 * MAX_CLIENTS);
+
 impl Service {
+    /// Gives a received capability's slot back.
+    fn free(&mut self, slot: u64) {
+        let _ = sys::unmap(slot);
+        let _ = sys::delete(slot);
+        if let Some(k) = slot.checked_sub(cell::FIRST_FREE).filter(|&k| k < SLOTS) {
+            self.used &= !(1 << k);
+        }
+    }
+
+    /// Drops client `i` and the capabilities it gave.
+    fn drop_client(&mut self, i: usize) {
+        if let Some(c) = self.clients[i].take() {
+            for s in [c.frame.as_ref().map(|_| slot_of(&c)), c.note].into_iter().flatten() {
+                self.free(s);
+            }
+        }
+    }
+
     fn index(&self) -> Result<usize, u64> {
         let b = rt::idl::badge();
         self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.badge == b)).ok_or(err::NOT_ATTACHED)
@@ -125,9 +152,9 @@ impl Access for Service {
         let me = self.assistive()?;
         let f = self.frame(me)?;
         // A cell that stopped took its frame with it: its tree goes too.
-        for c in self.clients.iter_mut() {
-            if c.as_ref().is_some_and(|c| c.tree > 0 && sys::identify(slot_of(c)).is_err()) {
-                *c = None;
+        for i in 0..MAX_CLIENTS {
+            if self.clients[i].as_ref().is_some_and(|c| c.tree > 0 && !alive(c)) {
+                self.drop_client(i);
             }
         }
         let (h, c) = (self.clients.iter().enumerate())
@@ -156,6 +183,24 @@ impl Access for Service {
     }
 
     fn attach(&mut self, slot: u64) -> Result<u64, u64> {
+        if let Some(k) = slot.checked_sub(cell::FIRST_FREE).filter(|&k| k < SLOTS) {
+            self.used |= 1 << k;
+        }
+        let r = self.take(slot);
+        if r.is_err() {
+            self.free(slot);
+        }
+        // The next capability goes to the lowest free slot.
+        if let Some(k) = (0..SLOTS).find(|&k| self.used & 1 << k == 0) {
+            rt::idl::receive_next_into(cell::FIRST_FREE + k);
+        }
+        r
+    }
+}
+
+impl Service {
+    /// A frame or notification a client attached, in `slot`.
+    fn take(&mut self, slot: u64) -> Result<u64, u64> {
         let badge = rt::idl::badge();
         let (k, _, _) = sys::identify(slot).map_err(|_| err::INVALID)?;
         let i = match self.index() {
@@ -171,13 +216,12 @@ impl Access for Service {
                 let mut name = [0u8; 16];
                 name[..8].copy_from_slice(&ask(1).to_le_bytes());
                 name[8..].copy_from_slice(&ask(2).to_le_bytes());
-                // A slot whose cell went away (it shows no tree and its
-                // frame is gone) is reused.
-                let free = self
-                    .clients
-                    .iter()
-                    .position(|c| c.as_ref().is_none_or(|c| c.frame.is_none() || sys::identify(slot_of(c)).is_err()));
+                // An entry whose cell went away (its frame is gone) is
+                // reused, with its slots.
+                let free =
+                    (self.clients.iter()).position(|c| c.as_ref().is_none_or(|c| c.frame.is_some() && !alive(c)));
                 let i = free.ok_or(err::NO_SPACE)?;
+                self.drop_client(i);
                 self.clients[i] = Some(Client {
                     badge,
                     frame: None,
@@ -195,18 +239,31 @@ impl Access for Service {
                 i
             }
         };
-        let c = self.clients[i].as_mut().ok_or(err::NOT_ATTACHED)?;
-        match k {
-            kind::FRAME => {
-                c.frame = Some(Shared(cell::map_attached(slot).map_err(|e| e as u64)?));
-                c.tree = 0; // a restarted cell publishes again
-                c.pending = None;
-            }
-            kind::NOTIFICATION => c.note = Some(slot),
+        // Attached again (a restarted cell): the old one goes.
+        let c = self.clients[i].as_ref().ok_or(err::NOT_ATTACHED)?;
+        let old = match k {
+            kind::FRAME => c.frame.as_ref().map(|_| slot_of(c)),
+            kind::NOTIFICATION => c.note,
             _ => return Err(err::INVALID),
+        };
+        if let Some(o) = old.filter(|&o| o != slot) {
+            self.free(o);
+        }
+        let c = self.clients[i].as_mut().ok_or(err::NOT_ATTACHED)?;
+        if k == kind::FRAME {
+            c.frame = Some(Shared(cell::map_attached(slot).map_err(|e| e as u64)?));
+            c.tree = 0; // a restarted cell publishes again
+            c.pending = None;
+        } else {
+            c.note = Some(slot);
         }
         Ok(0)
     }
+}
+
+/// Whether the client's frame still exists (its cell has not stopped).
+fn alive(c: &Client) -> bool {
+    sys::identify(slot_of(c)).is_ok()
 }
 
 /// The slot a client's frame was received in (its mapping's page).
@@ -215,6 +272,6 @@ fn slot_of(c: &Client) -> u64 {
 }
 
 fn main() -> ! {
-    let mut svc = Service { clients: [const { None }; MAX_CLIENTS] };
+    let mut svc = Service { clients: [const { None }; MAX_CLIENTS], used: 0 };
     serve_access(&mut svc, cell::SERVE, cell::FIRST_FREE)
 }
