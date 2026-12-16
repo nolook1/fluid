@@ -207,7 +207,11 @@ fn make_child(b: &Boot, s: &mut Slots) -> Child {
     let table = slots::SELF_CAP_TABLE;
     let (ct, sp, th, stack) = (s.take(), s.take(), s.take(), s.take());
     sys::retype(slots::MEMORY, kind::CAP_TABLE, 1, table, ct).unwrap();
-    sys::retype(slots::MEMORY, kind::ADDRESS_SPACE, 16, table, sp).unwrap();
+    // A page table per 512 pages of init's code and read-only data
+    // mapped below (0.2.0: the app images and fonts made it larger than
+    // 16 pages hold), and room for the stack and the tests' own mappings.
+    let image_tables = (b.text_pages + b.ro_pages).div_ceil(512);
+    sys::retype(slots::MEMORY, kind::ADDRESS_SPACE, 16 + image_tables, table, sp).unwrap();
     sys::retype(slots::MEMORY, kind::THREAD, 1, table, th).unwrap();
     sys::retype(slots::MEMORY, kind::FRAME, 1, table, stack).unwrap();
     for i in 0..b.text_pages + b.ro_pages {
