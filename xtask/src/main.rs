@@ -1796,7 +1796,7 @@ fn cells_test() -> Result {
     expect(
         &out,
         &[
-            "supervisor: 16 cells running",
+            "supervisor: 18 cells running",
             "supervisor: virtio-net: device DMA confined to its I/O space (IOMMU)",
             "net: 10.0.2.2 is at 52:55:0a:00:02:02",
             "supervisor: virtio-blk: device DMA confined to its I/O space (IOMMU)",
