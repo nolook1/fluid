@@ -270,7 +270,7 @@ const APP_TARGET: &str = "fluid-app";
 
 /// fluid's std: the pinned toolchain's library sources with
 /// `std-fluid/std.patch` applied (the platform layer for app cells),
-/// under `target/std-fluid/<hash>/library`. Prepared once per patch and
+/// under `$CARGO_HOME/fluid-std/<hash>/library`. Prepared once per patch and
 /// toolchain.
 fn std_sources(b: &Build) -> Result<PathBuf> {
     let sysroot = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
