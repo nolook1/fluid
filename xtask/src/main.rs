@@ -287,7 +287,10 @@ fn std_sources(b: &Build) -> Result<PathBuf> {
     let patch = read(&patch_file)?;
     let mut key = patch.clone();
     key.extend_from_slice(cargo_rustc_version(&b.workspace)?.as_bytes());
-    let dir = b.target_dir.join("std-fluid").join(&sha256::hex(&key)[..16]);
+    // In cargo's home, not the workspace: cargo hashes the absolute path
+    // of std's sources into every crate it builds, so one place for every
+    // checkout keeps the app binaries the same wherever the workspace is.
+    let dir = cargo_home().join("fluid-std").join(&sha256::hex(&key)[..16]);
     let lib = dir.join("library");
     if dir.join("ready").exists() {
         return Ok(lib);
@@ -328,8 +331,11 @@ fn apps_cargo(b: &Build, sub: &str) -> Result<Command> {
     cmd.current_dir(&b.workspace)
         .args([sub, "--package", "apps", "--bins"])
         .args(["-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem", "-Zjson-target-spec"])
-        .arg("--target")
-        .arg(b.workspace.join("std-fluid").join(format!("{APP_TARGET}.json")))
+        // By name, found through RUST_TARGET_PATH: given as a path, the
+        // target's absolute path goes into every crate's hash, and the
+        // binaries depend on where the workspace is.
+        .args(["--target", APP_TARGET])
+        .env("RUST_TARGET_PATH", b.workspace.join("std-fluid"))
         .arg("--target-dir")
         .arg(&dir)
         // Cargo's build-std reads the library from the sysroot unless
@@ -338,12 +344,20 @@ fn apps_cargo(b: &Build, sub: &str) -> Result<Command> {
         // build-std is unstable; the toolchain stays the pinned stable one.
         .env("RUSTC_BOOTSTRAP", "1");
     cmd.args(package_features(b, "apps"));
+    // std's sources sit under the target directory, which cargo names
+    // relative to the workspace when it is inside it: remap that form too,
+    // or the binaries depend on where the target directory is.
+    // std's sources first: they are inside cargo's home, and the last
+    // matching prefix wins.
+    let std_dir = lib.parent().unwrap_or(&lib);
     let remap = [
         format!("--remap-path-prefix={}=/fluid", b.workspace.display()),
-        format!("--remap-path-prefix={}=/rustc", lib.parent().unwrap_or(&lib).display()),
         format!("--remap-path-prefix={}=/cargo", cargo_home().display()),
+        format!("--remap-path-prefix={}=/rustc", std_dir.display()),
     ];
-    let flags = ["-Cstrip=debuginfo".to_string()].into_iter().chain(remap).collect::<Vec<_>>();
+    // A target found by name in RUST_TARGET_PATH is unstable for rustc.
+    let flags =
+        ["-Cstrip=debuginfo".to_string(), "-Zunstable-options".into()].into_iter().chain(remap).collect::<Vec<_>>();
     cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
     Ok(cmd)
 }
@@ -2845,6 +2859,17 @@ fn repro() -> Result {
             sha256::hex(&dx),
             if same { "identical" } else { "DIFFERS" }
         );
+    }
+    if !ok {
+        // Which app cell differs, if any (they are built apart from the
+        // rest, with fluid's std).
+        let apps = |b: &Build| b.target_dir.join("apps").join(APP_TARGET).join("app");
+        for name in ["notes", "monitor", "files", "terminal", "settings"] {
+            let same = read(&apps(&a).join(name))? == read(&apps(&b).join(name))?;
+            eprintln!("xtask: app {name}: {}", if same { "identical" } else { "DIFFERS" });
+        }
+        eprintln!("xtask: the second build is kept in {} to compare", copy_dir.display());
+        return Err("builds are not reproducible".into());
     }
     let _ = fs::remove_dir_all(&copy_dir);
     if ok { Ok(()) } else { Err("builds are not reproducible".into()) }
