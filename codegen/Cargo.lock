@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cellir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sandbox-core",
 ]
@@ -18,11 +18,11 @@ dependencies = [
 
 [[package]]
 name = "sandbox-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "substrate-core",
 ]
 
 [[package]]
 name = "substrate-core"
-version = "0.2.0"
+version = "0.3.0"

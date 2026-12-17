@@ -76,6 +76,16 @@ pub mod sys {
     /// per IR cell, so the substrate, not the host, keeps each cell's
     /// slots inside its own window.
     pub const THREAD_WINDOW: u64 = 37;
+    /// `note_bind(notification)`: binds the notification (Read right) to
+    /// the calling thread, so that a `recv` or `reply_recv` it makes also
+    /// returns once the notification is signalled, with label
+    /// [`super::label::NOTIFIED`], badge 0 and the signalled bits as word 0
+    /// (the bits are cleared). Slot 0 unbinds. A notification is bound to
+    /// at most one thread and a thread to at most one notification
+    /// (`InvalidArgument` otherwise). This is how a server that also
+    /// drives a device hears its interrupts without a second thread or
+    /// polling (0.3.0; seL4's bound notifications are the prior art).
+    pub const NOTE_BIND: u64 = 38;
     /// Flag in the system call number: see [`windowed`].
     pub const WINDOWED: u64 = 1 << 8;
 
@@ -242,6 +252,9 @@ pub mod label {
     /// Fault messages: `FAULT | vector`. Words: faulting address (CR2 for
     /// page faults), instruction pointer, error code, 0.
     pub const FAULT: u64 = 0xfa17_0000;
+    /// A bound notification was signalled (`sys::NOTE_BIND`). Word 0:
+    /// the bits. Badge 0, which no client's endpoint capability has.
+    pub const NOTIFIED: u64 = 0xb07e_0000;
 }
 
 /// Where the substrate maps init's IPC buffer.

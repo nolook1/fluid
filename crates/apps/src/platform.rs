@@ -26,7 +26,7 @@ use cells::window::{Event, MAX_PAGES, Window, pages_for};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportId};
 use interfaces::access::{self as ax, Writer, flag, role};
-use interfaces::{Access, AccessClient};
+use interfaces::{Access, AccessClient, Clipboard, ClipboardClient, Notify, NotifyClient};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,8 +37,12 @@ pub const DOCS_PAGE: u64 = 0;
 pub const ACCESS_PAGE: u64 = 1;
 /// Heap page shared with the settings service ([`crate::prefs`]).
 pub const SETTINGS_PAGE: u64 = 2;
+/// Heap page shared with the clipboard and notification services, for
+/// the text of a copy, a paste or a notification. Both read and write it
+/// only during a call, and the app makes one call at a time.
+pub const TEXT_PAGE: u64 = 3;
 /// Where the window's surface starts.
-const SURFACE: u64 = 3;
+const SURFACE: u64 = 4;
 
 /// Heap pages an app with a resizable `w` x `h` window asks for (`heap=`):
 /// the pages it shares with services, and its surface.
@@ -54,6 +58,31 @@ pub fn uses_slot(name: &str) -> Option<u64> {
     let uses = m.lines().find_map(|l| l.strip_prefix("uses="))?;
     let k = uses.split(',').position(|u| u.trim_end_matches('?') == name)?;
     Some(rt::cell::USES + k as u64)
+}
+
+/// The text page, as bytes.
+fn text_page() -> &'static mut [u8] {
+    Shared(rt::cell::heap(TEXT_PAGE)).bytes()
+}
+
+/// Posts a notification: `title` and `body`, under this app's name (the
+/// system adds the name; the app cannot choose it). Needs `notify?` in
+/// the manifest's `uses=`. Errors are the interface's (`rt::idl::err`).
+pub fn notify(title: &str, body: &str) -> Result<(), u64> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ATTACHED: AtomicBool = AtomicBool::new(false);
+    let mut n = NotifyClient::new(uses_slot("notify").ok_or(rt::idl::err::DENIED)?);
+    if !ATTACHED.load(Ordering::Relaxed) {
+        n.attach(rt::cell::HEAP_FRAMES + TEXT_PAGE)?;
+        ATTACHED.store(true, Ordering::Relaxed);
+    }
+    let text = format!("{}\n{}", title.replace('\n', " "), body);
+    let mut len = text.len().min(interfaces::notify::MAX);
+    while !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    text_page()[..len].copy_from_slice(&text.as_bytes()[..len]);
+    n.post(len as u64).map(|_| ())
 }
 
 /// What the app asks of the platform during a frame.
@@ -255,6 +284,9 @@ pub struct Platform {
     access: Option<AccessClient>,
     shown: Vec<u8>,
     title: String,
+    /// The clipboard service, used only right after the user pressed
+    /// Ctrl+C, Ctrl+X or Ctrl+V (the compositor grants each one call).
+    clipboard: Option<ClipboardClient>,
 }
 
 impl Platform {
@@ -273,6 +305,9 @@ impl Platform {
         if access.is_some() {
             ctx.enable_accesskit();
         }
+        let clipboard = uses_slot("clipboard")
+            .map(ClipboardClient::new)
+            .and_then(|mut c| c.attach(rt::cell::HEAP_FRAMES + TEXT_PAGE).is_ok().then_some(c));
         if let Some(mut p) = crate::prefs::Prefs::connect() {
             let a = Appearance::load(&mut p);
             if a != Appearance::default() {
@@ -299,6 +334,7 @@ impl Platform {
             access,
             shown: Vec::new(),
             title: String::from_utf8_lossy(title).into_owned(),
+            clipboard,
         })
     }
 
@@ -321,6 +357,22 @@ impl Platform {
                             repeat: false,
                             modifiers: m,
                         });
+                    }
+                }
+                // Copy, cut and paste (Ctrl+Shift too, as terminals use):
+                // egui asks for these as events. A paste takes the text
+                // now, while the grant the compositor gave for this key
+                // press is fresh.
+                if m.ctrl && !m.alt {
+                    match code {
+                        46 => self.events.push(egui::Event::Copy),
+                        45 => self.events.push(egui::Event::Cut),
+                        47 => {
+                            if let Some(t) = self.paste() {
+                                self.events.push(egui::Event::Paste(t));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(c) = ch
@@ -377,6 +429,11 @@ impl Platform {
         };
         let had_input = !input.events.is_empty();
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, ctl));
+        for c in &out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(t) = c {
+                self.copy(t);
+            }
+        }
         if let Some(u) = out.platform_output.accesskit_update.take() {
             self.publish(&u);
         }
@@ -441,6 +498,26 @@ impl Platform {
             }
             let _ = rt::sys::wait(rt::cell::IRQ_NOTE);
         }
+    }
+
+    /// The clipboard's text, if the service is there and lets this app
+    /// paste now.
+    fn paste(&mut self) -> Option<String> {
+        let n = self.clipboard.as_mut()?.paste().ok()? as usize;
+        let t = String::from_utf8_lossy(&text_page()[..n.min(interfaces::clipboard::MAX)]).into_owned();
+        (!t.is_empty()).then_some(t)
+    }
+
+    /// Puts `t` on the clipboard (cut at the service's limit, on a
+    /// character boundary).
+    fn copy(&mut self, t: &str) {
+        let Some(c) = self.clipboard.as_mut() else { return };
+        let mut n = t.len().min(interfaces::clipboard::MAX);
+        while !t.is_char_boundary(n) {
+            n -= 1;
+        }
+        text_page()[..n].copy_from_slice(&t.as_bytes()[..n]);
+        let _ = c.copy(n as u64);
     }
 
     /// Takes the actions a screen reader asked for, as egui input.

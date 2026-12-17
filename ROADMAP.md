@@ -46,11 +46,9 @@ Apps move to egui. The apps from 0.1.0 are ported, and Settings joins them. How 
 - [14] Measure what egui costs per app (code size, RAM, start time) against the 0.1.0 apps.
 - [15] Update the README: egui and AccessKit are the first third-party crates, confined to app cells.
 
-## Next
+### 0.3.0: Desktop workflow (Dec 17, 2026)
 
-### 0.3.0: Desktop workflow
-
-The window manager and the desktop services an everyday desktop needs.
+The window manager and the desktop services an everyday desktop needs. How it was built and measured is in [`docs/build-log-0.3.0.md`](docs/build-log-0.3.0.md).
 
 - [16] Hybrid window manager: per-workspace tiling or floating mode, dwm-style master-stack tiling, floating windows inside tiling workspaces, snap by dragging onto a tile.
 - [17] Layout as ECS data in the policy layer; the compositor only takes rectangles. Shadow-policy test of a second layout against a recorded session.
@@ -58,7 +56,14 @@ The window manager and the desktop services an everyday desktop needs.
 - [19] Workspaces and switching between them.
 - [20] Clipboard service: copy and paste between apps, granted by the user's action, never readable in the background.
 - [21] Notifications service, drawn by the system with the sending app's name.
-- [22] Stage D6: every desktop cell recovers from injected crashes; RAM with every app open and idle wakeups measured and in CI.
+- [22] Stage D6, in part: RAM with every app open and idle wakeups measured in CI. Crash injection for every desktop cell moved to 0.3.1 ([95]).
+- [94] The screen follows the size of QEMU's window (virtio-vga display events), or a resolution chosen in Settings; windows lay out again on a new size.
+
+## Next
+
+### 0.3.1: Desktop recovery
+
+- [95] Stage D6, the rest: every desktop cell (compositor, documents, prefs, clipboard, notify, access, the input drivers) recovers from injected crashes, with a test for each in CI. The compositor's windows survive its restart.
 
 ### 0.4.0: Real hardware
 

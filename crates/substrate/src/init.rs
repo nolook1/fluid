@@ -20,8 +20,10 @@ const INIT_STACK_PAGES: u64 = 16;
 /// Room for the capabilities of every page of every cell init starts
 /// (about 26,200 slots; the 0.2.0 desktop, with its egui apps open, took
 /// more than the 13,100 of 256 pages: a slot per page of each app's image
-/// and arena). 2 MiB.
-const INIT_TABLE_PAGES: u64 = 512;
+/// and arena). 2 MiB. 0.3.0 doubled it (about 52,400 slots, 4 MiB): with
+/// windows up to 1920x1200, an app may grow by 2,138 pages, and five apps
+/// open at once took more than 26,200.
+const INIT_TABLE_PAGES: u64 = 1024;
 const INIT_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
 const INIT_PRIORITY: u8 = 16;
 

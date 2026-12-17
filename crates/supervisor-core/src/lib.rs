@@ -26,16 +26,16 @@ pub mod quarantine;
 
 /// Most heap pages a manifest may ask for (`rt::cell::HEAP_MAX`; init
 /// checks the two agree).
-pub const HEAP_MAX: u64 = 768;
+pub const HEAP_MAX: u64 = 2304;
 /// Most pages a manifest's `arena=` may ask for (16 MiB).
 pub const ARENA_MAX: u64 = 4096;
 /// Most pages a manifest's `memory=` may ask for.
 pub const MAX_MEMORY: u64 = 512;
 /// Most extra slots a manifest's `slots=` may ask for: what a table of
-/// 64 pages (the substrate's largest) holds besides the base table.
+/// 256 pages (the substrate's largest, 0.3.0) holds besides the base table.
 pub const MAX_SLOTS: u64 = (MAX_TABLE_PAGES - TABLE_PAGES) * 48;
 /// The largest capability table the substrate makes, in pages.
-pub const MAX_TABLE_PAGES: u64 = 64;
+pub const MAX_TABLE_PAGES: u64 = 256;
 /// `irq=msi` in a manifest.
 pub const IRQ_MSI: u64 = u64::MAX;
 
@@ -224,7 +224,7 @@ pub fn parse(text: &str) -> Result<Manifest<'_>, &'static str> {
 /// user picks for it and its settings, and (0.2.0) the accessibility
 /// service, to show its own tree. Each one hands out authority per app,
 /// by the badge on the app's messages, never all of it.
-pub const APP_SERVICES: [&str; 4] = ["display", "files", "settings", "access"];
+pub const APP_SERVICES: [&str; 6] = ["display", "files", "settings", "access", "clipboard", "notify"];
 
 /// What an app's manifest asks for, reduced to facts (strings are matched
 /// in [`AppFacts::new`], so the rule itself is checked by Kani without
@@ -334,7 +334,11 @@ pub fn space_pages(m: &Manifest) -> u64 {
     let arena = if m.arena > 0 { 2 + m.arena.div_ceil(512) } else { 0 };
     // So are the fonts (under 2 MiB: one page table).
     let fonts = if m.fonts { 3 } else { 0 };
-    SPACE_PAGES + heap + received + arena + fonts
+    // A device's BARs, up to 9 MiB each since 0.3.0 (a framebuffer for
+    // the largest screen): page tables beyond the two `SPACE_PAGES` has
+    // room for.
+    let device = if m.pci.is_some() { 4 } else { 0 };
+    SPACE_PAGES + heap + received + arena + fonts + device
 }
 
 /// Pages a cell's grants may take besides what [`cell_pages`] counts
@@ -524,11 +528,11 @@ mod tests {
         assert!(table_pages(&m) > table_pages(&Manifest { grow: 0, ..m }));
         assert!(parse("name=x\nheap=4\ngrow=8\ncheckpoint=yes\n").is_err());
         // Every manifest parse accepts fits in one table.
-        assert!(parse("name=x\nslots=2880\n").is_ok());
-        assert!(parse("name=x\nslots=2880\nmemory=1\n").is_err());
-        assert!(parse("name=x\nslots=2832\nheap=768\n").is_err());
+        assert!(parse("name=x\nslots=12096\n").is_ok());
+        assert!(parse("name=x\nslots=12096\nmemory=1\n").is_err());
+        assert!(parse("name=x\nslots=12048\nheap=768\n").is_err());
         assert!(parse("name=x\nheap=10\ngrow=5\n").is_err());
-        assert!(parse("name=x\nheap=10\ngrow=769\n").is_err());
+        assert!(parse("name=x\nheap=10\ngrow=2305\n").is_err());
     }
 
     #[test]
@@ -547,9 +551,9 @@ mod tests {
         for bad in [
             "",
             "provides=x\n",
-            "name=x\nheap=769\n",
+            "name=x\nheap=2305\n",
             "name=x\nmemory=513\n",
-            "name=x\nslots=2881\n",
+            "name=x\nslots=12097\n",
             "name=x\nwhat=1\n",
             "name=x\nnoequals\n",
             "name=x\nports=1\n",

@@ -10,12 +10,12 @@ use apps::platform::{self, Control};
 use rt::cell::{MEMINFO, SUPERVISOR};
 use rt::sys;
 
-rt::manifest!(b"name=monitor\ntitle=Monitor\napp=yes\nsysinfo=yes\nuses=display,access?,settings?\nheap=88\ngrow=709\narena=2048\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n");
+rt::manifest!(b"name=monitor\ntitle=Monitor\napp=yes\nsysinfo=yes\nuses=display,access?,settings?,clipboard?,notify?\nheap=89\ngrow=2138\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n");
 apps::app_main!(main);
 
 const W: u32 = 360;
 const H: u32 = 240;
-const _: () = assert!(platform::heap_pages(W, H) == 88 && platform::GROW_PAGES == 709);
+const _: () = assert!(platform::heap_pages(W, H) == 89 && platform::GROW_PAGES == 2138);
 
 fn info(what: u64) -> u64 {
     sys::call(SUPERVISOR, MEMINFO, [what, 0, 0, 0]).map(|m| m.words[0]).unwrap_or(0)

@@ -124,6 +124,11 @@ pub fn dispatch(t: u64) {
         sys::IRQ_BIND => irq_bind(t, a0, a1),
         sys::VOUCH => vouch(t, a0, a1, a2, a3),
         sys::PAGE_BITS => page_bits(t, a0, a1),
+        sys::NOTE_BIND => match a0 {
+            0 => ipc::bind_note(t, 0),
+            _ => object::lookup(t, a0, Some(ObjType::Notification), Rights::READ)
+                .and_then(|(_, c)| ipc::bind_note(t, c.object)),
+        },
         // Only from outside a window: a windowed thread cannot widen it.
         sys::THREAD_WINDOW if !windowed => other_thread(t, a0).map(|th| {
             // SAFETY: `th` is a live thread.

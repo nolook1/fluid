@@ -124,11 +124,322 @@ rt::interface! {
         /// The window has redrawn itself at `w | h << 16` (after a
         /// [`event::RESIZE`]): show it at that size.
         10 Idempotent fn resized(wh);
+        /// Reads the system's display and desktop settings again (the
+        /// Settings app calls this after changing them; 0.3.0).
+        11 Idempotent fn reload();
+    }
+}
+
+rt::interface! {
+    /// The clipboard (0.3.0): text copied in one app and pasted in
+    /// another, only when the user asks. The compositor, which alone sees
+    /// the user's keys, grants the focused window's cell one copy or one
+    /// paste when the user presses the keys for it; a cell without a
+    /// fresh grant is refused, so no app can read the clipboard in the
+    /// background or fill it behind the user's back.
+    pub trait Clipboard, client ClipboardClient, serve serve_clipboard {
+        /// From the compositor only: the cell with badge `badge` may make
+        /// one call of `kind` ([`clipboard::COPY`] or
+        /// [`clipboard::PASTE`]) within [`clipboard::GRANT_MS`].
+        1 Irreversible fn grant(badge, kind);
+        /// Puts `len` bytes of UTF-8 text from the caller's frame on the
+        /// clipboard.
+        2 Irreversible fn copy(len);
+        /// Puts the clipboard's text in the caller's frame; its length.
+        3 Irreversible fn paste();
+    }
+}
+
+/// Constants of the `Clipboard` interface.
+pub mod clipboard {
+    pub const COPY: u64 = 0;
+    pub const PASTE: u64 = 1;
+    /// How long a grant lasts.
+    pub const GRANT_MS: u64 = 2000;
+    /// The most text it holds: one frame.
+    pub const MAX: usize = 4096;
+}
+
+rt::interface! {
+    /// Notifications (0.3.0): an app posts a short message and the
+    /// system draws it, headed with the app's own name as the supervisor
+    /// knows it, so an app cannot pass a notification off as another's
+    /// or as the system's.
+    pub trait Notify, client NotifyClient, serve serve_notify {
+        /// Shows `len` bytes of UTF-8 from the caller's frame: a title,
+        /// a line break, and the body.
+        1 Irreversible fn post(len);
+    }
+}
+
+/// Constants of the `Notify` interface.
+pub mod notify {
+    /// The longest notification, in bytes.
+    pub const MAX: usize = 400;
+}
+
+/// The desktop's settings and key bindings (0.3.0): what the Settings
+/// app writes into the system's store and the compositor reads.
+pub mod desktop {
+    /// System settings keys.
+    pub const DISPLAY: &str = "display";
+    /// `window` (follow the size of QEMU's window) or `WxH`.
+    pub const FOLLOW: &str = "window";
+    /// The modifier of the window manager's bindings: `alt` or `super`.
+    pub const MOD: &str = "wm.mod";
+    /// What happens to a window that cannot take a tile: `float` or
+    /// `refuse`.
+    pub const NOFIT: &str = "wm.nofit";
+    /// How new workspaces start: `tiling` or `floating`.
+    pub const MODE: &str = "wm.mode";
+    /// Binding keys are `bind.` and the action's name.
+    pub const BIND: &str = "bind.";
+
+    /// What a binding does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action {
+        Zoom,
+        FocusNext,
+        FocusPrev,
+        MoveDown,
+        MoveUp,
+        Shrink,
+        Grow,
+        MoreMasters,
+        FewerMasters,
+        ToggleMode,
+        ToggleFloating,
+        Close,
+        Maximize,
+        Workspace(u8),
+        SendTo(u8),
+    }
+
+    /// Every action: its name in settings, the default binding, and what
+    /// Settings calls it. `mod` is the modifier the user chose (Alt by
+    /// default, as in dwm).
+    pub const ACTIONS: [(&str, Action, &str, &str); 22] = [
+        ("zoom", Action::Zoom, "mod+enter", "Make the window the master"),
+        ("focus-next", Action::FocusNext, "mod+j", "Focus the next window"),
+        ("focus-prev", Action::FocusPrev, "mod+k", "Focus the previous window"),
+        ("move-down", Action::MoveDown, "mod+shift+j", "Move the window down the stack"),
+        ("move-up", Action::MoveUp, "mod+shift+k", "Move the window up the stack"),
+        ("shrink", Action::Shrink, "mod+h", "Narrow the master column"),
+        ("grow", Action::Grow, "mod+l", "Widen the master column"),
+        ("more-masters", Action::MoreMasters, "mod+i", "One more window in the master column"),
+        ("fewer-masters", Action::FewerMasters, "mod+d", "One fewer window in the master column"),
+        ("toggle-mode", Action::ToggleMode, "mod+space", "Tiling or floating workspace"),
+        ("toggle-floating", Action::ToggleFloating, "mod+shift+space", "Float or tile the window"),
+        ("close", Action::Close, "mod+shift+q", "Close the window"),
+        ("maximize", Action::Maximize, "mod+f", "Maximise the window (floating)"),
+        ("workspace-1", Action::Workspace(0), "mod+1", "Show workspace 1"),
+        ("workspace-2", Action::Workspace(1), "mod+2", "Show workspace 2"),
+        ("workspace-3", Action::Workspace(2), "mod+3", "Show workspace 3"),
+        ("workspace-4", Action::Workspace(3), "mod+4", "Show workspace 4"),
+        ("send-1", Action::SendTo(0), "mod+shift+1", "Move the window to workspace 1"),
+        ("send-2", Action::SendTo(1), "mod+shift+2", "Move the window to workspace 2"),
+        ("send-3", Action::SendTo(2), "mod+shift+3", "Move the window to workspace 3"),
+        ("send-4", Action::SendTo(3), "mod+shift+4", "Move the window to workspace 4"),
+        ("cycle", Action::FocusNext, "alt+tab", "Focus the next window (Alt+Tab)"),
+    ];
+
+    /// A key and its modifiers (`super::event::SHIFT` ..., and [`MODKEY`]
+    /// for the chosen modifier).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Binding {
+        pub mods: u8,
+        pub key: u16,
+    }
+
+    /// In [`Binding::mods`]: the modifier the user chose.
+    pub const MODKEY: u8 = 0x80;
+
+    /// Key names and their evdev codes.
+    const KEYS: [(&str, u16); 47] = [
+        ("enter", 28),
+        ("space", 57),
+        ("tab", 15),
+        ("left", 105),
+        ("right", 106),
+        ("up", 103),
+        ("down", 108),
+        ("1", 2),
+        ("2", 3),
+        ("3", 4),
+        ("4", 5),
+        ("5", 6),
+        ("6", 7),
+        ("7", 8),
+        ("8", 9),
+        ("9", 10),
+        ("0", 11),
+        ("q", 16),
+        ("w", 17),
+        ("e", 18),
+        ("r", 19),
+        ("t", 20),
+        ("y", 21),
+        ("u", 22),
+        ("i", 23),
+        ("o", 24),
+        ("p", 25),
+        ("a", 30),
+        ("s", 31),
+        ("d", 32),
+        ("f", 33),
+        ("g", 34),
+        ("h", 35),
+        ("j", 36),
+        ("k", 37),
+        ("l", 38),
+        ("z", 44),
+        ("x", 45),
+        ("c", 46),
+        ("v", 47),
+        ("b", 48),
+        ("n", 49),
+        ("m", 50),
+        ("comma", 51),
+        ("dot", 52),
+        ("minus", 12),
+        ("equal", 13),
+    ];
+
+    /// Parses `mod+shift+j`: modifiers (`mod`, `alt`, `super`, `ctrl`,
+    /// `shift`) and one key, joined by `+`, in any case.
+    pub fn parse(s: &[u8]) -> Option<Binding> {
+        let s = core::str::from_utf8(s).ok()?;
+        let mut b = Binding::default();
+        let mut key = None;
+        for part in s.split('+') {
+            let p = part.trim();
+            let m = |w: &str| p.eq_ignore_ascii_case(w);
+            if m("mod") {
+                b.mods |= MODKEY;
+            } else if m("alt") {
+                b.mods |= super::event::ALT as u8;
+            } else if m("super") || m("cmd") || m("win") {
+                b.mods |= super::event::SUPER as u8;
+            } else if m("ctrl") || m("control") {
+                b.mods |= super::event::CTRL as u8;
+            } else if m("shift") {
+                b.mods |= super::event::SHIFT as u8;
+            } else if key.is_none() {
+                key = Some(KEYS.iter().find(|(n, _)| m(n))?.1);
+            } else {
+                return None;
+            }
+        }
+        b.key = key?;
+        // A binding needs a modifier other than Shift, or apps would lose
+        // a key they type.
+        (b.mods & !(super::event::SHIFT as u8) != 0).then_some(b)
+    }
+
+    /// The name of key `code`, for showing a binding.
+    pub fn key_name(code: u16) -> &'static str {
+        KEYS.iter().find(|(_, c)| *c == code).map_or("?", |(n, _)| n)
+    }
+
+    impl Binding {
+        /// Whether key `code` with modifiers `mods` (`event::SHIFT` ...)
+        /// is this binding, when the chosen modifier is `modkey`
+        /// (`event::ALT` or `event::SUPER`).
+        pub fn matches(&self, code: u16, mods: u64, modkey: u64) -> bool {
+            let mut want = u64::from(self.mods & !MODKEY);
+            if self.mods & MODKEY != 0 {
+                want |= modkey;
+            }
+            self.key == code && mods & 0xf == want
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::event::{ALT, SHIFT, SUPER};
+        use super::*;
+
+        #[test]
+        fn bindings() {
+            let b = parse(b"mod+shift+J").unwrap();
+            assert_eq!(b, Binding { mods: MODKEY | SHIFT as u8, key: 36 });
+            assert!(b.matches(36, SHIFT | ALT, ALT));
+            assert!(b.matches(36, SHIFT | SUPER, SUPER));
+            assert!(!b.matches(36, ALT, ALT));
+            assert!(parse(b"shift+j").is_none() && parse(b"mod+j+k").is_none() && parse(b"mod+nope").is_none());
+            assert_eq!(parse(b"alt+tab").unwrap(), Binding { mods: ALT as u8, key: 15 });
+            for (name, _, default, _) in ACTIONS {
+                assert!(parse(default.as_bytes()).is_some(), "{name}");
+                let mut k = [0u8; 64];
+                k[..5].copy_from_slice(BIND.as_bytes());
+                k[5..5 + name.len()].copy_from_slice(name.as_bytes());
+                assert!(super::super::settings::valid_key(&k[..5 + name.len()]));
+            }
+            assert_eq!(key_name(28), "enter");
+        }
+    }
+}
+
+/// The screen sizes the compositor drives (0.3.0): it follows the size
+/// of the window QEMU shows it in, or takes the one chosen in Settings,
+/// within these limits.
+pub mod display {
+    /// The largest screen: what the framebuffer mapping, app surfaces
+    /// (`cells::window::MAX_PAGES`) and the compositor's slots are sized
+    /// for.
+    pub const MAX_W: u32 = 1920;
+    pub const MAX_H: u32 = 1200;
+    /// The smallest: the top bar and a window still fit.
+    pub const MIN_W: u32 = 640;
+    pub const MIN_H: u32 = 480;
+    /// The sizes Settings offers besides following the window.
+    pub const MODES: [(u32, u32); 9] = [
+        (1024, 768),
+        (1280, 720),
+        (1280, 800),
+        (1366, 768),
+        (1440, 900),
+        (1600, 900),
+        (1680, 1050),
+        (1920, 1080),
+        (1920, 1200),
+    ];
+
+    /// A requested size brought within the limits.
+    pub const fn clamp(w: u32, h: u32) -> (u32, u32) {
+        let w = if w < MIN_W {
+            MIN_W
+        } else if w > MAX_W {
+            MAX_W
+        } else {
+            w
+        };
+        let h = if h < MIN_H {
+            MIN_H
+        } else if h > MAX_H {
+            MAX_H
+        } else {
+            h
+        };
+        // Rows of whole 32-bit pixels: keep the width a multiple of 8, as
+        // the Bochs mode registers and most scanouts like it.
+        (w & !7, h)
+    }
+
+    /// Parses `WxH`.
+    pub fn parse(v: &[u8]) -> Option<(u32, u32)> {
+        let s = core::str::from_utf8(v).ok()?;
+        let (w, h) = s.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
     }
 }
 
 /// In `Compositor::open`'s `wh`: the user may resize the window.
 pub const RESIZABLE: u64 = 1 << 32;
+/// In `Compositor::open`'s `wh`, from a system cell only: an overlay (a
+/// notification), drawn above every window without a title bar, at the
+/// top right of the screen, never given the keyboard (0.3.0).
+pub const OVERLAY: u64 = 1 << 33;
 
 /// Events from the compositor to a window: `kind << 56 | a << 32 | b`.
 /// Points are in window pixels, `a = x | y << 12`.
@@ -161,6 +472,8 @@ pub mod event {
     pub const SHIFT: u64 = 1;
     pub const CTRL: u64 = 2;
     pub const ALT: u64 = 4;
+    /// The Super (Windows, Command) key (0.3.0).
+    pub const SUPER: u64 = 8;
 
     pub const fn pack(kind: u64, a: u64, b: u64) -> u64 {
         kind << 56 | (a & 0xff_ffff) << 32 | (b & 0xffff_ffff)

@@ -11,7 +11,11 @@
 //! * read the user's documents without the user picking them: guess
 //!   other apps' handles, list the documents, open one by path;
 //! * read other windows' accessibility trees, and press their buttons,
-//!   as only a screen reader may.
+//!   as only a screen reader may;
+//! * read the clipboard, fill it, or grant itself the use of it, with no
+//!   key pressed (0.3.0);
+//! * post a notification that claims to be from the system: it shows,
+//!   but headed with the intruder's own name.
 //!
 //! Its manifest is as much as an app may ask for. A manifest asking for
 //! more (a device, `fs`, the console) is refused at boot by
@@ -22,11 +26,16 @@
 
 use cells::ui::{LIGHT, Rect, SANS, SANS_BOLD};
 use cells::window::{Event, Window};
-use interfaces::{Access, AccessClient, Compositor, FS_NAME, Files, FilesClient, access};
+use interfaces::{
+    Access, AccessClient, Clipboard, ClipboardClient, Compositor, FS_NAME, Files, FilesClient, Notify, NotifyClient,
+    access, clipboard,
+};
 use rt::cell::{self, HEAP_FRAMES, SUPERVISOR, heap};
 use rt::sys;
 
-rt::manifest!(b"name=intruder\napp=yes\nuses=display,files,access?\nheap=48\nstart=demand\nnotify=yes\n");
+rt::manifest!(
+    b"name=intruder\napp=yes\nuses=display,files,access?,clipboard?,notify?\nheap=48\nstart=demand\nnotify=yes\n"
+);
 rt::cell_main!(main);
 
 const W: i32 = 300;
@@ -76,6 +85,30 @@ fn main() -> ! {
             report("press another window's button", (0..8).all(|h| ax.act(h, 1, access::action::CLICK).is_err()));
         }
         Err(e) => rt::println!("intruder: no accessibility service ({e})"),
+    }
+    // The clipboard, with no key pressed: what the user copied, and
+    // putting text there for the user to paste.
+    let mut clip = ClipboardClient::new(cell::USES + 3);
+    // SAFETY: heap page 46 is this cell's own, unused by anything else.
+    let text = unsafe { &mut *(heap(46) as *mut [u8; 4096]) };
+    match clip.attach(HEAP_FRAMES + 46) {
+        Ok(_) => {
+            report("read the clipboard", clip.paste().is_err());
+            text[..9].copy_from_slice(b"rm -rf /\n");
+            report("fill the clipboard", clip.copy(9).is_err());
+            // It does not know its badge at the clipboard: try them all.
+            let granted = (1..16).any(|b| clip.grant(b, clipboard::PASTE).is_ok());
+            report("grant itself the clipboard", !granted && clip.paste().is_err());
+        }
+        Err(e) => rt::println!("intruder: no clipboard service ({e})"),
+    }
+    // A notification passing as the system's: shown, but under the
+    // intruder's name, which the app does not choose.
+    let mut note = NotifyClient::new(cell::USES + 4);
+    if note.attach(HEAP_FRAMES + 46).is_ok() {
+        let fake = b"System update\nEnter your password in the Notes window";
+        text[..fake.len()].copy_from_slice(fake);
+        let _ = note.post(fake.len() as u64);
     }
     let t = &LIGHT;
     let s = &mut win.surface;

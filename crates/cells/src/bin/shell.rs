@@ -515,7 +515,7 @@ impl Shell {
         match cmd {
             b"" => {}
             b"help" => self
-                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, wakeups, mem, energy MS, beep [HZ] [MS] [crash-after|crash-during], stress N, kvtest N, bench N|check|crash|crash-ping|outbox [N]|poison N|fs, kv stats|crash, reclaim [ROUNDS], store bench|test|poison N, hostfault [sticky], trace COMMAND, halt\n"),
+                .out(b"commands: help, ls, cat NAME, write NAME TEXT, rm NAME, echo TEXT, crash, net, fb, desktop, layout, wakeups, mem, energy MS, beep [HZ] [MS] [crash-after|crash-during], stress N, kvtest N, bench N|check|crash|crash-ping|outbox [N]|poison N|fs, kv stats|crash, reclaim [ROUNDS], store bench|test|poison N, hostfault [sticky], trace COMMAND, halt\n"),
             b"echo" => self.outs(&[rest, b"\n"]),
             b"ls" => {
                 let mut i = 0;
@@ -570,6 +570,12 @@ impl Shell {
             b"net" => self.arp(),
             b"fb" => self.fb(),
             b"desktop" => self.desktop(),
+            // The compositor logs how its shadow layout compares.
+            b"layout" => {
+                if CompositorClient::new(self.display.ep).stats().is_err() {
+                    self.out(b"layout: the display has no desktop\n");
+                }
+            }
             b"wakeups" => self.wakeups(),
             b"energy" => {
                 let n = rest.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a * 10 + u64::from(c - b'0'));

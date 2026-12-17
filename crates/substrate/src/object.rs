@@ -140,6 +140,9 @@ pub struct Notification {
     pub bits: u64,
     /// Thread blocked in `wait`, or 0.
     pub waiter: u64,
+    /// The thread bound to it (`NOTE_BIND`), or 0: a signal also ends
+    /// that thread's `recv` (0.3.0).
+    pub bound: u64,
 }
 
 #[repr(C)]
@@ -221,6 +224,9 @@ pub struct Tcb {
     /// their saved values while it does not run (see `sched::fpu_switch`).
     pub fpu: bool,
     pub fpu_state: crate::arch::FpuState,
+    /// The notification bound to this thread (`NOTE_BIND`, 0.3.0), or 0:
+    /// a `recv` also returns when it is signalled.
+    pub bound_note: u64,
 }
 
 /// Slot reference of a thread's embedded IPC-buffer slot.
@@ -247,7 +253,7 @@ pub fn object_pages(kind: ObjType, size: u64) -> Option<u64> {
         ObjType::AddressSpace => (3..=512).contains(&size).then_some(size),
         // Header, root table and at least one more table.
         ObjType::IoSpace => (3..=64).contains(&size).then_some(size),
-        ObjType::CapTable => (1..=64).contains(&size).then_some(size),
+        ObjType::CapTable => (1..=256).contains(&size).then_some(size),
         ObjType::Memory => (size >= 1).then_some(size),
         _ => None,
     }

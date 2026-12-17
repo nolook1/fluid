@@ -27,7 +27,7 @@ use rt::{ipc, println};
 
 /// Every cell built into init, as a native executable (the address-space
 /// rung). A cell's id (its badge) is its position here plus one.
-const CELLS: [(&str, &[u8]); 28] = [
+const CELLS: [(&str, &[u8]); 30] = [
     ("console", include_bytes!(env!("FLUID_CELL_CONSOLE"))),
     ("virtio-blk", include_bytes!(env!("FLUID_CELL_VIRTIO_BLK"))),
     ("virtio-net", include_bytes!(env!("FLUID_CELL_VIRTIO_NET"))),
@@ -56,6 +56,8 @@ const CELLS: [(&str, &[u8]); 28] = [
     ("reader", include_bytes!(env!("FLUID_CELL_READER"))),
     ("prefs", include_bytes!(env!("FLUID_CELL_PREFS"))),
     ("settings", include_bytes!(env!("FLUID_CELL_SETTINGS"))),
+    ("clipboard", include_bytes!(env!("FLUID_CELL_CLIPBOARD"))),
+    ("notify", include_bytes!(env!("FLUID_CELL_NOTIFY"))),
 ];
 
 /// The same cells' source built to IR (the sandbox rung), for those that
@@ -1560,6 +1562,7 @@ impl Supervisor {
                     | (if c.documents { DOCUMENTS } else { 0 })
                     | (if c.assistive { ASSISTIVE } else { 0 })
                     | (if c.syssettings { SYSSETTINGS } else { 0 })
+                    | (if c.launcher { LAUNCHER } else { 0 })
             }
             1 => word(0),
             2 => word(8),

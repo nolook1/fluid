@@ -32,7 +32,7 @@ bench = false
 
 [[bin]]
 name = "compositor"
-path = "src/bin/compositor.rs"
+path = "src/bin/compositor/main.rs"
 test = false
 bench = false
 
@@ -139,6 +139,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "clipboard"
+path = "src/bin/clipboard.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "notify"
+path = "src/bin/notify.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "reader"
 path = "src/bin/reader.rs"
 test = false
@@ -166,6 +178,7 @@ interfaces = { path = "../interfaces" }
 fluidfs = { path = "../fluidfs" }
 sandbox-core = { path = "../sandbox-core" }
 ecs = { path = "../ecs" }
+wm = { path = "../wm" }
 
 [build-dependencies]
 fontgen = { path = "../fontgen" }
