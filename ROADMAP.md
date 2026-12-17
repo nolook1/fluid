@@ -72,11 +72,19 @@ Bringing a Rust app built elsewhere onto fluid as a standard app, and a launcher
 - [96] Launcher: the top bar shows only running apps; every app is in a launcher menu with a search box, opened from the top bar or by a keyboard shortcut (a binding in Settings, as in [18]). Search matches manifest titles. The menu is system UI in the in-house toolkit and exports its accessibility tree.
 - [97] An eframe-compatible entry point (`eframe::App` and a `run_native`-style start), so an existing egui app builds for `fluid-app` with few changes. Window title, size and close come from the manifest and the compositor.
 - [98] Timer service: an app can ask to be woken later, so egui's delayed repaints, animations and the blinking caret work without polling. Notifications ([21]) use it to time out.
-- [99] More of `std` for app cells, mapped onto capabilities rather than ambient access: `SystemTime`, threads within the cell, and `std::fs` over the documents service, reaching only files and folders the user granted through the picker. Sockets stay unsupported until the network stack ([68]).
+- [99] More of `std` for app cells, mapped onto capabilities rather than ambient access: `SystemTime`, threads within the cell, and `std::fs` over the documents service, reaching only files and folders the user granted through the picker. Sockets come with the network stack in 0.5.0 ([104]).
 - [100] Out-of-tree apps: build an app from its own repository against the `fluid-app` target and an SDK crate, and add it to an image with its manifest. Installing at runtime waits for local code signing ([81]).
 - [101] Porting guide (`docs/porting-apps.md`): what moves unchanged, what changes (files, network, threads, `unsafe` and C dependencies), and a worked port of one existing egui app, kept as a CI test.
 
-### 0.5.0: Graphics and gpui
+### 0.5.0: Networking and file system
+
+Moved before graphics so ported apps can use the network and real folders. Both run in QEMU (virtio-net and virtio-blk are there since 0.1.0).
+
+- [68] TCP/IP stack cell and DNS, with per-app default-deny network access.
+- [69] A real file system: directories, larger files and more entries than the flat FLUIDFS0.
+- [104] Sockets and DNS in `std` for app cells, through the network stack's capabilities: an app reaches only the hosts or ports its grant allows, so a ported app's `std::net` code works without ambient network access.
+
+### 0.6.0: Graphics and gpui
 
 The GPU cell and the graphics API, with software and virtual backends, and gpui apps on top of it.
 
@@ -89,7 +97,7 @@ The GPU cell and the graphics API, with software and virtual backends, and gpui 
 - [102] A fluid platform layer for gpui (windows, input, text, clipboard, timers, its task dispatcher), against a pinned gpui revision, since gpui's platform API is not stable outside Zed.
 - [103] gpui's renderer on the GPU cell. gpui's Linux renderer now uses wgpu, so the work is a wgpu backend for the GPU cell; with the CPU rasteriser ([34]) gpui apps run without a GPU, slowly.
 
-### 0.6.0: Isolation hardening
+### 0.7.0: Isolation hardening
 
 Closing the gaps that keep the memory-key rung from holding against hostile code, and shrinking what is trusted.
 
@@ -102,7 +110,7 @@ Closing the gaps that keep the memory-key rung from holding against hostile code
 - [45] Tests and proofs for the supervisor's mechanism (loading, granting, restarts, rollbacks, the mover), not only its decisions.
 - [46] Interrupt remapping, and AMD-Vi.
 
-### 0.7.0: Kernel undo v2
+### 0.8.0: Kernel undo v2
 
 The full outbox and recovery for everything that can crash.
 
@@ -114,7 +122,7 @@ The full outbox and recovery for everything that can crash.
 - [52] Paged cells: a capability to only the paged window, and crashes back to kernel undo instead of the pager.
 - [53] Withdraw debug output from rolled-back fused requests.
 
-### 0.8.0: Multicore and memory
+### 0.9.0: Multicore and memory
 
 - [54] More than one CPU in the substrate (O4), with core scheduling across trust domains.
 - [55] The ECS batch plan running across cores.
@@ -124,7 +132,7 @@ The full outbox and recovery for everything that can crash.
 - [59] Compile on demand from the cache instead of dormant sandbox instances; stacks that grow on demand; dropping idle cells' code.
 - [60] Energy budgets from energy counters (RAPL) instead of CPU time.
 
-### 0.9.0: Compiler and performance
+### 0.10.0: Compiler and performance
 
 - [61] Translation validation for instruction selection.
 - [62] Guard regions on the address-space rung to remove most bounds checks there.
@@ -134,7 +142,7 @@ The full outbox and recovery for everything that can crash.
 - [66] Frame handover on paths where measurements show copying matters (large file reads, networking).
 - [67] A cache key that survives reboots on machines without a TPM (weaker, labelled).
 
-### 0.10.0: Real hardware
+### 0.11.0: Real hardware
 
 The work parked in Phase 6. Target: the 2017 MacBook Pro. Moved after the QEMU-only releases, because development and testing happen in QEMU for now; the 0.1.0 boot on the MacBook Pro stays as it is.
 
@@ -149,14 +157,14 @@ The work parked in Phase 6. Target: the 2017 MacBook Pro. Moved after the QEMU-o
 - [31] The desktop running on the MacBook Pro, and the first real-hardware benchmarks (rung costs, `wrpkru` where a machine has keys, idle power).
 - [32] A debug channel for real hardware (a log kept in memory across reboot, or USB debug).
 
-### 0.11.0: Networking and storage
+### 0.12.0: Disks and audio
 
-- [68] TCP/IP stack cell and DNS, with per-app default-deny network access.
-- [69] A real file system: directories, larger files and more entries than the flat FLUIDFS0.
+The hardware half of the old networking and storage release, after real hardware.
+
 - [70] Writable NVMe on disks fluid owns, and an installer to an internal disk.
 - [71] Audio: mixing several clients, microphone input, an HDA driver for the MacBook Pro.
 
-### 0.12.0: Text and GPU drivers
+### 0.13.0: Text and GPU drivers
 
 - [72] cosmic-text integrated with egui (shaping, bidirectional text, font fallback).
 - [73] A sandboxed font cell for user-installed fonts.
@@ -164,7 +172,7 @@ The work parked in Phase 6. Target: the 2017 MacBook Pro. Moved after the QEMU-o
 - [75] NVIDIA (Turing and newer, GSP firmware only) through the driver VM; follow Nova and NVK for a native path.
 - [76] Wi-Fi through a driver VM (the MacBook Pro's Broadcom chip).
 
-### 0.13.0: Security hardening
+### 0.14.0: Security hardening
 
 - [77] Measured boot and full-disk encryption.
 - [78] Trusted path for permission and password prompts.
