@@ -290,6 +290,11 @@ struct Desktop {
     sh: i32,
     /// Follow QEMU's window (`None`), or this size from Settings.
     fixed: Option<(u32, u32)>,
+    /// The size QEMU's window had when the compositor started, before the
+    /// plain console's mode: a window that resizes itself to the guest's
+    /// mode (QEMU's Cocoa and GTK windows do) reports 800x600 by the time
+    /// the desktop starts, which is only the plain console's size.
+    initial: Option<(u32, u32)>,
     /// The display's virtio side, for QEMU's window size; absent on a
     /// display without one.
     gpu: Option<Gpu>,
@@ -1595,7 +1600,7 @@ impl Desktop {
     /// Takes the system's display and desktop settings.
     fn load_settings(&mut self) {
         let display = self.setting(dt::DISPLAY).and_then(interfaces::display::parse);
-        self.fixed = display.map(|(w, h)| interfaces::display::clamp(w, h));
+        self.fixed = display.map(|(w, h)| interfaces::display::clamp_to(w, h, crate::display::pixels()));
         self.modkey = match self.setting(dt::MOD) {
             Some(b"super") => event::SUPER,
             _ => event::ALT,
@@ -1643,8 +1648,15 @@ impl Desktop {
         if let Some(s) = self.fixed {
             return s;
         }
-        let (w, h) = self.gpu.as_mut().and_then(Gpu::preferred).unwrap_or(DEFAULT);
-        interfaces::display::clamp(w, h)
+        let mut size = self.gpu.as_mut().and_then(Gpu::preferred);
+        // The first time (the desktop starting), a window that only
+        // mirrors the plain console's mode gets its own size back.
+        let initial = self.initial.take();
+        if size == Some(PLAIN) && initial.is_some() {
+            size = initial;
+        }
+        let (w, h) = size.unwrap_or(DEFAULT);
+        interfaces::display::clamp_to(w, h, crate::display::pixels())
     }
 
     /// Gives the screen a new size: the mode, the window manager's area,
@@ -2161,14 +2173,16 @@ impl Desktop {
 }
 
 fn main() -> ! {
-    set_mode(PLAIN.0, PLAIN.1);
-    let gpu = match Gpu::start() {
+    let mut gpu = match Gpu::start() {
         Ok(g) => Some(g),
         Err(why) => {
             rt::println!("compositor: no display size from QEMU ({why}); the desktop keeps the size set");
             None
         }
     };
+    // The window's size before the plain console changes the mode.
+    let initial = gpu.as_mut().and_then(Gpu::preferred).filter(|&s| s != PLAIN);
+    set_mode(PLAIN.0, PLAIN.1);
     let mut settings = SettingsClient::new(cell::USES);
     let settings = settings.attach(cell::HEAP_FRAMES + SETTINGS_PAGE).ok().map(|_| settings);
     let clipboard = Some(ClipboardClient::new(cell::USES + 1)).filter(|c| sys::identify(c.ep).is_ok());
@@ -2177,6 +2191,7 @@ fn main() -> ! {
         sw: PLAIN.0 as i32,
         sh: PLAIN.1 as i32,
         fixed: None,
+        initial,
         gpu,
         clients: [NONE; MAX_CLIENTS],
         z: [0; MAX_CLIENTS],

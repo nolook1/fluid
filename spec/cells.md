@@ -899,8 +899,11 @@ SetDesktopSize). The virtio GPU never gets a scanout of its own, so what
 the user sees is still the Bochs framebuffer.
 
 The system setting `display` chooses: `window` (default) follows that
-size, clamped to 640x480–1920x1200 and rounded down to a multiple of 8
-wide; `WxH` fixes it. On a new size the compositor sets the mode, lays
+size, clamped to 640x480–1920x1200, rounded down to a multiple of 8
+wide, and to what the framebuffer holds (0.3.1: QEMU's virtio-vga has a
+fixed 8 MiB, so 1920x1080 is the largest 16:9 size and 1920x1200 is cut
+to 1920x1092; the compositor reads the size from the Bochs register
+`VIDEO_MEMORY_64K`); `WxH` fixes it. On a new size the compositor sets the mode, lays
 the windows out again (tiles are recomputed; floating windows are kept
 on screen) and redraws. A screen of 1920x1200 needs a 9 MiB framebuffer,
 which is why device BARs and heaps may now be up to 2,304 pages, and why

@@ -1636,6 +1636,21 @@ fn workflow_test() -> Result {
     if handed / 1024 > 110 {
         return Err(format!("workflow test: {} MiB in use with every app open (budget 110 MiB)", handed / 1024));
     }
+    // A saved size larger than virtio-vga's 8 MiB framebuffer (what
+    // Settings offered in 0.3.0) is cut to what fits, instead of
+    // crashing the compositor.
+    disk::create(&image, &[("readme.txt", WELCOME), ("settings/system", b"display=1920x1200\n")])?;
+    let (code, out) = shell_session(
+        &esp,
+        &image,
+        &["desktop", "@wait compositor: desktop started", "@sleep 300", "@shot workflow-largest", "halt"],
+        None,
+        false,
+    )?;
+    if code != QEMU_SUCCESS || !out.contains("desktop started (1920x1092, as set in Settings)") {
+        return Err(format!("workflow test: a saved 1920x1200 did not become 1920x1092 (status {code})"));
+    }
+    eprintln!("xtask: workflow test: a saved 1920x1200 screen is cut to 1920x1092, the most the framebuffer holds");
     eprintln!("xtask: workflow test passed");
     Ok(())
 }
