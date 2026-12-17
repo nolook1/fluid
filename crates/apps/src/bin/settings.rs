@@ -208,8 +208,7 @@ impl Settings {
         ui.label(RichText::new("Keys").strong());
         ui.weak("\"mod\" is the key chosen above. Press Enter to save one.");
         egui::Grid::new("binds").num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
-            for k in 0..ACTIONS.len() {
-                let (name, _, default, what) = ACTIONS[k];
+            for (k, &(name, _, default, what)) in ACTIONS.iter().enumerate() {
                 ui.label(what);
                 let ok = dt::parse(self.binds[k].as_bytes()).is_some();
                 let edit = egui::TextEdit::singleline(&mut self.binds[k]).desired_width(140.0);
