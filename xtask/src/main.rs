@@ -1991,7 +1991,10 @@ fn restart_test() -> Result {
             &["crash", "ls", "halt"]
         };
         let (code, out) = shell_session(&esp, &image, script, None, true)?;
-        let after = out.split("fluid> crash").nth(1).unwrap_or("");
+        // After the shell's panic: the prompt before `crash` may have a
+        // log line (the compositor's, which starts later since 0.3.0)
+        // between it and the command.
+        let after = out.split_once("crash requested").map_or("", |(_, a)| a);
         let rung = if sandbox.is_empty() { "address-space rung" } else { "sandbox" };
         if code != QEMU_SUCCESS || !after.contains("readme.txt  85 bytes") || after.contains("attach console buffer") {
             return Err(format!("restart test: the shell did not come back in the {rung} (status {code})"));

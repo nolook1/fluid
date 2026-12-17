@@ -1849,7 +1849,6 @@ impl Compositor for Desktop {
             self.z[self.nz] = i;
             self.nz += 1;
         }
-        self.lift(i);
         if !overlay {
             let body = wm::Rect::new(x, y, w, h);
             let r = self.manage(wm::Input::Open { client: i as u8, body, resizable, system });
@@ -1863,6 +1862,9 @@ impl Compositor for Desktop {
                 return Err(err::NO_SPACE);
             }
         }
+        // On top of its layer, once the window manager knows whether it
+        // floats.
+        self.lift(i);
         self.opened += 1;
         if let Some(o) = self.nz.checked_sub(2).map(|t| self.z[t]) {
             self.compose(self.clients[o].title_bar());
