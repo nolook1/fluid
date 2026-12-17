@@ -1649,8 +1649,11 @@ impl Desktop {
             return s;
         }
         let mut size = self.gpu.as_mut().and_then(Gpu::preferred);
-        if !self.on && size == Some(PLAIN) {
-            size = self.initial;
+        // The first time (the desktop starting), a window that only
+        // mirrors the plain console's mode gets its own size back.
+        let initial = self.initial.take();
+        if size == Some(PLAIN) && initial.is_some() {
+            size = initial;
         }
         let (w, h) = size.unwrap_or(DEFAULT);
         interfaces::display::clamp_to(w, h, crate::display::pixels())
