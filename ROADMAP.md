@@ -65,24 +65,20 @@ The window manager and the desktop services an everyday desktop needs. How it wa
 
 - [95] Stage D6, the rest: every desktop cell (compositor, documents, prefs, clipboard, notify, access, the input drivers) recovers from injected crashes, with a test for each in CI. The compositor's windows survive its restart.
 
-### 0.4.0: Real hardware
+### 0.4.0: Launcher and existing apps
 
-The work parked in Phase 6. Target: the 2017 MacBook Pro.
+Bringing a Rust app built elsewhere onto fluid as a standard app, and a launcher that scales to many apps. egui already runs in app cells with our CPU renderer (0.2.0), so this release is about what an existing app needs beyond that, not a new toolkit backend.
 
-- [23] Confirm the DMAR/VT-d table from Arch, and honour the firmware's reserved regions (RMRRs).
-- [24] xHCI with USB HID keyboards and mice, devices plugged in at boot first.
-- [25] Hotplug through the Thunderbolt xHCI controllers that firmware powers down.
-- [26] NVMe, read-only (Apple's controller, one interrupt vector). The internal disk is never written.
-- [27] USB Ethernet (CDC-ECM/NCM).
-- [28] Optional: the built-in SPI keyboard and trackpad.
-- [29] Device management as ECS systems.
-- [30] Hardware-aware install to the USB stick with only the drivers this machine needs plus the fallback set.
-- [31] The desktop running on the MacBook Pro, and the first real-hardware benchmarks (rung costs, `wrpkru` where a machine has keys, idle power).
-- [32] A debug channel for real hardware (a log kept in memory across reboot, or USB debug).
+- [96] Launcher: the top bar shows only running apps; every app is in a launcher menu with a search box, opened from the top bar or by a keyboard shortcut (a binding in Settings, as in [18]). Search matches manifest titles. The menu is system UI in the in-house toolkit and exports its accessibility tree.
+- [97] An eframe-compatible entry point (`eframe::App` and a `run_native`-style start), so an existing egui app builds for `fluid-app` with few changes. Window title, size and close come from the manifest and the compositor.
+- [98] Timer service: an app can ask to be woken later, so egui's delayed repaints, animations and the blinking caret work without polling. Notifications ([21]) use it to time out.
+- [99] More of `std` for app cells, mapped onto capabilities rather than ambient access: `SystemTime`, threads within the cell, and `std::fs` over the documents service, reaching only files and folders the user granted through the picker. Sockets stay unsupported until the network stack ([68]).
+- [100] Out-of-tree apps: build an app from its own repository against the `fluid-app` target and an SDK crate, and add it to an image with its manifest. Installing at runtime waits for local code signing ([81]).
+- [101] Porting guide (`docs/porting-apps.md`): what moves unchanged, what changes (files, network, threads, `unsafe` and C dependencies), and a worked port of one existing egui app, kept as a CI test.
 
-### 0.5.0: Graphics
+### 0.5.0: Graphics and gpui
 
-The GPU cell and the graphics API, with software and virtual backends.
+The GPU cell and the graphics API, with software and virtual backends, and gpui apps on top of it.
 
 - [33] GPU cell with a wgpu/WebGPU-semantics API, exposed through capabilities; command validation in the cell.
 - [34] CPU rasteriser backend.
@@ -90,6 +86,8 @@ The GPU cell and the graphics API, with software and virtual backends.
 - [36] egui apps drawing through the GPU cell.
 - [37] virtio-gpu with Venus in QEMU.
 - [38] Hostile-client tests: an app sending malformed or out-of-bounds commands is refused and cannot reach another app's buffers.
+- [102] A fluid platform layer for gpui (windows, input, text, clipboard, timers, its task dispatcher), against a pinned gpui revision, since gpui's platform API is not stable outside Zed.
+- [103] gpui's renderer on the GPU cell. gpui's Linux renderer now uses wgpu, so the work is a wgpu backend for the GPU cell; with the CPU rasteriser ([34]) gpui apps run without a GPU, slowly.
 
 ### 0.6.0: Isolation hardening
 
@@ -136,14 +134,29 @@ The full outbox and recovery for everything that can crash.
 - [66] Frame handover on paths where measurements show copying matters (large file reads, networking).
 - [67] A cache key that survives reboots on machines without a TPM (weaker, labelled).
 
-### 0.10.0: Networking and storage
+### 0.10.0: Real hardware
+
+The work parked in Phase 6. Target: the 2017 MacBook Pro. Moved after the QEMU-only releases, because development and testing happen in QEMU for now; the 0.1.0 boot on the MacBook Pro stays as it is.
+
+- [23] Confirm the DMAR/VT-d table from Arch, and honour the firmware's reserved regions (RMRRs).
+- [24] xHCI with USB HID keyboards and mice, devices plugged in at boot first.
+- [25] Hotplug through the Thunderbolt xHCI controllers that firmware powers down.
+- [26] NVMe, read-only (Apple's controller, one interrupt vector). The internal disk is never written.
+- [27] USB Ethernet (CDC-ECM/NCM).
+- [28] Optional: the built-in SPI keyboard and trackpad.
+- [29] Device management as ECS systems.
+- [30] Hardware-aware install to the USB stick with only the drivers this machine needs plus the fallback set.
+- [31] The desktop running on the MacBook Pro, and the first real-hardware benchmarks (rung costs, `wrpkru` where a machine has keys, idle power).
+- [32] A debug channel for real hardware (a log kept in memory across reboot, or USB debug).
+
+### 0.11.0: Networking and storage
 
 - [68] TCP/IP stack cell and DNS, with per-app default-deny network access.
 - [69] A real file system: directories, larger files and more entries than the flat FLUIDFS0.
 - [70] Writable NVMe on disks fluid owns, and an installer to an internal disk.
 - [71] Audio: mixing several clients, microphone input, an HDA driver for the MacBook Pro.
 
-### 0.11.0: Text and GPU drivers
+### 0.12.0: Text and GPU drivers
 
 - [72] cosmic-text integrated with egui (shaping, bidirectional text, font fallback).
 - [73] A sandboxed font cell for user-installed fonts.
@@ -151,7 +164,7 @@ The full outbox and recovery for everything that can crash.
 - [75] NVIDIA (Turing and newer, GSP firmware only) through the driver VM; follow Nova and NVK for a native path.
 - [76] Wi-Fi through a driver VM (the MacBook Pro's Broadcom chip).
 
-### 0.12.0: Security hardening
+### 0.13.0: Security hardening
 
 - [77] Measured boot and full-disk encryption.
 - [78] Trusted path for permission and password prompts.
