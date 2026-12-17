@@ -21,11 +21,12 @@ pub struct Window {
     resized: bool,
 }
 
-/// The largest window body: the screen (1024x768) below the top bar and
-/// a title bar. A resizable app's manifest says `grow=` this many pages
-/// plus one ([`Window::open_resizable`]).
-pub const MAX_W: u32 = 1024;
-pub const MAX_H: u32 = 768 - 32 - 30;
+/// The largest window body: the largest screen
+/// ([`interfaces::display::MAX_W`] x [`interfaces::display::MAX_H`])
+/// below the top bar and a title bar. A resizable app's manifest says
+/// `grow=` this many pages plus one ([`Window::open_resizable`]).
+pub const MAX_W: u32 = interfaces::display::MAX_W;
+pub const MAX_H: u32 = interfaces::display::MAX_H - 32 - 30;
 pub const MAX_PAGES: u64 = (MAX_W as u64 * MAX_H as u64 * 4).div_ceil(4096);
 
 /// Heap pages a surface of `w` x `h` takes.
@@ -109,6 +110,13 @@ impl Window {
         Self::open_with(slot, 0, w, h, false, title)
     }
 
+    /// Opens an overlay (`interfaces::OVERLAY`, system cells only): no
+    /// title bar, above every window at the top right, never focused.
+    /// The surface is from heap page `base`.
+    pub fn open_overlay(slot: u64, base: u64, w: u32, h: u32, title: &[u8]) -> Result<Window, u64> {
+        Self::open_flags(slot, base, w, h, interfaces::OVERLAY, title)
+    }
+
     /// Opens a window the user may resize, up to the whole screen
     /// ([`MAX_W`] x [`MAX_H`]). Heap page 0 stays the app's own (for the
     /// frame it shares with services); the surface starts at page 1. The
@@ -127,6 +135,11 @@ impl Window {
     }
 
     fn open_with(slot: u64, base: u64, w: u32, h: u32, resizable: bool, title: &[u8]) -> Result<Window, u64> {
+        Self::open_flags(slot, base, w, h, if resizable { RESIZABLE } else { 0 }, title)
+    }
+
+    fn open_flags(slot: u64, base: u64, w: u32, h: u32, flags: u64, title: &[u8]) -> Result<Window, u64> {
+        let resizable = flags & RESIZABLE != 0;
         let mut c = CompositorClient::new(slot);
         let pages = pages_for(w, h);
         for i in 0..pages {
@@ -141,8 +154,7 @@ impl Window {
         // hold at least `pages` pages from `base` (attached above, so
         // they exist).
         let surface = unsafe { Surface::new(heap(base) as *mut u32, w, h) };
-        let flag = if resizable { RESIZABLE } else { 0 };
-        c.open(u64::from(w) | u64::from(h) << 16 | flag, word(0), word(8))?;
+        c.open(u64::from(w) | u64::from(h) << 16 | flags, word(0), word(8))?;
         Ok(Window { compositor: c, surface, base, pages, resizable, resized: false })
     }
 

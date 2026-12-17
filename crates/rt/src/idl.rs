@@ -392,6 +392,7 @@ pub fn serve(
     mut attach: impl FnMut(u64) -> Result<u64, u64>,
     mut save: impl FnMut(&mut [u8]) -> Option<usize>,
     mut restore: impl FnMut(&[u8]),
+    mut notified: impl FnMut(u64),
     fused: Fused,
 ) -> ! {
     restore_moved(&mut restore);
@@ -528,6 +529,13 @@ pub fn serve(
         let mut next = ipc::recv(ep, &[slot.get()]);
         loop {
             let (label, value) = match next {
+                // The cell's bound notification (`sys::note_bind`), from
+                // the substrate: no client is waiting for a reply.
+                Ok(m) if m.label == substrate_core::abi::label::NOTIFIED && m.badge == 0 => {
+                    notified(m.words[0]);
+                    next = ipc::recv(ep, &[slot.get()]);
+                    continue;
+                }
                 Ok(m) => handle(&m),
                 Err(e) => (ERR, e as u64),
             };
@@ -784,6 +792,12 @@ macro_rules! interface {
             fn restore_state(&mut self, state: &[u8]) {
                 let _ = state;
             }
+            /// Built-in: the notification bound to the server's thread
+            /// (`rt::sys::note_bind`) was signalled with `bits`, such as
+            /// its device's interrupt. The default ignores it.
+            fn notified(&mut self, bits: u64) {
+                let _ = bits;
+            }
         }
 
         /// Calls the interface across an endpoint.
@@ -882,6 +896,7 @@ macro_rules! interface {
                 |slot| server.borrow_mut().attach(slot),
                 |out| server.borrow_mut().save_state(out),
                 |state| server.borrow_mut().restore_state(state),
+                |bits| server.borrow_mut().notified(bits),
                 fused,
             )
         }

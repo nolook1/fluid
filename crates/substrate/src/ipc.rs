@@ -148,7 +148,29 @@ pub fn send(t: u64, e: u64, badge: u64, grant: bool, is_call: bool) {
     }
 }
 
+/// Hands thread `t` the bits of its bound notification `n` as a
+/// [`label::NOTIFIED`] message (they are cleared).
+fn deliver_note(t: u64, n: u64) {
+    // SAFETY: a bound notification is live (unbound when destroyed).
+    let note = unsafe { object::get::<Notification>(n) };
+    let bits = core::mem::replace(&mut note.bits, 0);
+    let r = &mut tcb(t).regs;
+    r.rax = Error::Ok as u64;
+    r.rdi = 0;
+    r.rsi = abi::info(label::NOTIFIED, 1, 0);
+    r.rdx = bits;
+    r.r10 = 0;
+    r.r8 = 0;
+    r.r9 = 0;
+}
+
 pub fn recv(t: u64, e: u64) {
+    let n = tcb(t).bound_note;
+    // SAFETY: a bound notification is live (unbound when destroyed).
+    if n != 0 && unsafe { object::get::<Notification>(n).bits } != 0 {
+        deliver_note(t, n);
+        return;
+    }
     if ep(e).waiting == EP_SENDERS {
         let s = ep(e).head;
         unlink(e, s);
@@ -215,6 +237,40 @@ pub fn signal(n: u64, badge: u64) {
         set_result(w, Error::Ok);
         tcb(w).regs.rdi = bits;
         sched::make_ready(w);
+    } else if note.bound != 0 && tcb(note.bound).state == ThreadState::BlockedRecv {
+        // The bound thread is waiting for a message: this ends its wait.
+        let t = note.bound;
+        unlink(tcb(t).blocked_on, t);
+        deliver_note(t, n);
+        tcb(t).state = ThreadState::Inactive;
+        sched::make_ready(t);
+    }
+}
+
+/// `note_bind`: binds notification `n` (0: none) to thread `t`.
+pub fn bind_note(t: u64, n: u64) -> Result<(), Error> {
+    let old = tcb(t).bound_note;
+    if n != 0 {
+        // SAFETY: live notification.
+        let note = unsafe { object::get::<Notification>(n) };
+        if note.bound != 0 && note.bound != t || old != 0 && old != n {
+            return Err(Error::InvalidArgument);
+        }
+        note.bound = t;
+    } else if old != 0 {
+        // SAFETY: a bound notification is live.
+        unsafe { object::get::<Notification>(old).bound = 0 };
+    }
+    tcb(t).bound_note = n;
+    Ok(())
+}
+
+/// Thread `t` is being destroyed: its notification forgets it.
+pub fn unbind_thread(t: u64) {
+    let n = core::mem::replace(&mut tcb(t).bound_note, 0);
+    if n != 0 {
+        // SAFETY: a bound notification is live.
+        unsafe { object::get::<Notification>(n).bound = 0 };
     }
 }
 
@@ -282,6 +338,11 @@ pub fn destroy_endpoint(e: u64) {
 
 pub fn destroy_notification(n: u64) {
     // SAFETY: the notification is still intact during destruction.
+    let b = unsafe { core::mem::replace(&mut object::get::<Notification>(n).bound, 0) };
+    if b != 0 {
+        tcb(b).bound_note = 0;
+    }
+    // SAFETY: as above.
     let w = unsafe { core::mem::replace(&mut object::get::<Notification>(n).waiter, 0) };
     if w != 0 {
         tcb(w).blocked_on = 0;

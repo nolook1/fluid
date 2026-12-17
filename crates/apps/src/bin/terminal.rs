@@ -23,13 +23,13 @@ use rt::cell::{MEMINFO, REFUSED, SUPERVISOR};
 use rt::sys;
 
 rt::manifest!(
-    b"name=terminal\ntitle=Terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files,access?,settings?\nheap=253\ngrow=709\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
+    b"name=terminal\ntitle=Terminal\napp=yes\ndocuments=yes\nsysinfo=yes\nuses=display,files,access?,settings?,clipboard?,notify?\nheap=254\ngrow=2138\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
 );
 apps::app_main!(main);
 
 const W: u32 = 640;
 const H: u32 = 400;
-const _: () = assert!(platform::heap_pages(W, H) == 253 && platform::GROW_PAGES == 709);
+const _: () = assert!(platform::heap_pages(W, H) == 254 && platform::GROW_PAGES == 2138);
 
 /// Scrollback lines kept, and commands remembered.
 const LINES: usize = 1000;
@@ -251,6 +251,7 @@ impl Term {
                     "  echo <words>     print words          mkdir <name>  make a folder",
                     "  rm <path>        remove (empty folder) mv <from> <to> rename a document",
                     "  mem, uptime      memory, time up      history, clear, exit",
+                    "  notify <title> [body]  show a notification",
                     "  cmd > doc        write output to doc  cmd >> doc    add it at the end",
                 ] {
                     self.say(l);
@@ -372,6 +373,14 @@ impl Term {
                 }
             }
             "clear" => self.lines.clear(),
+            "notify" => match args.split_first() {
+                Some((title, body)) => {
+                    if let Err(e) = apps::platform::notify(title, &body.join(" ")) {
+                        self.fail(&format!("ush: notify: refused ({e:#x})"));
+                    }
+                }
+                None => self.fail("ush: notify: give a title"),
+            },
             "exit" => {
                 rt::println!("terminal: exit");
                 self.exiting = true;

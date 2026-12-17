@@ -15,13 +15,13 @@ use apps::platform::{self, Control};
 use interfaces::files;
 
 rt::manifest!(
-    b"name=notes\ntitle=Notes\napp=yes\nuses=display,files,access?,settings?\nheap=211\ngrow=709\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
+    b"name=notes\ntitle=Notes\napp=yes\nuses=display,files,access?,settings?,clipboard?,notify?\nheap=212\ngrow=2138\narena=4096\nfpu=yes\nfonts=yes\nstart=demand\nnotify=yes\n"
 );
 apps::app_main!(main);
 
 const W: u32 = 560;
 const H: u32 = 380;
-const _: () = assert!(platform::heap_pages(W, H) == 211 && platform::GROW_PAGES == 709);
+const _: () = assert!(platform::heap_pages(W, H) == 212 && platform::GROW_PAGES == 2138);
 /// The longest document Notes opens whole.
 const MAX: usize = 256 * 1024;
 

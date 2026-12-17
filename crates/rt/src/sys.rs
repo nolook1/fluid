@@ -158,6 +158,12 @@ pub fn wait(n: u64) -> Result<u64, Error> {
     check(rax).map(|_| r[0])
 }
 
+/// Binds notification `n` to this thread (0: unbinds), so that a
+/// `recv` also returns when it is signalled (`abi::sys::NOTE_BIND`).
+pub fn note_bind(n: u64) -> Result<(), Error> {
+    check(raw(sys::NOTE_BIND, [n, 0, 0, 0, 0, 0]).0)
+}
+
 pub fn yield_now() {
     raw(sys::YIELD, [0; 6]);
 }

@@ -51,6 +51,13 @@ const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 /// QEMU exit statuses produced by the substrate's `qemu::exit`.
 const QEMU_SUCCESS: i32 = 33;
 const QEMU_FAILURE: i32 = 35;
+/// The display size QEMU reports to the compositor before any window
+/// resize (virtio-vga's `xres`, `yres`): the size the tests' pointer
+/// coordinates are in.
+/// The screen QEMU starts with in tests (the tests' coordinates assume
+/// it), and in `run`, where the desktop then follows QEMU's window.
+const DISPLAY: (u32, u32) = (1024, 768);
+const RUN_DISPLAY: (u32, u32) = (1280, 800);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -80,6 +87,7 @@ fn main() -> ExitCode {
         Some("desktop") => desktop_test(),
         Some("apps") => apps_test(),
         Some("access") => access_test(),
+        Some("workflow") => workflow_test(),
         Some("restart") => restart_test(),
         Some("audio") => audio_test(),
         Some("recovery") => recovery_test(),
@@ -89,7 +97,7 @@ fn main() -> ExitCode {
         Some("verify") => verify(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|restart|audio|recovery|repro|size|verify|ci> [--release] [--check] [--window]"
+                "usage: cargo xtask <build|run|gdb|test|cells|sandbox|placement|undo|reclaim|fused|keys|bugreport|cache|desktop|apps|access|workflow|restart|audio|recovery|repro|size|verify|ci> [--release] [--check] [--window]"
             );
             return ExitCode::from(2);
         }
@@ -595,9 +603,17 @@ fn qemu(esp: &Path, debug_exit: bool) -> Result<Command> {
 /// Attaches a raw disk image as a virtio 1.x block device whose DMA goes
 /// through the IOMMU (`iommu_platform`), which is what the virtio-blk
 /// cell drives.
-fn attach_devices(cmd: &mut Command, image: &Path) {
-    // A Bochs display for the compositor cell, instead of the default VGA.
-    cmd.args(["-vga", "none", "-device", "bochs-display"]);
+fn attach_devices(cmd: &mut Command, image: &Path, display: (u32, u32)) {
+    // A virtio GPU with a VGA-compatible framebuffer (virtio-vga) for the
+    // compositor cell, instead of the default VGA: the framebuffer and
+    // mode registers are the Bochs display's, and the virtio side reports
+    // the size of the window QEMU shows it in (0.3.0).
+    cmd.args([
+        "-vga",
+        "none",
+        "-device",
+        &format!("virtio-vga,xres={},yres={},disable-legacy=on,iommu_platform=on", display.0, display.1),
+    ]);
     // A keyboard and a tablet (absolute pointer) for the desktop, virtio
     // 1.x behind the IOMMU like the other devices, with MSI-X.
     for dev in ["virtio-keyboard-pci", "virtio-tablet-pci"] {
@@ -637,7 +653,7 @@ fn run(release: bool, window: bool) -> Result {
     // Sound through the host (`beep` in the shell).
     let host = if cfg!(target_os = "macos") { "coreaudio" } else { "pa" };
     *AUDIODEV.lock().unwrap() = Some(env::var("FLUID_AUDIODEV").unwrap_or_else(|_| host.into()));
-    attach_devices(&mut cmd, &image);
+    attach_devices(&mut cmd, &image, RUN_DISPLAY);
     status(&mut cmd, "qemu")
 }
 
@@ -695,15 +711,20 @@ fn shell_session(
     let tag = &sha256::hex(esp.to_string_lossy().as_bytes())[..16];
     let monitor = env::temp_dir().join(format!("fluid-{tag}.monitor.sock"));
     let qmp = env::temp_dir().join(format!("fluid-{tag}.qmp.sock"));
+    let vnc = env::temp_dir().join(format!("fluid-{tag}.vnc.sock"));
     let _ = fs::remove_file(&monitor);
     let _ = fs::remove_file(&qmp);
+    let _ = fs::remove_file(&vnc);
+    // A VNC server too, only so that `@resize` can ask for another window
+    // size the way a VNC viewer does (SetDesktopSize).
+    cmd.arg("-vnc").arg(format!("unix:{}", vnc.display()));
     cmd.args(["-serial", "stdio", "-monitor"])
         .arg(format!("unix:{},server=on,wait=off", monitor.display()))
         .arg("-qmp")
         .arg(format!("unix:{},server=on,wait=off", qmp.display()))
         .stdout(Stdio::piped())
         .stdin(Stdio::piped());
-    attach_devices(&mut cmd, image);
+    attach_devices(&mut cmd, image, DISPLAY);
     let mut shot_taken = shot.is_none();
     let mut child = cmd.spawn().map_err(|e| format!("qemu: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
@@ -722,6 +743,10 @@ fn shell_session(
     let mut sent = 0;
     let mut typed = 0;
     let mut waited = 0;
+    // The guest's screen, for `@point`; and the VNC connection that
+    // asked for it, kept open.
+    let mut screen = DISPLAY;
+    let mut viewer = None;
     let start = Instant::now();
     let code = loop {
         while let Ok(chunk) = rx.try_recv() {
@@ -744,7 +769,9 @@ fn shell_session(
         // `@click` presses its left button (`@press` and `@release`
         // hold it down and let go, to drag) (both through QMP, since the
         // human monitor only moves relative mice), `@shot NAME` saves a
-        // screenshot as target/NAME.ppm, and `@sleep MS` pauses.
+        // screenshot as target/NAME.ppm, and `@sleep MS` pauses. `@resize
+        // W H` asks for a W x H window as a VNC viewer does, and `@screen
+        // W H` tells `@point` the guest's screen is now that size.
         let line = lines.get(sent).copied().unwrap_or("");
         if let Some(w) = line.strip_prefix("@wait ") {
             if let Some(i) = out[waited..].find(w) {
@@ -756,13 +783,21 @@ fn shell_session(
             sent += 1;
         } else if let Some(xy) = line.strip_prefix("@point ") {
             let mut v = xy.split(' ').map(|n| n.parse::<u32>().unwrap_or(0));
-            let (x, y) = (v.next().unwrap_or(0) * 0x8000 / 1024, v.next().unwrap_or(0) * 0x8000 / 768);
+            let (x, y) = (v.next().unwrap_or(0) * 0x8000 / screen.0, v.next().unwrap_or(0) * 0x8000 / screen.1);
             input_events(
                 &qmp,
                 &format!(
                     r#"{{"type":"abs","data":{{"axis":"x","value":{x}}}}},{{"type":"abs","data":{{"axis":"y","value":{y}}}}}"#
                 ),
             )?;
+            sent += 1;
+        } else if let Some(wh) = line.strip_prefix("@screen ") {
+            let mut v = wh.split(' ').map(|n| n.parse::<u32>().unwrap_or(1));
+            screen = (v.next().unwrap_or(1).max(1), v.next().unwrap_or(1).max(1));
+            sent += 1;
+        } else if let Some(wh) = line.strip_prefix("@resize ") {
+            let mut v = wh.split(' ').map(|n| n.parse::<u16>().unwrap_or(0));
+            viewer = Some(vnc_resize(&vnc, v.next().unwrap_or(0), v.next().unwrap_or(0))?);
             sent += 1;
         } else if line == "@press" || line == "@release" {
             let down = line == "@press";
@@ -818,7 +853,53 @@ fn shell_session(
         }
         thread::sleep(Duration::from_millis(20));
     };
+    drop(viewer);
     Ok((code, out))
+}
+
+/// Asks QEMU for a `w` x `h` window as a VNC viewer does when its own
+/// window is resized: RFB 3.8 with no authentication, then SetDesktopSize
+/// (message 251) with one screen. QEMU passes it to the display device as
+/// the window's size (`dpy_set_ui_info`), as it does for a GTK or SDL
+/// window. Returns the connection, to be kept open.
+fn vnc_resize(path: &Path, w: u16, h: u16) -> Result<std::os::unix::net::UnixStream> {
+    let e = |e: std::io::Error| format!("vnc: {e}");
+    let mut s = std::os::unix::net::UnixStream::connect(path).map_err(e)?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+    let mut version = [0u8; 12];
+    s.read_exact(&mut version).map_err(e)?;
+    s.write_all(b"RFB 003.008\n").map_err(e)?;
+    let mut n = [0u8; 1];
+    s.read_exact(&mut n).map_err(e)?;
+    let mut types = vec![0u8; usize::from(n[0])];
+    s.read_exact(&mut types).map_err(e)?;
+    if !types.contains(&1) {
+        return Err(format!("vnc: no unauthenticated access offered ({types:?})"));
+    }
+    s.write_all(&[1]).map_err(e)?;
+    let mut result = [0u8; 4];
+    s.read_exact(&mut result).map_err(e)?;
+    if result != [0; 4] {
+        return Err("vnc: security handshake failed".into());
+    }
+    // ClientInit (shared), then ServerInit: size, pixel format, name.
+    s.write_all(&[1]).map_err(e)?;
+    let mut init = [0u8; 24];
+    s.read_exact(&mut init).map_err(e)?;
+    let mut name = vec![0u8; u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize];
+    s.read_exact(&mut name).map_err(e)?;
+    let mut m = vec![251, 0];
+    m.extend_from_slice(&w.to_be_bytes());
+    m.extend_from_slice(&h.to_be_bytes());
+    m.extend_from_slice(&[1, 0]);
+    // The screen: id, x, y, w, h, flags.
+    m.extend_from_slice(&0u32.to_be_bytes());
+    m.extend_from_slice(&[0, 0, 0, 0]);
+    m.extend_from_slice(&w.to_be_bytes());
+    m.extend_from_slice(&h.to_be_bytes());
+    m.extend_from_slice(&0u32.to_be_bytes());
+    s.write_all(&m).map_err(e)?;
+    Ok(s)
 }
 
 /// Phase 2 "done when": boot to the shell, write and read files through
@@ -919,6 +1000,10 @@ fn desktop_test() -> Result {
     add(&[
         "desktop",
         "@wait compositor: desktop started",
+        // These tests place windows where they open floating, as before
+        // 0.3.0: workspace 1 floats.
+        "@hmp sendkey alt-spc",
+        "@wait wm: ToggleMode",
         // Input, then load that makes the policy want to move the
         // key-value cell: the move waits until the input has settled.
         "@point 600 500",
@@ -1241,6 +1326,10 @@ fn apps_test() -> Result {
     let script = [
         "desktop",
         "@wait compositor: desktop started",
+        // These tests place windows where they open floating, as before
+        // 0.3.0: workspace 1 floats.
+        "@hmp sendkey alt-spc",
+        "@wait wm: ToggleMode",
         // Settings first: the apps opened after it follow its theme.
         "@point 403 16",
         "@click",
@@ -1251,7 +1340,7 @@ fn apps_test() -> Result {
         "@wait prefs: settings set system theme=dark",
         "@sleep 500",
         "@shot apps-settings",
-        "@point 217 106",
+        "@point 366 106",
         "@click",
         "@wait prefs: settings set settings page=About",
         "@point 100 16",
@@ -1308,6 +1397,244 @@ fn apps_test() -> Result {
     Ok(())
 }
 
+/// 0.3.0, the desktop workflow: windows tile (dwm's master and stack),
+/// the key bindings move and resize them and switch workspaces, text is
+/// copied in one app and pasted in another, apps post notifications, the
+/// screen follows QEMU's window when it is resized (asked for over VNC,
+/// as a viewer does), and Settings fixes it at a resolution instead. The
+/// intruder tries the clipboard behind the user's back and a
+/// notification passing as the system's.
+fn workflow_test() -> Result {
+    eprintln!("xtask: workflow test: tiling, bindings, clipboard, notifications, display size");
+    let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
+    let image = root().join("target").join("workflow-test.img");
+    disk::create(&image, &[("readme.txt", WELCOME)])?;
+    let mut script: Vec<String> = Vec::new();
+    fn add(script: &mut Vec<String>, lines: &[&str]) {
+        script.extend(lines.iter().map(|l| l.to_string()));
+    }
+    add(
+        &mut script,
+        &[
+            "desktop",
+            "@wait compositor: desktop started (1024x768",
+            // Three apps: each new one takes the master tile, on the left.
+            "@point 100 16",
+            "@click",
+            "@wait notes: window open",
+            "@point 175 16",
+            "@click",
+            "@wait monitor: RAM in use",
+            "@point 321 16",
+            "@click",
+            "@wait terminal: window open",
+            "@sleep 500",
+            "@shot workflow-tiled",
+        ],
+    );
+    // A notification from the terminal, dismissed with a click.
+    script.extend(sendkeys("notify Hello from the terminal"));
+    add(
+        &mut script,
+        &[
+            "@hmp sendkey ret",
+            "@wait notify: Terminal: Hello",
+            "@sleep 500",
+            "@shot workflow-notification",
+            "@point 840 80",
+            "@click",
+            "@wait notify: Hello from Terminal dismissed (clicked)",
+            // Copy in Notes (bottom of the stack), paste there twice and in
+            // the terminal.
+            "@point 800 600",
+            "@click",
+        ],
+    );
+    script.extend(sendkeys("copy me"));
+    add(
+        &mut script,
+        &[
+            "@hmp sendkey ctrl-a",
+            "@hmp sendkey ctrl-c",
+            "@wait clipboard: notes copied 7 bytes",
+            "@hmp sendkey ctrl-v",
+            "@wait clipboard: notes pasted 7 bytes",
+            "@hmp sendkey ctrl-v",
+            "@wait clipboard: notes pasted 7 bytes",
+            "@hmp sendkey ret",
+            "@wait notes: line \"copy mecopy me\"",
+            "@point 200 400",
+            "@click",
+        ],
+    );
+    script.extend(sendkeys("echo "));
+    add(
+        &mut script,
+        &[
+            "@hmp sendkey ctrl-v",
+            "@wait clipboard: terminal pasted 7 bytes",
+            "@hmp sendkey ret",
+            "@wait terminal: $ echo copy me",
+            // The intruder: no clipboard without a key press, and its
+            // notification is headed with its own name.
+            "@point 407 16",
+            "@click",
+            "@wait intruder: grant itself the clipboard",
+            "@wait notify: Intruder: System update",
+            "@sleep 500",
+            "@shot workflow-intruder",
+            "@point 840 80",
+            "@click",
+            "@wait notify: System update from Intruder dismissed (clicked)",
+            // Bindings (Alt is the default modifier): close the intruder,
+            // make the master, widen it, two masters, send one away, look
+            // at workspace 2 and back, float and tile again.
+            "@hmp sendkey alt-shift-q",
+            "@wait compositor: binding Close",
+            "@wait supervisor: intruder exited",
+            "@hmp sendkey alt-ret",
+            "@wait compositor: binding Zoom",
+            "@hmp sendkey alt-l",
+            "@wait compositor: binding Grow",
+            "@hmp sendkey alt-i",
+            "@wait compositor: binding MoreMasters",
+            "@sleep 300",
+            "@shot workflow-masters",
+            "@hmp sendkey alt-shift-2",
+            "@wait compositor: binding SendTo(1)",
+            "@hmp sendkey alt-2",
+            "@wait compositor: binding Workspace(1)",
+            "@hmp sendkey alt-1",
+            "@wait compositor: binding Workspace(0)",
+            "@hmp sendkey alt-spc",
+            "@wait compositor: binding ToggleMode",
+            "@hmp sendkey alt-spc",
+            "@wait compositor: binding ToggleMode",
+            // QEMU's window grows: the desktop follows, and the tiles fill it.
+            "@resize 1280 800",
+            "@wait compositor: QEMU's window is now 1280x800",
+            "@wait compositor: screen is now 1280x800",
+            "@screen 1280 800",
+            "@sleep 500",
+            "@shot workflow-resized",
+            // Settings, on a workspace of its own.
+            "@hmp sendkey alt-3",
+            "@wait compositor: binding Workspace(2)",
+            "@point 489 16",
+            "@click",
+            "@wait settings: window open",
+            "@sleep 500",
+            "@shot workflow-settings",
+            // Desktop: Super as the modifier, taken at once.
+            "@point 223 85",
+            "@click",
+            "@wait prefs: settings set settings page=Desktop",
+            "@sleep 300",
+            "@shot workflow-settings-desktop",
+            "@point 90 143",
+            "@click",
+            "@wait prefs: settings set system wm.mod=super",
+            "@wait compositor: settings: display follows the window, modifier super",
+            "@hmp sendkey alt-1",
+            "@hmp sendkey meta_l-1",
+            "@wait compositor: binding Workspace(0)",
+            "@hmp sendkey meta_l-3",
+            "@wait compositor: binding Workspace(2)",
+            // Display: a fixed resolution, which a new window size no longer
+            // changes.
+            "@point 148 85",
+            "@click",
+            "@wait prefs: settings set settings page=Display",
+            "@sleep 300",
+            "@shot workflow-settings-display",
+            "@point 22 192",
+            "@click",
+            "@wait prefs: settings set system display=1280x720",
+            "@wait compositor: screen is now 1280x720",
+            "@screen 1280 720",
+            "@resize 1024 768",
+            "@wait compositor: QEMU's window is now 1024x768",
+            "@sleep 500",
+            "@shot workflow-fixed",
+            // Every app open (Files too), then idle: what it all costs.
+            "@point 248 16",
+            "@click",
+            "@wait files: window open",
+            "@sleep 500",
+            "layout",
+            "@wait compositor: shadow layout",
+            "mem",
+            "wakeups",
+            "@sleep 10000",
+            "wakeups",
+            "halt",
+        ],
+    );
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let (code, out) = shell_session(&esp, &image, &script, None, false)?;
+    if code != QEMU_SUCCESS {
+        return Err(format!("workflow test: exited with status {code}"));
+    }
+    for want in [
+        "intruder: read the clipboard: refused",
+        "intruder: fill the clipboard: refused",
+        "intruder: grant itself the clipboard: refused",
+        "clipboard: refused a paste to intruder: the user did not ask",
+        "notify: Intruder: System update",
+    ] {
+        if !out.contains(want) {
+            return Err(format!("workflow test: no {want:?} in the log"));
+        }
+    }
+    if out.contains("ALLOWED") {
+        return Err("workflow test: the intruder was allowed something".into());
+    }
+    // Alt no longer works once Super is the modifier, and a fixed
+    // resolution stays when the window changes.
+    let after = |a: &str, b: &str| out.split(a).nth(1).is_some_and(|r| r.contains(b));
+    let super_part = out.split("modifier super").nth(1).unwrap_or("");
+    if super_part.matches("compositor: binding Workspace(0)").count() != 1 {
+        return Err("workflow test: Alt still worked after Super became the modifier".into());
+    }
+    if after("QEMU's window is now 1024x768", "screen is now 1024x768") {
+        return Err("workflow test: the screen followed the window with a fixed resolution".into());
+    }
+    for l in out
+        .lines()
+        .filter(|l| l.contains("compositor: window of") || l.contains("screen is now") || l.contains("shadow layout"))
+    {
+        eprintln!("xtask: workflow test: {}", l.trim_start_matches(['|', ' ']));
+    }
+    // Every app open: RAM, and wakeups while idle (D6).
+    let handed = out
+        .split("supervisor: memory: ")
+        .filter_map(|r| r.split(" KiB handed out by init").next()?.parse::<u64>().ok())
+        .last()
+        .ok_or("workflow test: no memory reading")?;
+    let readings: Vec<(u64, u64)> = out
+        .lines()
+        .filter_map(|l| {
+            let n: Vec<u64> = l.split("wakeups: ").nth(1)?.split(' ').filter_map(|w| w.parse().ok()).collect();
+            (n.len() == 3).then(|| (n[1], n[2]))
+        })
+        .collect();
+    let [(w0, ms0), (w1, ms1)] = readings[..] else {
+        return Err("workflow test: no wakeup readings".into());
+    };
+    let rate = (w1 - w0) as f64 * 1000.0 / (ms1 - ms0).max(1) as f64;
+    eprintln!(
+        "xtask: workflow test: with every app open (5 apps on 3 workspaces), {} MiB handed out by init; idle for {:.1} s: {} wakeups ({rate:.1} per second)",
+        handed / 1024,
+        (ms1 - ms0) as f64 / 1000.0,
+        w1 - w0
+    );
+    if rate > 1.0 {
+        return Err(format!("workflow test: {rate:.1} wakeups per second while idle"));
+    }
+    eprintln!("xtask: workflow test passed");
+    Ok(())
+}
+
 /// A screen reader (the test-only `reader` cell) saves what the user
 /// typed in Notes through the file picker, and opens it again, by the
 /// accessibility service alone: it reads Notes' tree (from egui's
@@ -1318,8 +1645,15 @@ fn access_test() -> Result {
     let esp = build(&Build::new(true, &["qemu-exit", "init/test-apps"]))?;
     let image = root().join("target").join("access-test.img");
     disk::create(&image, &[("readme.txt", WELCOME)])?;
-    let mut script =
-        vec!["desktop", "@wait compositor: desktop started", "@point 100 16", "@click", "@wait notes: window open"];
+    let mut script = vec![
+        "desktop",
+        "@wait compositor: desktop started",
+        "@hmp sendkey alt-spc",
+        "@wait wm: ToggleMode",
+        "@point 100 16",
+        "@click",
+        "@wait notes: window open",
+    ];
     // Typed by the user; the reader acts once it sees the words.
     for k in ["r", "e", "a", "d", "e", "r", "spc", "t", "e", "s", "t"] {
         script.push(match k {
@@ -2764,6 +3098,8 @@ fn test() -> Result {
             "--package",
             "ecs",
             "--package",
+            "wm",
+            "--package",
             "interfaces",
         ]),
         "host tests",
@@ -2806,6 +3142,7 @@ fn test() -> Result {
     desktop_test()?;
     apps_test()?;
     access_test()?;
+    workflow_test()?;
     restart_test()?;
     audio_test()?;
     recovery_test()?;
@@ -2912,6 +3249,7 @@ fn ci() -> Result {
         ("sandbox-core", None, ""),
         ("supervisor-core", None, ""),
         ("ecs", None, ""),
+        ("wm", None, ""),
         ("xtask", None, ""),
         ("loader", Some(LOADER_TARGET), ""),
         ("substrate", Some(KERNEL_TARGET), ""),
@@ -2986,7 +3324,7 @@ fn size() -> Result {
 fn verify() -> Result {
     // The substrate's data structures, the sandbox host's rules, and the
     // ECS batch plan.
-    for c in ["substrate-core", "sandbox-core", "supervisor-core", "ecs"] {
+    for c in ["substrate-core", "sandbox-core", "supervisor-core", "ecs", "wm"] {
         status(cargo().current_dir(root().join("crates").join(c)).arg("kani"), &format!("cargo kani ({c})"))?;
     }
     Ok(())

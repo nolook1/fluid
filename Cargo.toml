@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/apps", "crates/boot-abi", "crates/cellir", "crates/cells", "crates/ecs", "crates/fluidfs", "crates/fontgen", "crates/init", "crates/interfaces", "crates/loader",
-    "crates/rt", "crates/sandbox-core", "crates/supervisor-core", "crates/substrate", "crates/substrate-core", "xtask"]
+    "crates/rt", "crates/sandbox-core", "crates/supervisor-core", "crates/substrate", "crates/substrate-core", "crates/wm", "xtask"]
 # Only the host tool builds by default; the loader and substrate are built
 # for their own targets by `cargo xtask`.
 default-members = ["xtask"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

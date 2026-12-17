@@ -223,7 +223,18 @@ recv(ep: CapIdx) -> (badge, Message)
 send(ep: CapIdx, msg: Message)                    // blocks until received
 signal(n: CapIdx)                                 // notification: bits |= badge, never blocks
 wait(n: CapIdx) -> bits                           // blocks until bits ≠ 0, then clears them
+note_bind(n: CapIdx | 0)                          // bind n to the calling thread (0: unbind)
 ```
+
+A *bound notification* (0.3.0, as seL4's): once a thread has bound
+notification `n`, a `recv` (or `reply_recv`) it makes also ends when `n` is
+signalled. It then returns badge 0 and label `NOTIFIED` with the bits in
+the first word, and clears them, as `wait` would. A server that also
+drives a device or a window can so sleep on one call for both requests and
+events. A thread binds at most one notification and a notification is
+bound to at most one thread; binding again replaces the binding. Bits that
+are set when the thread binds, or that arrive while it is not in `recv`,
+are delivered by its next `recv`. Destroying either side unbinds.
 
 ```
 Message = {
@@ -381,7 +392,8 @@ count in CI and fail if the budget is exceeded. seL4's C kernel is about
 | Interrupts | As §7.6, through the IOAPIC found in the ACPI MADT, with ISA overrides. Lines are masked on delivery and unmasked by `interrupt_ack`. MSI (Phase 10): `interrupt_create` with flags bit 1 takes one of 16 message vectors (72–87) instead of a line; `IDENTIFY` on that capability returns the message address and data to program into the device (the supervisor enables MSI-X, the driver writes its table). Message interrupts are edge-triggered and need no unmasking. Without interrupt remapping, a device can still send any vector it is programmed with. |
 | Devices and DMA | As §7.7, on Intel VT-d: one remapping unit (the DRHD on segment 0 that covers all devices, or else the first one, whose directly attached endpoints are honoured; devices behind bridges in a scoped unit cannot be bound yet), legacy translation mode, global register-based invalidation, no interrupt remapping (a device can still send any MSI it is programmed with). AMD-Vi is not implemented. |
 | Extra calls | `DEBUG_PRINT`, `DEBUG_EXIT` (QEMU test builds only), `IDENTIFY` are debugging aids, not part of the long-term interface. `TSC_KHZ` returns the time-stamp counter frequency calibrated at boot, for timing in user mode; with argument 1 it returns the timer ticks and the wakeups from idle since boot instead (Phase 10, for measuring idle), and with 2 the energy budget left and the flags of the request the last reply to the caller answered. `IDENTIFY` on a `Memory` capability also returns its size, the bytes carved from it, and the total and free frames (Phase 10, for memory accounting). `VOUCH` (Phase 4) is described under I7. `PAGE_BITS` (Phase 7) is as §7.2: a pager cell learns which of its pages were used through the frame capabilities it holds; there is no global page table to read. |
-| Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4, 256 since stage D3, 512 since 0.2.0: egui apps take a slot per page of their image and arena), one `Memory` block holding the largest free run of RAM less 4 MiB kept for the substrate (Phase 10; 159 MiB of a 256 MiB QEMU guest), `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack (since 0.2.0 the image's frames are made before the `Memory` block, which a larger image no longer runs out of room for). Free memory outside that run, and the ACPI tables, are not handed over yet. |
+| Boot state (§10) | init receives its own thread, space and table (128 pages since Phase 4, 256 since stage D3, 512 since 0.2.0: egui apps take a slot per page of their image and arena; 1024 since 0.3.0, for windows up to 1920x1200), one `Memory` block holding the largest free run of RAM less 4 MiB kept for the substrate (Phase 10; 159 MiB of a 256 MiB QEMU guest), `IoPorts`, `InterruptControl`, `DeviceMemory` (below 64 TiB), `DmaControl`, `CodeSigning` (Phase 4), an IPC buffer and frame capabilities for its image and stack (since 0.2.0 the image's frames are made before the `Memory` block, which a larger image no longer runs out of room for). Free memory outside that run, and the ACPI tables, are not handed over yet. |
 | Multicore | One CPU (O4 unchanged). |
+| Bound notifications | `NOTE_BIND` (system call 38) as §7.4, since 0.3.0. Delivered as label `NOTIFIED` (`0xb07e_0000`), badge 0, bits in word 0. |
 | Size (§11) | 3,893 lines counted by `cargo xtask size`, which CI fails above 10,000. |
 | Verification | Kani harnesses for the frame allocator and the derivation tree. The IOMMU code is covered only by tests so far (a boot self-check that fails when an IOTLB flush is removed). |

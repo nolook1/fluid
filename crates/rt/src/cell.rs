@@ -52,6 +52,10 @@ pub mod cellinfo {
     /// An app that may change the system's settings
     /// (`syssettings=yes`: the Settings app).
     pub const SYSSETTINGS: u64 = 32;
+    /// A launcher (`launcher=yes`: the compositor, the shell), which no
+    /// app may be: it sees the user's input (0.3.0, for the clipboard's
+    /// grants).
+    pub const LAUNCHER: u64 = 64;
 }
 
 /// To the supervisor, from a `start=demand` cell: it is done (an app whose
@@ -146,10 +150,11 @@ pub const QUARANTINE: u64 = 0x9a2a;
 /// Copies of the heap frames (`heap=` pages), in address order, so the
 /// cell can hand them to servers.
 pub const HEAP_FRAMES: u64 = 48;
-/// Most heap pages a manifest may ask for (3 MiB: an app's window
-/// surface lives here, up to the whole screen below the top bar). IR
+/// Most heap pages a manifest may ask for (9 MiB: an app's window
+/// surface lives here, up to the largest screen, 1920x1200, below the
+/// top bar; 0.3.0). IR
 /// cells in the sandbox may have at most [`crate::sandbox::IR_HEAP_MAX`].
-pub const HEAP_MAX: u64 = 768;
+pub const HEAP_MAX: u64 = 2304;
 
 /// Where the heap pages are mapped.
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
@@ -170,7 +175,7 @@ pub const PCI_CONFIG: u64 = 0x0000_3000_0000_0000;
 /// `DEVICE_BASE + n * BAR_WINDOW`, up to [`BAR_MAX_PAGES`] pages each.
 pub const DEVICE_BASE: u64 = 0x0000_3000_1000_0000;
 pub const BAR_WINDOW: u64 = 0x1000_0000;
-pub const BAR_MAX_PAGES: u64 = 1024;
+pub const BAR_MAX_PAGES: u64 = 2304;
 
 /// Makes the frame in `slot` reachable by the cell's device and returns
 /// the address the device must use. Behind an IOMMU the frame is mapped

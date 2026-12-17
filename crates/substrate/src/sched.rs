@@ -278,6 +278,7 @@ fn unbind_space(t: u64) {
 pub fn destroy_thread(t: u64) {
     fpu_reset(t);
     crate::ipc::cancel(t);
+    crate::ipc::unbind_thread(t);
     crate::ipc::abandon_reply(t);
     block(t, ThreadState::Inactive);
     unbind_space(t);

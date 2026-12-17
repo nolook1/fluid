@@ -23,7 +23,7 @@ The manifest is `key=value` lines:
 | `ports` | `first+count`: an I/O port range |
 | `irq` | `isa:N`: a legacy interrupt line; `msi`: a message-signalled interrupt (MSI-X entry 0 of its PCI device, Phase 10) |
 | `pci` | `vendor:device` (hex): a PCI function to drive; `vendor:device#n` for the n-th such function |
-| `heap` | pages of zeroed, physically contiguous memory (at most 256; at most 64 for an IR cell in the sandbox) |
+| `heap` | pages of zeroed, physically contiguous memory (at most 2304 since 0.3.0; at most 64 for an IR cell in the sandbox) |
 | `checkpoint` | `yes`: keep copy-on-write checkpoints of the cell's memory (§4) |
 | `secrets` | `yes`: the cell holds secrets, so it never shares an address space (§6) |
 | `placement` | `yes`: the cell is the placement policy and gets the board (§6) |
@@ -32,7 +32,7 @@ The manifest is `key=value` lines:
 | `start` | `demand`: registered at boot but started only when a launcher asks (§10) |
 | `launcher` | `yes`: may ask the supervisor to start `start=demand` cells (§10) |
 | `notify` | `yes`: gets a notification in slot 12 without an interrupt, to sleep on (§10) |
-| `slots` | `N`: extra capability slots for frames it is handed (at most 1024; the compositor, §10) |
+| `slots` | `N`: extra capability slots for frames it is handed (at most 12,096 since 0.3.0, a table of 256 pages; the compositor, §10) |
 | `app` | `yes`: an app, held to the app rules (§11): a window and app-facing services, nothing else |
 | `sysinfo` | `yes`: an app that may ask the supervisor for `MEMINFO` (a permission it declares, §11) |
 | `documents` | `yes`: an app that may manage all the user's documents, not only those the user picks for it (the Files app, §12) |
@@ -831,8 +831,9 @@ app runtime provides: `__fluid_alloc`, `__fluid_dealloc`,
 unsupported: egui needs none of them.
 
 An app's memory: heap pages 0, 1 and 2 are the frames it shares with the
-documents, accessibility and settings services; the window's surface
-starts at page 3 and grows with `grow=` (§13). Its stack (256 KiB) and
+documents, accessibility and settings services, and page 3 (since
+0.3.0) the one it shares with the clipboard and notification services;
+the window's surface starts at page 4 and grows with `grow=` (§13). Its stack (256 KiB) and
 allocator live in its arena (`arena=`), pages the supervisor lends from
 the same pool as `grow=` when the allocator asks (`GROW` with
 `words[1] = 1`) and takes back when the app stops. The system's fonts
@@ -881,3 +882,90 @@ The launcher's buttons come from the manifests of `app=yes`,
 `start=demand` cells, in image order, labelled with their `title=`.
 `APPS` (`words[1]`: 0 the name, 1 and 2 the title) gives the launcher
 both.
+
+## 15. The desktop workflow (0.3.0)
+
+### The screen
+
+QEMU's display is now `virtio-vga` instead of the default VGA. It keeps
+the Bochs display's framebuffer (BAR 0) and mode registers (BAR 2 +
+0x500), which the compositor drives as before, and adds a virtio GPU
+whose only use here is the size of the window QEMU shows it in: the
+compositor sets up its control queue, binds its configuration interrupt
+(MSI-X) to its notification, and asks `GET_DISPLAY_INFO` at start and
+whenever the device raises `VIRTIO_GPU_EVENT_DISPLAY` (QEMU does when
+the user resizes its GTK or SDL window, or a VNC viewer sends
+SetDesktopSize). The virtio GPU never gets a scanout of its own, so what
+the user sees is still the Bochs framebuffer.
+
+The system setting `display` chooses: `window` (default) follows that
+size, clamped to 640x480–1920x1200 and rounded down to a multiple of 8
+wide; `WxH` fixes it. On a new size the compositor sets the mode, lays
+the windows out again (tiles are recomputed; floating windows are kept
+on screen) and redraws. A screen of 1920x1200 needs a 9 MiB framebuffer,
+which is why device BARs and heaps may now be up to 2,304 pages, and why
+the compositor's capability table grew (`slots=12000`, a 256-page table
+in the substrate). Without a virtio GPU the compositor falls back to a
+fixed 1024x768 on the Bochs display.
+
+The compositor learns of the event while it waits for requests through
+the substrate's bound notifications (`NOTE_BIND`, substrate interface
+§7.4): `interface!` servers get a `notified(bits)` call when their bound
+notification fires, between requests.
+
+### Tiling and workspaces
+
+Window layout is the `wm` crate, policy data in the ECS: each window is
+an entity with `Win` (client, resizable, system), `Place` (workspace,
+order, floating, hidden) and, when floating, `Float` (its rectangle); a
+schedule of systems (`Arrange`, `Floaters`) computes every window's
+rectangle from them. The compositor feeds it inputs (`wm::Input`: open,
+close, show workspace, move, zoom, toggle floating, master count and
+ratio, drop onto a tile, the screen area) and draws what it says.
+Inputs are recorded (`ecs::Journal`) and the layout's digest is
+deterministic, so a second layout (`Layout::Columns`) runs as a shadow
+policy against the same inputs and the compositor logs how often the two
+would have placed windows differently (`stats`).
+
+Tiling is dwm's master and stack: the master column holds `nmaster`
+windows (1) and takes `mfact` (55%) of the width; the rest share the
+stack column. New windows take the master position. Each of four
+workspaces is tiling or floating (`[]=` or `><>` on the bar), and a
+window can float in a tiling workspace. A window that cannot be as small
+as its tile (a fixed-size window larger than it) floats above the tiles,
+or, with the setting `wm.nofit=refuse`, is not opened
+(`err::NO_SPACE`). Nothing scrolls off screen: there is no overflow.
+Kani proves the tiles stay inside the area, never overlap and are never
+empty.
+
+Keyboard and mouse are both first-class. The bindings (and their
+defaults: dwm's, with Alt as the modifier, or Super with `wm.mod=super`)
+are in `interfaces::desktop::ACTIONS`; each can be changed in Settings
+(`bind.<action>`). With the modifier held, the left button moves a
+window and the right one resizes it (floating), as in dwm; dragging a
+tiled window onto another tile swaps them, and the divider between
+master and stack can be dragged.
+
+### Clipboard
+
+The `clipboard` cell holds one text (up to 4 KiB, in memory only). An
+app copies into it and pastes from it through its text page, and only
+with a grant: when the user presses Ctrl+C, Ctrl+X or Ctrl+V the
+compositor, which alone sees the keys, grants the focused window's cell
+one call of that kind for two seconds. A grant comes only from a
+launcher that is not an app (`CELLINFO`), so an app cannot grant itself
+one. No app can read the clipboard in the background or fill it behind
+the user's back. The egui platform turns the keys into egui's copy, cut
+and paste events, and egui's copied text into a `copy`.
+
+### Notifications
+
+The `notify` cell draws notifications as overlays: windows without a
+title bar at the top right, above all others, never focused, which only
+a system cell (not an app) may open (`interfaces::OVERLAY`). Each is
+headed with the sender's cell name from the supervisor, never a name
+the app gives, so an app cannot pass a notification off as another's or
+the system's. One shows at a time, with up to four waiting. A click
+dismisses it; since there is no timer service, the compositor closes an
+overlay on the first input after it has been up six seconds.
+

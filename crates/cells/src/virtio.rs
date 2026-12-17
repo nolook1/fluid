@@ -235,6 +235,16 @@ impl Device {
         })
     }
 
+    /// Configuration changes signal MSI-X vector 0 too (after
+    /// [`Device::use_msix`]): a virtio GPU reports a new display size so.
+    pub fn config_interrupts(&self) -> Result<(), &'static str> {
+        wr::<u16>(self.common + CONFIG_MSIX_VECTOR, 0);
+        if rd::<u16>(self.common + CONFIG_MSIX_VECTOR) != 0 {
+            return Err("device refused the MSI-X vector for configuration changes");
+        }
+        Ok(())
+    }
+
     pub fn ready(&self) {
         wr::<u8>(self.common + DEVICE_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
     }

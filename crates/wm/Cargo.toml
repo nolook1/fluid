@@ -1,0 +1,16 @@
+[package]
+name = "wm"
+description = "The window manager's policy (0.3.0): window layout as ECS data. Master-stack tiling, floating windows, workspaces and the fit rule, as systems over component columns; the compositor only applies the rectangles. No allocation, so the compositor cell can use it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+ecs = { path = "../ecs" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
