@@ -27,6 +27,15 @@ fn dispi(reg: u64, v: u16) {
     unsafe { core::ptr::write_volatile((DISPI + reg * 2) as *mut u16, v) }
 }
 
+/// The framebuffer's size in pixels of 32 bits, as the device says
+/// (Bochs register 0xa, in 64 KiB units), at most what is mapped.
+pub fn pixels() -> u32 {
+    // SAFETY: as in `dispi`; reading the register has no side effect.
+    let units = unsafe { core::ptr::read_volatile((DISPI + 0xa * 2) as *const u16) };
+    let bytes = (u64::from(units) * 64 * 1024).min(BAR_MAX_PAGES * 4096);
+    if bytes == 0 { interfaces::display::MAX_PIXELS } else { (bytes / 4) as u32 }
+}
+
 /// Sets the display mode: `w` x `h`, 32 bits per pixel, linear.
 pub fn set_mode(w: u32, h: u32) {
     dispi(4, 0); // disable

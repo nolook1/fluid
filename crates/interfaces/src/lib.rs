@@ -389,24 +389,26 @@ pub mod display {
     /// for.
     pub const MAX_W: u32 = 1920;
     pub const MAX_H: u32 = 1200;
+    /// The most pixels a screen may have: QEMU's virtio-vga has an 8 MiB
+    /// framebuffer (fixed in QEMU), which holds 1920x1080 but not
+    /// 1920x1200 at 32 bits per pixel.
+    pub const MAX_PIXELS: u32 = 8 * 1024 * 1024 / 4;
     /// The smallest: the top bar and a window still fit.
     pub const MIN_W: u32 = 640;
     pub const MIN_H: u32 = 480;
     /// The sizes Settings offers besides following the window.
-    pub const MODES: [(u32, u32); 9] = [
-        (1024, 768),
-        (1280, 720),
-        (1280, 800),
-        (1366, 768),
-        (1440, 900),
-        (1600, 900),
-        (1680, 1050),
-        (1920, 1080),
-        (1920, 1200),
-    ];
+    pub const MODES: [(u32, u32); 8] =
+        [(1024, 768), (1280, 720), (1280, 800), (1360, 768), (1440, 900), (1600, 900), (1680, 1050), (1920, 1080)];
 
-    /// A requested size brought within the limits.
+    /// A requested size brought within the limits, for a framebuffer of
+    /// [`MAX_PIXELS`].
     pub const fn clamp(w: u32, h: u32) -> (u32, u32) {
+        clamp_to(w, h, MAX_PIXELS)
+    }
+
+    /// A requested size brought within the limits and within `pixels`
+    /// (the framebuffer the device has): too tall a screen loses rows.
+    pub const fn clamp_to(w: u32, h: u32, pixels: u32) -> (u32, u32) {
         let w = if w < MIN_W {
             MIN_W
         } else if w > MAX_W {
@@ -423,7 +425,9 @@ pub mod display {
         };
         // Rows of whole 32-bit pixels: keep the width a multiple of 8, as
         // the Bochs mode registers and most scanouts like it.
-        (w & !7, h)
+        let w = w & !7;
+        let h = if w * h > pixels { pixels / w } else { h };
+        (w, h)
     }
 
     /// Parses `WxH`.
@@ -431,6 +435,24 @@ pub mod display {
         let s = core::str::from_utf8(v).ok()?;
         let (w, h) = s.split_once('x')?;
         Some((w.parse().ok()?, h.parse().ok()?))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sizes_fit_the_framebuffer() {
+            assert_eq!(clamp(1920, 1080), (1920, 1080));
+            // 1920x1200 is 9 MiB: virtio-vga has 8.
+            assert_eq!(clamp(1920, 1200), (1920, 1092));
+            assert_eq!(clamp(4000, 3000), (1920, 1092));
+            assert_eq!(clamp(100, 100), (640, 480));
+            assert_eq!(clamp_to(1280, 800, 1024 * 768), (1280, 614));
+            for (w, h) in MODES {
+                assert_eq!(clamp(w, h), (w, h), "{w}x{h}");
+            }
+        }
     }
 }
 

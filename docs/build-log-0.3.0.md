@@ -6,7 +6,7 @@ The window manager and the desktop services an everyday desktop needs, and a scr
 
 0.2.0 used QEMU's default VGA (the Bochs display) at a fixed 1024x768, which looks small on a large or high-resolution screen. The Bochs display cannot learn the size of QEMU's window, so 0.3.0 switches to `virtio-vga`. It keeps the Bochs framebuffer and mode registers, so the compositor draws exactly as before, and adds a virtio GPU. fluid uses that GPU only to learn the size of the window: the compositor sets up its control queue, binds its configuration interrupt, and asks `GET_DISPLAY_INFO` at start and whenever QEMU raises `VIRTIO_GPU_EVENT_DISPLAY`. QEMU raises it when the user resizes its GTK, SDL or Cocoa window, or when a VNC viewer sends SetDesktopSize. On a new size the compositor sets the Bochs mode, gives the window manager the new area, resizes the windows that changed and redraws.
 
-A size can be from 640x480 to 1920x1200. Settings has a Display page: *The size of the window it runs in* (the default) or *Fixed* at one of nine sizes from 1024x768 to 1920x1200. A fixed size stays when QEMU's window changes. `cargo xtask run` now starts at 1280x800.
+A size can be from 640x480 to 1920x1080 (see the 0.3.1 fix below). Settings has a Display page: *The size of the window it runs in* (the default) or *Fixed* at one of eight sizes from 1024x768 to 1920x1080. A fixed size stays when QEMU's window changes. `cargo xtask run` now starts at 1280x800.
 
 What it cost:
 
@@ -56,3 +56,8 @@ Crash injection for every desktop cell, the rest of D6, moved to 0.3.1 ([95]). T
 
 - `cargo xtask desktop`, `apps` and `access` place windows by coordinates, so they first switch workspace 1 to floating (Alt+Space) and run as before.
 - xtask's sessions have `@resize W H` (a VNC SetDesktopSize request) and `@screen W H` (the screen size `@point` scales to).
+
+## Fixed after release: screens larger than the framebuffer
+
+QEMU's virtio-vga has a fixed 8 MiB framebuffer, which 0.3.0 did not check. A fixed 1920x1200 (9 MiB) made the compositor write past the end of it and crash each time the desktop started, until the supervisor quarantined the request. Screens are now limited to what the framebuffer holds: the compositor reads its size from the Bochs register `VIDEO_MEMORY_64K`, a saved 1920x1200 becomes 1920x1092, and Settings offers 1920x1080 as its largest size. 1366x768 became 1360x768, since widths are multiples of 8.
+
