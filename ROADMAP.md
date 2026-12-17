@@ -75,14 +75,19 @@ Bringing a Rust app built elsewhere onto fluid as a standard app, and a launcher
 - [99] More of `std` for app cells, mapped onto capabilities rather than ambient access: `SystemTime`, threads within the cell, and `std::fs` over the documents service, reaching only files and folders the user granted through the picker. Sockets come with the network stack in 0.5.0 ([104]).
 - [100] Out-of-tree apps: build an app from its own repository against the `fluid-app` target and an SDK crate, and add it to an image with its manifest. Installing at runtime waits for local code signing ([81]).
 - [101] Porting guide (`docs/porting-apps.md`): what moves unchanged, what changes (files, network, threads, `unsafe` and C dependencies), and a worked port of one existing egui app, kept as a CI test.
+- [105] Bundled read-only app files: an app ships its assets (icons, fonts, themes, data) beside its code and reads them without a grant; they are mapped read-only and shared between instances.
 
-### 0.5.0: Networking and file system
+### 0.5.0: Networking, file system and developer tools
 
-Moved before graphics so ported apps can use the network and real folders. Both run in QEMU (virtio-net and virtio-blk are there since 0.1.0).
+Moved before graphics so ported apps can use the network and real folders, and so an IDE can run its tools. Everything here runs in QEMU (virtio-net and virtio-blk are there since 0.1.0).
 
 - [68] TCP/IP stack cell and DNS, with per-app default-deny network access.
 - [69] A real file system: directories, larger files and more entries than the flat FLUIDFS0.
 - [104] Sockets and DNS in `std` for app cells, through the network stack's capabilities: an app reaches only the hosts or ports its grant allows, so a ported app's `std::net` code works without ambient network access.
+- [106] TLS: rustls with a pure-Rust crypto provider and a system set of root certificates, so an app gets HTTPS without C code in its cell.
+- [107] Child cells with I/O channels: `std::process::Command` launches another fluid program as a cell connected to its parent by stdin, stdout and stderr channels. The child gets only the capabilities the parent passes on, never more than the parent holds. This is what an IDE's terminal, tools, language server and plugins need. Only fluid programs can be launched; Linux binaries need [109].
+- [108] Native git through gitoxide (`gix`, pure Rust, in process): clone, fetch, status, diff and commit, over the network stack and TLS. gitoxide does not yet push or merge; until it does, those go through [109], and we follow or contribute to upstream.
+- [109] Remote toolchain: cargo, rustc and git push run on a build host the user names, reached over TLS, with sources synced and results returned. A local Linux dev VM follows in 0.13.0 ([111]). A native rustc needs LLVM (C++) or a rustc built for fluid, which is after 1.0.
 
 ### 0.6.0: Graphics and gpui
 
@@ -96,6 +101,7 @@ The GPU cell and the graphics API, with software and virtual backends, and gpui 
 - [38] Hostile-client tests: an app sending malformed or out-of-bounds commands is refused and cannot reach another app's buffers.
 - [102] A fluid platform layer for gpui (windows, input, text, clipboard, timers, its task dispatcher), against a pinned gpui revision, since gpui's platform API is not stable outside Zed.
 - [103] gpui's renderer on the GPU cell. gpui's Linux renderer now uses wgpu, so the work is a wgpu backend for the GPU cell; with the CPU rasteriser ([34]) gpui apps run without a GPU, slowly.
+- [110] A Bevy platform plugin: windows, input with mouse capture and relative motion, and rendering through the GPU cell's wgpu backend, so Bevy games run under QEMU with virtio-gpu. Sound waits for audio mixing ([71]).
 
 ### 0.7.0: Isolation hardening
 
@@ -171,6 +177,7 @@ The hardware half of the old networking and storage release, after real hardware
 - [74] Real GPU drivers in a Linux driver VM behind the IOMMU, starting with the MacBook Pro's Intel and AMD GPUs.
 - [75] NVIDIA (Turing and newer, GSP firmware only) through the driver VM; follow Nova and NVK for a native path.
 - [76] Wi-Fi through a driver VM (the MacBook Pro's Broadcom chip).
+- [111] A local Linux dev VM on the same VM host as the driver VMs, for cargo, rustc and full git, with the project folder shared through a capability rather than the whole disk.
 
 ### 0.14.0: Security hardening
 
