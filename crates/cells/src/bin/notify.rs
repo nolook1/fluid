@@ -91,19 +91,31 @@ impl Service {
         if let Some(w) = self.win.take() {
             w.close();
         }
-        let Some(n) = self.notes[0] else { return };
-        let Ok(mut win) = Window::open_overlay(cell::USES, 0, W as u32, H as u32, b"Notification") else {
-            rt::println!("notify: the compositor refused the overlay");
+        if self.notes[0].is_none() {
             return;
-        };
+        }
+        match Window::open_overlay(cell::USES, 0, W as u32, H as u32, b"Notification") {
+            Ok(win) => self.win = Some(win),
+            Err(_) => {
+                rt::println!("notify: the compositor refused the overlay");
+                return;
+            }
+        }
+        self.draw();
+    }
+
+    /// Draws the first notification and how many wait, in the overlay
+    /// that is open.
+    fn draw(&mut self) {
+        let more = self.waiting().saturating_sub(1);
+        let (Some(n), Some(win)) = (self.notes[0], self.win.as_mut()) else { return };
         let t = &LIGHT;
         let s = &mut win.surface;
         s.fill(Rect::new(0, 0, W, H), t.field);
         s.fill(Rect::new(0, 0, 4, H), t.accent);
         // Who sent it, as the supervisor names the cell: not the app's
         // own words.
-        let x = s.text(&SANS_BOLD, 16, 10, n.from(), t.accent);
-        let more = self.waiting() - 1;
+        s.text(&SANS_BOLD, 16, 10, n.from(), t.accent);
         if more > 0 {
             let mut b = [0u8; 20];
             let k = cells::ui::fmt_u64(more as u64, &mut b);
@@ -111,11 +123,9 @@ impl Service {
             let x = s.text(&SANS, x, 10, k, t.muted);
             s.text(&SANS, x, 10, " more", t.muted);
         }
-        let _ = x;
         s.text_fit(&SANS_BOLD, 16, 32, n.title(), W - 32, t.text);
         s.text_fit(&SANS, 16, 54, n.body(), W - 32, t.muted);
         win.present_all();
-        self.win = Some(win);
     }
 
     /// The shown notification goes; the next one, if any, shows.
@@ -155,14 +165,13 @@ impl Notify for Service {
             }
         };
         self.notes[at] = Some(note);
+        // A new first notification gets an overlay of its own; one that
+        // waits only changes the "+N more" of the one shown, whose time
+        // on screen goes on.
         if at == 0 || self.win.is_none() {
             self.show();
         } else {
-            // Redraw for the "+N more".
-            let first = self.notes[0];
-            if first.is_some() {
-                self.show();
-            }
+            self.draw();
         }
         Ok(0)
     }

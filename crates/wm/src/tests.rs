@@ -196,3 +196,27 @@ fn shadow_layout_against_a_recorded_session() {
     let replayed = replay(&start, journal.inputs(), journal.digests(), step, World::digest).ok().unwrap();
     assert_eq!(replayed.digest(), real.digest());
 }
+
+#[test]
+fn a_floating_workspace_tiles_its_windows_when_it_switches() {
+    let mut w = World::new(AREA);
+    w.apply(Input::ToggleMode);
+    for c in 0..3 {
+        w.apply(Input::Open { client: c, body: Rect::new(10, 40, 300, 200), resizable: true, system: false });
+    }
+    // A fixed-size window cannot take a tile: it stays floating.
+    w.apply(Input::Open { client: 3, body: Rect::new(10, 40, 200, 100), resizable: false, system: false });
+    assert!((0..4).all(|c| w.is_floating(c)));
+    w.apply(Input::ToggleMode);
+    w.layout();
+    assert_eq!(w.tiled(0).1, 3);
+    assert!((0..3).all(|c| !w.is_floating(c)));
+    assert!(w.is_floating(3));
+    // A window sent from a floating workspace to a tiling one tiles there.
+    w.apply(Input::Show(1));
+    w.apply(Input::ToggleMode);
+    w.apply(Input::Open { client: 4, body: Rect::new(10, 40, 300, 200), resizable: true, system: false });
+    w.apply(Input::MoveTo { client: 4, workspace: 0 });
+    w.apply(Input::Show(0));
+    assert_eq!(w.tiled(0).1, 4);
+}

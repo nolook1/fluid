@@ -334,7 +334,7 @@ struct Desktop {
     told: u64,
     khz: u64,
     /// Capability slots holding clients' frames and notifications.
-    used: [u64; SLOT_COUNT / 64],
+    used: [u64; SLOT_COUNT.div_ceil(64)],
     /// The launcher's apps, from the supervisor when the desktop starts.
     apps: [Name; MAX_APPS],
     /// What the launcher calls them (their manifests' `title=`, or their
@@ -983,12 +983,29 @@ impl Desktop {
         let Some(at) = self.z[..self.nz].iter().position(|&x| x == i) else { return };
         self.z.copy_within(at + 1..self.nz, at);
         self.z[self.nz - 1] = i;
-        // Overlays stay above: move them after it, keeping their order.
-        if !self.clients[i].overlay {
-            let mut k = self.nz - 1;
-            while k > 0 && self.clients[self.z[k - 1]].overlay {
-                self.z.swap(k - 1, k);
-                k -= 1;
+        self.restack();
+    }
+
+    /// Keeps the z-order in layers, each in its own order: tiles at the
+    /// bottom, floating windows (and system windows such as the picker)
+    /// above them, overlays on top.
+    fn restack(&mut self) {
+        let layer = |d: &Desktop, i: usize| {
+            let c = &d.clients[i];
+            if c.overlay {
+                2
+            } else if c.system || d.wm.is_floating(i as u8) {
+                1
+            } else {
+                0
+            }
+        };
+        // Insertion sort: stable, and the list is short.
+        for k in 1..self.nz {
+            let mut j = k;
+            while j > 0 && layer(self, self.z[j - 1]) > layer(self, self.z[j]) {
+                self.z.swap(j - 1, j);
+                j -= 1;
             }
         }
     }
@@ -1112,6 +1129,7 @@ impl Desktop {
                 self.shadow.0 += 1;
             }
             rt::println!("wm: {:?} -> {:?}", input, r);
+            self.restack();
             self.sync();
         }
         r
@@ -1587,13 +1605,12 @@ impl Desktop {
             _ => wm::NoFit::Float,
         };
         self.wm.apply(wm::Input::NoFit(nofit));
-        if let Some(b"floating") = self.setting(dt::MODE) {
-            // Workspaces with no windows yet start floating.
-            for ws in 0..wm::WORKSPACES {
-                let empty = !(0..MAX_CLIENTS).any(|i| self.wm.workspace_of(i as u8) == Some(ws as u8));
-                if empty {
-                    self.wm.ws[ws].tiling = false;
-                }
+        // Workspaces with no windows yet start as the setting says.
+        let tiling = self.setting(dt::MODE) != Some(b"floating");
+        for ws in 0..wm::WORKSPACES {
+            let empty = !(0..MAX_CLIENTS).any(|i| self.wm.workspace_of(i as u8) == Some(ws as u8));
+            if empty {
+                self.wm.ws[ws].tiling = tiling;
             }
         }
         self.binds = default_binds();
@@ -2180,7 +2197,7 @@ fn main() -> ! {
         events: 0,
         told: 0,
         khz: sys::tsc_khz().max(1),
-        used: [0; SLOT_COUNT / 64],
+        used: [0; SLOT_COUNT.div_ceil(64)],
         apps: [Name::default(); MAX_APPS],
         titles: [Name::default(); MAX_APPS],
         napps: 0,

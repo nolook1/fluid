@@ -1631,6 +1631,11 @@ fn workflow_test() -> Result {
     if rate > 1.0 {
         return Err(format!("workflow test: {rate:.1} wakeups per second while idle"));
     }
+    // 82 MiB in 0.3.0; a third more fails, so a regression shows here
+    // long before the design's 200–400 MB idle target.
+    if handed / 1024 > 110 {
+        return Err(format!("workflow test: {} MiB in use with every app open (budget 110 MiB)", handed / 1024));
+    }
     eprintln!("xtask: workflow test passed");
     Ok(())
 }

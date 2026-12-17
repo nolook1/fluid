@@ -359,10 +359,11 @@ impl Platform {
                         });
                     }
                 }
-                // Copy, cut and paste: egui asks for these as events. A
-                // paste takes the text now, while the grant the
-                // compositor gave for this key press is fresh.
-                if m.ctrl && !m.alt && !m.shift {
+                // Copy, cut and paste (Ctrl+Shift too, as terminals use):
+                // egui asks for these as events. A paste takes the text
+                // now, while the grant the compositor gave for this key
+                // press is fresh.
+                if m.ctrl && !m.alt {
                     match code {
                         46 => self.events.push(egui::Event::Copy),
                         45 => self.events.push(egui::Event::Cut),

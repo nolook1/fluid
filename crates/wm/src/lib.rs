@@ -515,7 +515,12 @@ impl World {
                 self.next_order = self.next_order.wrapping_add(1);
                 let _ = self.win.insert(e, Win { client, resizable, system });
                 let _ = self.float.insert(e, body);
-                let _ = self.place.insert(e, Place { workspace: ws, order, floating: !tiling, hidden: false });
+                // In a floating workspace the window floats with it, but
+                // is not marked floating itself, so it tiles when the
+                // workspace does; one that cannot be resized never could.
+                let in_floating = !system && !tiling;
+                let floating = system || (in_floating && !resizable);
+                let _ = self.place.insert(e, Place { workspace: ws, order, floating, hidden: false });
                 if !tiling {
                     return Outcome::Done;
                 }
